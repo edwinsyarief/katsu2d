@@ -876,3 +876,184 @@ func TestWeatherRipplesSpawnReliablyInPartialZone(t *testing.T) {
 	}
 	rdr.Flush()
 }
+
+func TestOrderableLightningBoltDepthSorting(t *testing.T) {
+	w := teishoku.NewWorld(64)
+	tm := NewTextureManager()
+	texID := tm.Add(ebiten.NewImage(16, 16))
+	teishoku.AddResource(w.Resources(), tm)
+	teishoku.AddResource(w.Resources(), &ActiveCamera{
+		HasCamera: true,
+		ViewBounds: Rectangle{
+			Min: V(0, 0),
+			Max: V(640, 360),
+		},
+	})
+
+	// Spawn a background tree (Y=160) and a foreground tree (Y=240) on Z=1.
+	b := teishoku.NewBuilder3[TransformComponent, SpriteComponent, OrderableComponent](w)
+	bgTree := b.NewEntityWith(
+		TransformComponent{Position: Point{X: 250, Y: 160}, Scale: Point{X: 1, Y: 1}, Z: 1},
+		NewSpriteComponent(texID, 16, 16),
+		OrderableComponent{AutoSortY: true},
+	)
+	fgTree := b.NewEntityWith(
+		TransformComponent{Position: Point{X: 250, Y: 240}, Scale: Point{X: 1, Y: 1}, Z: 1},
+		NewSpriteComponent(texID, 16, 16),
+		OrderableComponent{AutoSortY: true},
+	)
+
+	// Spawn an orderable weather controller on Z=1 with sparks, scorch, and dynamic light.
+	wb := teishoku.NewBuilder[WeatherComponent](w)
+	weatherEnt := wb.NewEntityWith(NewWeatherComponent(
+		WithWeatherType(WeatherStorm, 1.0),
+		WithWeatherOrderableLightning(1),
+		WithWeatherLightningSparkTexture(texID),
+		WithWeatherScorchDuration(4.0),
+	))
+	wc := wb.Get(weatherEnt)
+	wc.TriggerLightning(V(250, 200), 0.92)
+
+	ws := NewWeatherSystem()
+	ws.Initialize(w)
+	os := NewOrderedSpriteSystem()
+	os.Initialize(w)
+
+	ws.Update(w, 1.0/60.0)
+	os.Update(w, 1.0/60.0)
+
+	bgIdx, boltIdx, fgIdx := -1, -1, -1
+	for i, e := range os.entries {
+		switch {
+		case e.kind == orderKindSprite && e.entity == bgTree:
+			bgIdx = i
+		case e.kind == orderKindLightningBolt && e.entity == weatherEnt:
+			boltIdx = i
+		case e.kind == orderKindSprite && e.entity == fgTree:
+			fgIdx = i
+		}
+	}
+	if bgIdx < 0 || boltIdx < 0 || fgIdx < 0 {
+		t.Fatalf("expected bgTree, lightningBolt, and fgTree in ordered entries, got bg=%d bolt=%d fg=%d", bgIdx, boltIdx, fgIdx)
+	}
+	if !(bgIdx < boltIdx && boltIdx < fgIdx) {
+		t.Fatalf("expected sort order bgTree(Y=160) < bolt(Y=200) < fgTree(Y=240), got indices bg=%d bolt=%d fg=%d", bgIdx, boltIdx, fgIdx)
+	}
+
+	// Verify Katsu2D Light2DComponent was created and enabled at the strike location.
+	lightFilter := teishoku.NewFilter2[TransformComponent, Light2DComponent](w)
+	if lightFilter.Count() != 1 {
+		t.Fatalf("expected 1 pooled Light2DComponent for lightning strike, got %d", lightFilter.Count())
+	}
+	lq := lightFilter.Query()
+	for lq.Next() {
+		_, l := lq.Get()
+		if !l.Enabled || l.Intensity <= 0.5 || !l.CastShadows {
+			t.Fatalf("expected active shadow-casting lightning light, got enabled=%v intensity=%v castShadows=%v", l.Enabled, l.Intensity, l.CastShadows)
+		}
+	}
+
+	// Verify Katsu2D ParticleComponent fire/plasma sparks spawned on strike impact.
+	particleFilter := teishoku.NewFilter[ParticleComponent](w)
+	if particleFilter.Count() < 20 {
+		t.Fatalf("expected Katsu2D ParticleComponent fire/plasma sparks (>=20), got %d", particleFilter.Count())
+	}
+
+	// Render ground scorch pass, OrderedSpriteSystem bolt, and WeatherSystem cleanly without panics.
+	screen := ebiten.NewImage(640, 360)
+	defer screen.Deallocate()
+	rdr := NewBatchRenderer()
+	rdr.Begin(screen)
+	ws.GroundPass().Draw(w, rdr)
+	os.Draw(w, rdr)
+	ws.Draw(w, rdr)
+	rdr.Flush()
+
+	// Advance past scorch fade duration (4.0s) and verify scorch + light deactivate cleanly.
+	for range 260 {
+		ws.Update(w, 1.0/60.0)
+	}
+	wc = wb.Get(weatherEnt)
+	for i := range wc.scorches {
+		if wc.scorches[i].active {
+			t.Fatalf("expected scorch[%d] to fade out and deactivate after duration, age=%v", i, wc.scorches[i].age)
+		}
+	}
+	lq = lightFilter.Query()
+	for lq.Next() {
+		_, l := lq.Get()
+		if l.Enabled {
+			t.Fatal("expected pooled lightning Light2DComponent to disable after scorch cools")
+		}
+	}
+}
+
+func TestLightningWaterStrikeSplashNoScorch(t *testing.T) {
+	w := teishoku.NewWorld(64)
+	tm := NewTextureManager()
+	texID := tm.Add(ebiten.NewImage(16, 16))
+	teishoku.AddResource(w.Resources(), tm)
+	teishoku.AddResource(w.Resources(), &ActiveCamera{
+		HasCamera: true,
+		ViewBounds: Rectangle{
+			Min: V(0, 0),
+			Max: V(640, 360),
+		},
+	})
+
+	wb := teishoku.NewBuilder[WeatherComponent](w)
+	weatherEnt := wb.NewEntityWith(NewWeatherComponent(
+		WithWeatherType(WeatherStorm, 1.0),
+		WithWeatherOrderableLightning(1),
+		WithWeatherLightningSparkTexture(texID),
+		WithWeatherWaterFilter(func(x, y float64) bool { return x >= 200 }),
+	))
+	wc := wb.Get(weatherEnt)
+	wc.TriggerLightning(V(300, 200), 0.95)
+
+	if !wc.strikeOnWater {
+		t.Fatal("expected strikeOnWater=true when WaterFilter matches strike position")
+	}
+	for i := range wc.scorches {
+		if wc.scorches[i].active {
+			t.Fatalf("expected zero burnt scorch marks when lightning strikes water, got active scorch[%d]", i)
+		}
+	}
+
+	ws := NewWeatherSystem()
+	ws.Initialize(w)
+	os := NewOrderedSpriteSystem()
+	os.Initialize(w)
+
+	ws.Update(w, 1.0/60.0)
+	os.Update(w, 1.0/60.0)
+
+	// Verify water splash ParticleComponent droplets spawned.
+	particleFilter := teishoku.NewFilter[ParticleComponent](w)
+	if particleFilter.Count() < 30 {
+		t.Fatalf("expected massive Katsu2D ParticleComponent water splash (>=30 particles), got %d", particleFilter.Count())
+	}
+
+	// Verify Light2DComponent is electric cyan-aqua (not warm orange fire).
+	lightFilter := teishoku.NewFilter2[TransformComponent, Light2DComponent](w)
+	if lightFilter.Count() != 1 {
+		t.Fatalf("expected 1 pooled Light2DComponent for water lightning strike, got %d", lightFilter.Count())
+	}
+	lq := lightFilter.Query()
+	for lq.Next() {
+		_, l := lq.Get()
+		if !l.Enabled || l.Color.B <= l.Color.R {
+			t.Fatalf("expected electric aqua/cyan light on water strike, got enabled=%v color=%+v", l.Enabled, l.Color)
+		}
+	}
+
+	// Render water splash crown + bolt cleanly without panics.
+	screen := ebiten.NewImage(640, 360)
+	defer screen.Deallocate()
+	rdr := NewBatchRenderer()
+	rdr.Begin(screen)
+	ws.GroundPass().Draw(w, rdr)
+	os.Draw(w, rdr)
+	ws.Draw(w, rdr)
+	rdr.Flush()
+}

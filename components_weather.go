@@ -66,12 +66,39 @@ type weatherFogBank struct {
 	layer      uint8
 }
 
+const (
+	weatherMaxScorches      = 8
+	weatherMaxCrackSegments = 48
+	defaultScorchDuration   = 12.0
+)
+
 type lightningSeg struct {
-	x1, y1    float64
-	x2, y2    float64
-	thickness float64
-	alpha     float64
-	isBranch  bool
+	x1, y1      float64
+	x2, y2      float64
+	thickness   float64
+	alpha       float64
+	crumbleTime float64
+	depth       uint8
+	isBranch    bool
+}
+
+type lightningCrackSeg struct {
+	x1, y1   float64
+	x2, y2   float64
+	distNorm float64
+	width    float64
+}
+
+type lightningScorch struct {
+	active       bool
+	x, y         float64
+	age          float64
+	fadeDuration float64
+	heatDuration float64
+	intensity    float64
+	seed         uint64
+	crackCount   int
+	cracks       [weatherMaxCrackSegments]lightningCrackSeg
 }
 
 // WeatherComponent stores atmospheric weather configuration and zero-allocation
@@ -91,6 +118,9 @@ type WeatherComponent struct {
 	SnowTextureID   int
 	FogTextureID    int
 	RippleTextureID int
+	// SparkTextureID optionally assigns a TextureManager ID used by WeatherSystem to spawn
+	// Katsu2D ParticleComponent fire sparks, electric plasma sparks, and rising embers on lightning impact.
+	SparkTextureID int
 
 	MaxPrecipitation int
 	MaxFogBanks      int
@@ -99,6 +129,11 @@ type WeatherComponent struct {
 	// ZoneFilter optionally localizes weather rendering to specific world-space biomes/zones.
 	// Return a weight in [0..1] for (worldX, worldY); <= 0.01 skips drawing that particle/fog bank.
 	ZoneFilter func(worldX, worldY float64) float64
+	// WaterFilter optionally identifies world positions over water (ocean, lake, river).
+	// When WaterFilter(x, y) returns true for a lightning strike, WeatherSystem suppresses
+	// burnt scorch marks and fire sparks and instead triggers a massive water splash plume,
+	// expanding splash crown, flash-boiled steam, and electric aqua water flash.
+	WaterFilter func(worldX, worldY float64) bool
 
 	// ThunderEnabled enables periodic double-peak lightning flashes and OnThunder callbacks
 	// during WeatherStorm or heavy WeatherRain (Intensity >= 0.72).
@@ -106,6 +141,18 @@ type WeatherComponent struct {
 	// LightningBoltsEnabled renders procedural forked lightning bolts and impact halos during strikes.
 	// Defaults to true when ThunderEnabled is true.
 	LightningBoltsEnabled bool
+	// LightningLightEnabled automatically drives a pooled shadow-casting Katsu2D Light2DComponent
+	// at the lightning impact position (electric flash + cooling ember afterglow). Defaults to true.
+	LightningLightEnabled bool
+	// ScorchDuration sets how long burnt ground scorch marks and Lichtenberg cracks persist
+	// before fading out completely (in seconds; default 12.0). Set <= 0 to disable scorch marks.
+	ScorchDuration float64
+	// OrderableLightning delegates forked lightning bolt and impact-ring rendering to
+	// OrderedSpriteSystem sorted by (LightningZ, strikeY) so foreground trees, pillars,
+	// and characters naturally occlude bolts that strike behind them.
+	OrderableLightning bool
+	// LightningZ is the Z layer used by OrderedSpriteSystem when OrderableLightning is true.
+	LightningZ float64
 	// LightningAlpha exposes the live read-only lightning flash intensity in [0..1].
 	LightningAlpha float64
 	// OnThunder is invoked whenever a lightning strike fires with the strike intensity in (0..1].
@@ -122,6 +169,8 @@ type WeatherComponent struct {
 	ripples              []weatherRipple
 	fogBanks             []weatherFogBank
 	lightningSegs        []lightningSeg
+	scorches             [weatherMaxScorches]lightningScorch
+	scorchNextSlot       int
 	rippleAccum          float64
 	elapsed              float64
 	fogDriftX            float64
@@ -133,12 +182,20 @@ type WeatherComponent struct {
 	lightningAge         float64
 	lightningDuration    float64
 	lightningPeak        float64
+	lightningStrokeIdx   int
+	lightningTopY        float64
+	pendingSparkStroke   int
+	pendingSparkStrength float64
+	scorchSmolderAccum   float64
 	strikeX              float64
 	strikeY              float64
+	lightningLightEnt    teishoku.Entity
+	hasLightningLight    bool
 	rngState             uint64
 	seededKind           WeatherType
 	lightningActive      bool
 	hasStrikeBolt        bool
+	strikeOnWater        bool
 	lightningBoltsCustom bool
 	fogColorInit         bool
 	initialized          bool
@@ -246,6 +303,15 @@ func WithWeatherZoneFilter(fn func(x, y float64) float64) WeatherOption {
 	}
 }
 
+// WithWeatherWaterFilter registers a world-space predicate reporting whether (x, y) is over water.
+// Lightning bolts striking water suppress burnt scorch marks and fire embers, instead producing a
+// realistic rising water splash plume, expanding water crown, flash-boiled steam, and electric aqua light.
+func WithWeatherWaterFilter(fn func(x, y float64) bool) WeatherOption {
+	return func(c *WeatherComponent) {
+		c.WaterFilter = fn
+	}
+}
+
 // WithWeatherThunder enables or disables dynamic lightning flashes and thunder callbacks
 // during storms and heavy rain (Intensity >= 0.72).
 func WithWeatherThunder(enabled bool) WeatherOption {
@@ -262,6 +328,40 @@ func WithWeatherLightningBolts(enabled bool) WeatherOption {
 	return func(c *WeatherComponent) {
 		c.LightningBoltsEnabled = enabled
 		c.lightningBoltsCustom = true
+	}
+}
+
+// WithWeatherOrderableLightning delegates forked lightning bolt and ground impact-ring
+// rendering to OrderedSpriteSystem sorted by (z, strikeY) so foreground trees, pillars,
+// and characters naturally occlude bolts that strike behind them.
+func WithWeatherOrderableLightning(z float64) WeatherOption {
+	return func(c *WeatherComponent) {
+		c.OrderableLightning = true
+		c.LightningZ = z
+	}
+}
+
+// WithWeatherLightningSparkTexture assigns the TextureManager ID used to emit Katsu2D
+// ParticleComponent fire sparks, electric plasma sparks, and rising embers on lightning impacts.
+func WithWeatherLightningSparkTexture(id int) WeatherOption {
+	return func(c *WeatherComponent) {
+		c.SparkTextureID = id
+	}
+}
+
+// WithWeatherLightningLight enables or disables the automatic shadow-casting Light2DComponent
+// flashed at lightning strike positions (default true).
+func WithWeatherLightningLight(enabled bool) WeatherOption {
+	return func(c *WeatherComponent) {
+		c.LightningLightEnabled = enabled
+	}
+}
+
+// WithWeatherScorchDuration sets how long burnt ground scorch marks and Lichtenberg cracks
+// remain visible before fading out completely (in seconds; default 12.0; <= 0 disables scorches).
+func WithWeatherScorchDuration(seconds float64) WeatherOption {
+	return func(c *WeatherComponent) {
+		c.ScorchDuration = seconds
 	}
 }
 
@@ -305,19 +405,23 @@ func WithWeatherOnAfterDraw(fn func(w *teishoku.World, entity teishoku.Entity, c
 // (MaxPrecipitation: 280, MaxFogBanks: 18, MaxRipples: 48, Visible: true, texture IDs: -1).
 func NewWeatherComponent(opts ...WeatherOption) WeatherComponent {
 	c := WeatherComponent{
-		Type:             WeatherClear,
-		TargetType:       WeatherClear,
-		TransitionSpeed:  0.75,
-		FogColor:         color.RGBA{R: 205, G: 218, B: 230, A: 255},
-		RainTextureID:    -1,
-		SnowTextureID:    -1,
-		FogTextureID:     -1,
-		RippleTextureID:  -1,
+		Type:                  WeatherClear,
+		TargetType:            WeatherClear,
+		TransitionSpeed:       0.75,
+		FogColor:              color.RGBA{R: 205, G: 218, B: 230, A: 255},
+		RainTextureID:         -1,
+		SnowTextureID:         -1,
+		FogTextureID:          -1,
+		RippleTextureID:       -1,
+		SparkTextureID:        -1,
 		MaxPrecipitation:      280,
 		MaxFogBanks:           18,
 		MaxRipples:            48,
 		LightningBoltsEnabled: true,
+		LightningLightEnabled: true,
+		ScorchDuration:        defaultScorchDuration,
 		Visible:               true,
+		pendingSparkStroke:    -1,
 		rngState:              0x9e3779b97f4a7c15,
 	}
 	for _, opt := range opts {
@@ -347,8 +451,54 @@ func (c *WeatherComponent) SetFog(density float64, col color.RGBA) {
 	c.fogCustomSet = true
 }
 
-// TriggerLightning triggers a dramatic forked lightning bolt striking worldPos with the given intensity (0..1].
-// It reuses pre-allocated segment storage with zero heap allocations after warm-up and invokes
+const (
+	lightningStroke1Time = 0.24
+	lightningStroke2Time = 0.44
+	lightningTotalDur    = 1.42
+)
+
+var pixelfxFlickerTable = [7]float64{1.0, 0.72, 0.30, 0.95, 0.50, 0.80, 0.22}
+
+// lightningStrokeState evaluates the active pixelfx-style 3-stroke flicker cadence:
+// strokeIdx (0..2), strokeAge (seconds since that stroke started), strokePower (0..1 flicker),
+// and driftX (subtle wind drift of the ionized channel across re-strikes).
+func (c *WeatherComponent) lightningStrokeState() (strokeIdx int, strokeAge, strokePower, driftX float64) {
+	t := c.lightningAge
+	switch {
+	case t >= lightningStroke2Time:
+		strokeIdx = 2
+		strokeAge = t - lightningStroke2Time
+		driftX = 4.5
+	case t >= lightningStroke1Time:
+		strokeIdx = 1
+		strokeAge = t - lightningStroke1Time
+		driftX = 2.0
+	default:
+		strokeIdx = 0
+		strokeAge = t
+		driftX = 0.0
+	}
+
+	var strokeScale float64
+	switch strokeIdx {
+	case 0:
+		strokeScale = 1.0
+	case 1:
+		strokeScale = 0.82
+	default:
+		strokeScale = 0.58
+	}
+
+	frame := int(math.Floor(strokeAge*30.0 + 1e-4))
+	if frame >= 0 && frame < len(pixelfxFlickerTable) {
+		strokePower = pixelfxFlickerTable[frame] * strokeScale * c.lightningPeak
+	}
+	return strokeIdx, strokeAge, Clamp(strokePower, 0.0, 1.0), driftX
+}
+
+// TriggerLightning triggers a dramatic pixelfx-style forked lightning bolt striking worldPos
+// with multi-stroke re-strike flicker, persistent ground scorch/cracks, dynamic light, and sparks.
+// It reuses pre-allocated storage with zero heap allocations after warm-up and invokes
 // OnLightningStrike and OnThunder callbacks when registered.
 func (c *WeatherComponent) TriggerLightning(worldPos Vector, intensity float64) {
 	if c == nil {
@@ -360,13 +510,20 @@ func (c *WeatherComponent) TriggerLightning(worldPos Vector, intensity float64) 
 	intensity = Clamp(intensity, 0.2, 1.0)
 	c.lightningActive = true
 	c.lightningAge = 0
-	c.lightningDuration = c.nextRandRange(0.48, 0.70)
+	c.lightningDuration = lightningTotalDur
 	c.lightningPeak = intensity
-	c.LightningAlpha = Clamp(intensity*0.92, 0.0, 1.0)
+	c.lightningStrokeIdx = 0
+	c.LightningAlpha = Clamp(intensity, 0.0, 1.0)
 	c.strikeX = worldPos.X
 	c.strikeY = worldPos.Y
 	c.hasStrikeBolt = true
+	c.strikeOnWater = c.WaterFilter != nil && c.WaterFilter(worldPos.X, worldPos.Y)
+	c.pendingSparkStroke = 0
+	c.pendingSparkStrength = intensity
 	c.generateLightningBolt(worldPos.X, worldPos.Y, intensity)
+	if !c.strikeOnWater {
+		c.addScorch(worldPos.X, worldPos.Y, intensity)
+	}
 
 	if c.OnLightningStrike != nil {
 		c.OnLightningStrike(worldPos, intensity)
@@ -386,70 +543,82 @@ func (c *WeatherComponent) LastStrikePos() (Vector, bool) {
 }
 
 func (c *WeatherComponent) generateLightningBolt(sx, sy, intensity float64) {
-	const segCap = 64
+	const segCap = 96
 	if cap(c.lightningSegs) < segCap {
 		c.lightningSegs = make([]lightningSeg, 0, segCap)
 	} else {
 		c.lightningSegs = c.lightningSegs[:0]
 	}
 
-	startX := sx + c.nextRandRange(-55.0, 55.0)
-	startY := sy - c.nextRandRange(280.0, 420.0)
-	trunkSteps := 10 + int(c.nextRandFloat()*5.0) // 10..14 trunk segments
-	if trunkSteps > 14 {
-		trunkSteps = 14
+	// Pixel-crisp midpoint-displacement zigzag trunk (16 segments, adapted from pixelfx's zigzag).
+	startX := sx + c.nextRandRange(-36.0, 36.0)
+	startY := sy - c.nextRandRange(300.0, 390.0)
+	c.lightningTopY = startY
+
+	const trunkSteps = 16
+	var nodes [trunkSteps + 1]Vector
+	nodes[0] = V(math.Round(startX), math.Round(startY))
+	nodes[trunkSteps] = V(math.Round(sx), math.Round(sy))
+
+	// Recursive 4-level midpoint subdivision on fixed stack array (0 -> 16).
+	spanLen := math.Hypot(sx-startX, sy-startY)
+	off := spanLen * 0.17
+	for step := trunkSteps; step >= 2; step >>= 1 {
+		half := step >> 1
+		for i := 0; i < trunkSteps; i += step {
+			a := nodes[i]
+			b := nodes[i+step]
+			dx, dy := b.X-a.X, b.Y-a.Y
+			l := math.Hypot(dx, dy)
+			if l < 1 {
+				l = 1
+			}
+			nx, ny := -dy/l, dx/l
+			disp := c.nextRandRange(-off, off)
+			nodes[i+half] = V(
+				math.Round((a.X+b.X)*0.5+nx*disp),
+				math.Round((a.Y+b.Y)*0.5+ny*disp),
+			)
+		}
+		off *= 0.52
 	}
 
-	var nodes [16]Vector
-	nodes[0] = V(startX, startY)
-	nodes[trunkSteps] = V(sx, sy)
-
-	lat := 0.0
-	for k := 1; k < trunkSteps; k++ {
-		t := float64(k) / float64(trunkSteps)
-		env := math.Sin(t * math.Pi)
-		lat = lat*0.48 + c.nextRandRange(-26.0, 26.0)
-		nx := Lerp(startX, sx, t) + lat*(0.35+0.65*env)
-		ny := Lerp(startY, sy, t) + c.nextRandRange(-6.0, 6.0)*env
-		nodes[k] = V(nx, ny)
-	}
-
-	thickScale := 0.8 + 0.3*intensity
+	thickScale := 0.85 + 0.25*intensity
+	spanY := math.Max(1.0, sy-startY)
 	for k := 0; k < trunkSteps; k++ {
 		t := float64(k) / float64(trunkSteps)
+		midY := (nodes[k].Y + nodes[k+1].Y) * 0.5
+		topFrac := Clamp((midY-startY)/spanY, 0.0, 1.0)
+		// Top-down randomized channel breakup after final stroke (pixelfx style).
+		crumble := lightningStroke2Time + 0.24 + 0.70*(0.52*c.nextRandFloat()+0.48*topFrac)
 		c.lightningSegs = append(c.lightningSegs, lightningSeg{
-			x1:        nodes[k].X,
-			y1:        nodes[k].Y,
-			x2:        nodes[k+1].X,
-			y2:        nodes[k+1].Y,
-			thickness: Lerp(3.5, 2.0, t) * thickScale,
-			alpha:     1.0,
-			isBranch:  false,
+			x1:          nodes[k].X,
+			y1:          nodes[k].Y,
+			x2:          nodes[k+1].X,
+			y2:          nodes[k+1].Y,
+			thickness:   Lerp(3.6, 2.2, t) * thickScale,
+			alpha:       1.0,
+			crumbleTime: crumble,
+			depth:       0,
+			isBranch:    false,
 		})
 	}
 
-	numBranches := 2 + int(c.nextRandFloat()*3.0) // 2..4 diagonal branches
-	if numBranches > 4 {
-		numBranches = 4
+	// Level-1 & Level-2 branching forks thinning as they split.
+	numBranches := 3 + int(c.nextRandFloat()*3.0) // 3..5 primary forks
+	if numBranches > 5 {
+		numBranches = 5
 	}
 	sideFlip := 0
 	if c.nextRandFloat() < 0.5 {
 		sideFlip = 1
 	}
-	spanNodes := trunkSteps - 4
-	if spanNodes < 1 {
-		spanNodes = 1
-	}
-
+	spanNodes := trunkSteps - 5
 	for b := 0; b < numBranches; b++ {
 		nodeIdx := 2 + (b*spanNodes)/numBranches
-		if c.nextRandFloat() < 0.5 && nodeIdx+1 <= trunkSteps-2 {
+		if c.nextRandFloat() < 0.5 && nodeIdx+1 <= trunkSteps-3 {
 			nodeIdx++
 		}
-		if nodeIdx > trunkSteps-2 {
-			nodeIdx = trunkSteps - 2
-		}
-
 		side := 1.0
 		if (b+sideFlip)&1 == 1 {
 			side = -1.0
@@ -457,28 +626,138 @@ func (c *WeatherComponent) generateLightningBolt(sx, sy, intensity float64) {
 		dir := V(side*c.nextRandRange(0.45, 0.95), c.nextRandRange(0.55, 1.05)).Normalize()
 		bx, by := nodes[nodeIdx].X, nodes[nodeIdx].Y
 
-		branchSteps := 3 + int(c.nextRandFloat()*3.0) // 3..5 segments per branch
-		if branchSteps > 5 {
-			branchSteps = 5
+		branchSteps := 4 + int(c.nextRandFloat()*3.0) // 4..6 segments
+		if branchSteps > 6 {
+			branchSteps = 6
 		}
 		for s := 0; s < branchSteps; s++ {
 			if len(c.lightningSegs) >= cap(c.lightningSegs) {
 				break
 			}
 			u := float64(s) / float64(branchSteps)
-			stepLen := c.nextRandRange(22.0, 38.0) * (1.0 - 0.35*u)
-			nx := bx + dir.X*stepLen + c.nextRandRange(-10.0, 10.0)
-			ny := by + dir.Y*stepLen + c.nextRandRange(-4.0, 9.0)
+			stepLen := c.nextRandRange(18.0, 32.0) * (1.0 - 0.30*u)
+			nx := math.Round(bx + dir.X*stepLen + c.nextRandRange(-9.0, 9.0))
+			ny := math.Round(by + dir.Y*stepLen + c.nextRandRange(-3.0, 8.0))
+			if ny > sy-4 {
+				ny = math.Round(sy - 4)
+			}
 			c.lightningSegs = append(c.lightningSegs, lightningSeg{
-				x1:        bx,
-				y1:        by,
-				x2:        nx,
-				y2:        ny,
-				thickness: Lerp(2.1, 0.9, u) * thickScale,
-				alpha:     Lerp(0.84, 0.34, u),
-				isBranch:  true,
+				x1:          bx,
+				y1:          by,
+				x2:          nx,
+				y2:          ny,
+				thickness:   Lerp(2.1, 1.0, u) * thickScale,
+				alpha:       Lerp(0.92, 0.42, u),
+				crumbleTime: lightningStroke2Time + 0.16,
+				depth:       1,
+				isBranch:    true,
 			})
+
+			// Occasional level-2 sub-twig split off mid-fork.
+			if s == 1 && c.nextRandFloat() < 0.65 && len(c.lightningSegs)+2 < cap(c.lightningSegs) {
+				twigDir := V(dir.X*0.6+side*c.nextRandRange(0.4, 0.8), dir.Y*0.8+0.2).Normalize()
+				tx, ty := nx, ny
+				for ts := 0; ts < 2; ts++ {
+					tnx := math.Round(tx + twigDir.X*c.nextRandRange(12.0, 20.0) + c.nextRandRange(-5.0, 5.0))
+					tny := math.Round(ty + twigDir.Y*c.nextRandRange(12.0, 20.0) + c.nextRandRange(-2.0, 5.0))
+					if tny > sy-4 {
+						tny = math.Round(sy - 4)
+					}
+					c.lightningSegs = append(c.lightningSegs, lightningSeg{
+						x1:          tx,
+						y1:          ty,
+						x2:          tnx,
+						y2:          tny,
+						thickness:   Lerp(1.3, 0.8, float64(ts)*0.5) * thickScale,
+						alpha:       Lerp(0.75, 0.35, float64(ts)*0.5),
+						crumbleTime: lightningStroke2Time + 0.12,
+						depth:       2,
+						isBranch:    true,
+					})
+					tx, ty = tnx, tny
+				}
+			}
+
 			bx, by = nx, ny
+		}
+	}
+}
+
+func (c *WeatherComponent) addScorch(sx, sy, intensity float64) {
+	if c.ScorchDuration <= 0 {
+		return
+	}
+	slot := c.scorchNextSlot
+	c.scorchNextSlot = (c.scorchNextSlot + 1) % weatherMaxScorches
+
+	sc := &c.scorches[slot]
+	sc.active = true
+	sc.x = math.Round(sx)
+	sc.y = math.Round(sy)
+	sc.age = 0
+	sc.fadeDuration = c.ScorchDuration
+	sc.heatDuration = math.Min(2.8, c.ScorchDuration*0.45)
+	sc.intensity = intensity
+	sc.seed = c.rngState ^ uint64(int64(sx)*73856093) ^ uint64(int64(sy)*19349663)
+	sc.crackCount = 0
+
+	// Generate 6 radiating Lichtenberg ground cracks lying flat in perspective ellipse (sy ~ 0.45).
+	const reach = 42.0
+	const crackStep = 5.5
+	for i := 0; i < 6; i++ {
+		var baseAng float64
+		if i%2 == 0 {
+			baseAng = c.nextRandRange(-0.55, 0.65)
+		} else {
+			baseAng = math.Pi + c.nextRandRange(-0.65, 0.55)
+		}
+		branchLen := reach * c.nextRandRange(0.55, 1.0)
+		ang := baseAng
+		cx := sc.x + c.nextRandRange(-2.0, 2.0)
+		cy := sc.y + c.nextRandRange(-1.0, 2.0)
+		dist := 0.0
+		for dist < branchLen && sc.crackCount < weatherMaxCrackSegments {
+			ang += c.nextRandRange(-0.36, 0.36)
+			nx := cx + math.Cos(ang)*crackStep
+			ny := cy + math.Sin(ang)*crackStep*0.46
+			dist += crackStep
+			sc.cracks[sc.crackCount] = lightningCrackSeg{
+				x1:       cx,
+				y1:       cy,
+				x2:       nx,
+				y2:       ny,
+				distNorm: Clamp(dist/reach, 0.0, 1.0),
+				width:    Lerp(2.4, 1.0, Clamp(dist/reach, 0.0, 1.0)),
+			}
+			sc.crackCount++
+
+			// Sub-crack fork
+			if dist > 10 && dist < branchLen*0.75 && c.nextRandFloat() < 0.28 && sc.crackCount+2 < weatherMaxCrackSegments {
+				subSide := 1.0
+				if c.nextRandFloat() < 0.5 {
+					subSide = -1.0
+				}
+				subAng := ang + subSide*c.nextRandRange(0.55, 1.15)
+				fx, fy := nx, ny
+				fd := dist
+				for sub := 0; sub < 2 && sc.crackCount < weatherMaxCrackSegments; sub++ {
+					subAng += c.nextRandRange(-0.25, 0.25)
+					fnx := fx + math.Cos(subAng)*(crackStep*0.85)
+					fny := fy + math.Sin(subAng)*(crackStep*0.85)*0.46
+					fd += crackStep * 0.85
+					sc.cracks[sc.crackCount] = lightningCrackSeg{
+						x1:       fx,
+						y1:       fy,
+						x2:       fnx,
+						y2:       fny,
+						distNorm: Clamp(fd/reach, 0.0, 1.0),
+						width:    1.1,
+					}
+					sc.crackCount++
+					fx, fy = fnx, fny
+				}
+			}
+			cx, cy = nx, ny
 		}
 	}
 }

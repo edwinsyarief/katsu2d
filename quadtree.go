@@ -75,6 +75,26 @@ func (q *Quadtree) PruneDead(w *teishoku.World) int {
 	return q.root.pruneDead(w)
 }
 
+// PruneDeadInBounds removes all dead or invalid entities whose quadtree nodes intersect
+// bounds, collapsing empty child subtrees back to the node pool. This avoids walking
+// unrelated regions of the world when unloading a single streamed chunk.
+func (q *Quadtree) PruneDeadInBounds(w *teishoku.World, bounds Rectangle) int {
+	if q == nil || q.root == nil || w == nil || bounds.IsEmpty() {
+		return 0
+	}
+	return q.root.pruneDeadInBounds(w, bounds)
+}
+
+// RemoveInBounds removes all entities positioned inside bounds from the quadtree in-place,
+// releasing any completely covered subtrees in O(subtree) without per-entity ECS lookups.
+// Returns the number of removed entity entries.
+func (q *Quadtree) RemoveInBounds(bounds Rectangle) int {
+	if q == nil || q.root == nil || bounds.IsEmpty() {
+		return 0
+	}
+	return q.root.removeInBounds(bounds)
+}
+
 // Query returns all entities within the given rectangular bounds.
 func (q *Quadtree) Query(bounds Rectangle) []teishoku.Entity {
 	return q.QueryInto(bounds, nil)
@@ -250,4 +270,105 @@ func (n *quadtreeNode) pruneDead(w *teishoku.World) int {
 		}
 	}
 	return pruned
+}
+
+func rectContainsRect(outer, inner Rectangle) bool {
+	return inner.Min.X >= outer.Min.X &&
+		inner.Min.Y >= outer.Min.Y &&
+		inner.Max.X <= outer.Max.X &&
+		inner.Max.Y <= outer.Max.Y
+}
+
+func (n *quadtreeNode) countAndReleaseChildren() int {
+	if n.children[0] == nil {
+		cnt := len(n.objects)
+		n.objects = n.objects[:0]
+		return cnt
+	}
+	removed := 0
+	for i, child := range n.children {
+		if child != nil {
+			removed += child.countAndReleaseChildren()
+			child.builder = nil
+			nodePool.Put(child)
+			n.children[i] = nil
+		}
+	}
+	return removed
+}
+
+func (n *quadtreeNode) pruneDeadInBounds(w *teishoku.World, bounds Rectangle) int {
+	if !n.bounds.Intersects(bounds) {
+		return 0
+	}
+	if n.children[0] == nil {
+		kept := 0
+		pruned := 0
+		for _, e := range n.objects {
+			if w.IsValid(e) && n.builder.Get(e) != nil {
+				n.objects[kept] = e
+				kept++
+			} else {
+				pruned++
+			}
+		}
+		n.objects = n.objects[:kept]
+		return pruned
+	}
+
+	pruned := 0
+	allEmptyLeaves := true
+	for _, child := range n.children {
+		pruned += child.pruneDeadInBounds(w, bounds)
+		if child.children[0] != nil || len(child.objects) > 0 {
+			allEmptyLeaves = false
+		}
+	}
+	if allEmptyLeaves {
+		for i, child := range n.children {
+			child.release()
+			n.children[i] = nil
+		}
+	}
+	return pruned
+}
+
+func (n *quadtreeNode) removeInBounds(bounds Rectangle) int {
+	if !n.bounds.Intersects(bounds) {
+		return 0
+	}
+	if rectContainsRect(bounds, n.bounds) {
+		return n.countAndReleaseChildren()
+	}
+	if n.children[0] == nil {
+		kept := 0
+		removed := 0
+		for _, e := range n.objects {
+			t := n.builder.Get(e)
+			if t == nil || bounds.Contains(Vector(t.Position)) {
+				removed++
+				continue
+			}
+			n.objects[kept] = e
+			kept++
+		}
+		n.objects = n.objects[:kept]
+		return removed
+	}
+
+	removed := 0
+	allEmptyLeaves := true
+	for _, child := range n.children {
+		removed += child.removeInBounds(bounds)
+		if child.children[0] != nil || len(child.objects) > 0 {
+			allEmptyLeaves = false
+		}
+	}
+	if allEmptyLeaves {
+		for i, child := range n.children {
+			child.release()
+			n.children[i] = nil
+		}
+	}
+	return removed
 }

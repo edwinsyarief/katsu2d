@@ -225,7 +225,13 @@ func (s *GrassControllerSystem) Update(w *teishoku.World, dt float64) {
 
 		if controller.Quadtree != nil && controller.Quadtree.root != nil {
 			if autoPrune {
-				controller.PruneDead(w)
+				if controller.skipNextAutoPrune {
+					controller.skipNextAutoPrune = false
+				} else {
+					controller.PruneDead(w)
+				}
+			} else if controller.skipNextAutoPrune {
+				controller.skipNextAutoPrune = false
 			}
 			needsPrune := s.applyExternalForceSources(w, controller)
 			if s.applyStrongWindGusts(w, controller) {

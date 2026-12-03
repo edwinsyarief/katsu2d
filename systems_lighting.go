@@ -440,6 +440,12 @@ func (s *LightingSystem) ensureTargets(screenW, screenH int, needObjectBuffers b
 	return lw, lh
 }
 
+func newOffscreenImage(w, h int) *ebiten.Image {
+	return ebiten.NewImageWithOptions(image.Rect(0, 0, w, h), &ebiten.NewImageOptions{
+		Unmanaged: true,
+	})
+}
+
 func ensureOffscreenImage(img *ebiten.Image, w, h int) *ebiten.Image {
 	if img != nil {
 		b := img.Bounds()
@@ -448,7 +454,7 @@ func ensureOffscreenImage(img *ebiten.Image, w, h int) *ebiten.Image {
 		}
 		img.Deallocate()
 	}
-	return ebiten.NewImage(w, h)
+	return newOffscreenImage(w, h)
 }
 
 func (s *LightingSystem) resolveAmbientAndDaylight(w *teishoku.World, cam *ActiveCamera) (color.RGBA, float64) {
@@ -494,8 +500,17 @@ func (s *LightingSystem) resolveAmbientAndDaylight(w *teishoku.World, cam *Activ
 					continue
 				}
 				wgt := 1.0
-				if wc.ZoneFilter != nil && hasCam {
-					wgt = Clamp(wc.ZoneFilter(camPos.X, camPos.Y), 0.0, 1.0)
+				if wc.ZoneFilter != nil {
+					wgt = 0.0
+					if hasCam {
+						wgt = Clamp(wc.ZoneFilter(camPos.X, camPos.Y), 0.0, 1.0)
+					}
+					if wc.hasStrikeBolt {
+						strikeW := Clamp(wc.ZoneFilter(wc.strikeX, wc.strikeY), 0.0, 1.0) * 0.85
+						if strikeW > wgt {
+							wgt = strikeW
+						}
+					}
 				}
 				flash := wc.LightningAlpha * wgt
 				if flash > maxFlash {
@@ -1957,11 +1972,7 @@ func (s *LightingSystem) renderLightmaps(
 					s.singleLightBuf.DrawTriangles(s.shadowVerts, s.shadowInds, whiteDot, &s.shadowDrawOpts)
 				}
 				if wantDaylightShadow && len(s.dayShadowInds) > 0 {
-					if s.daylightShadowBuf == nil {
-						s.daylightShadowBuf = ebiten.NewImage(lw, lh)
-					} else {
-						s.daylightShadowBuf = ensureOffscreenImage(s.daylightShadowBuf, lw, lh)
-					}
+					s.daylightShadowBuf = ensureOffscreenImage(s.daylightShadowBuf, lw, lh)
 					if !hasDaylightShadows {
 						s.daylightShadowBuf.Clear()
 						hasDaylightShadows = true
@@ -1981,7 +1992,7 @@ func (s *LightingSystem) renderLightmaps(
 			nightBloom := s.bloomStrength * (1.0 - daylightFactor*0.85) * 0.45
 			dayBeam := 0.0
 			if wantDaylightBeam {
-				dayBeam = l.DaylightVisible * daylightFactor * 0.22
+				dayBeam = l.DaylightVisible * daylightFactor * 0.22 * Clamp(intensity, 0.5, 2.4)
 			}
 			addWeight := float32(math.Max(nightBloom, dayBeam))
 			if addWeight > 0.004 {

@@ -489,7 +489,7 @@ func (s *DualGridSystem) acquireChunkImage(chunkPx int) *ebiten.Image {
 		}
 		img.Deallocate()
 	}
-	return ebiten.NewImage(chunkPx, chunkPx)
+	return newOffscreenImage(chunkPx, chunkPx)
 }
 
 func (s *DualGridSystem) recycleChunkImage(img *ebiten.Image) {
@@ -654,6 +654,7 @@ func NewDualGridTilePainter(
 
 	verts := make([]ebiten.Vertex, 0, 2048)
 	inds := make([]uint16, 0, 3072)
+	var matCache []DualMaterialID
 
 	return func(dst *ebiten.Image, chunk *WorldChunk, tileSize int) {
 		if dst == nil || chunk == nil || chunk.Size <= 0 || tileSize <= 0 {
@@ -673,22 +674,38 @@ func NewDualGridTilePainter(
 			return
 		}
 
-		sampleMat := func(tx, ty int) DualMaterialID {
-			if tx < 0 {
-				tx = 0
-			} else if tx >= worldW {
-				tx = worldW - 1
-			}
+		cs := chunk.Size
+		baseTX := chunk.CX * cs
+		baseTY := chunk.CY * cs
+
+		// Cache the (cs+2)x(cs+2) tile material neighborhood once per chunk bake so each
+		// logical tile is sampled once instead of 4x across shared dual-grid corners.
+		stride := cs + 2
+		needed := stride * stride
+		if cap(matCache) < needed {
+			matCache = make([]DualMaterialID, needed)
+		} else {
+			matCache = matCache[:needed]
+		}
+		for sy := 0; sy < stride; sy++ {
+			ty := baseTY + sy - 1
 			if ty < 0 {
 				ty = 0
 			} else if ty >= worldH {
 				ty = worldH - 1
 			}
-			return mapTile(tx, ty, gen.TileAt(tx, ty), gen.BiomeAt(tx, ty))
+			rowOff := sy * stride
+			for sx := 0; sx < stride; sx++ {
+				tx := baseTX + sx - 1
+				if tx < 0 {
+					tx = 0
+				} else if tx >= worldW {
+					tx = worldW - 1
+				}
+				matCache[rowOff+sx] = mapTile(tx, ty, gen.TileAt(tx, ty), gen.BiomeAt(tx, ty))
+			}
 		}
 
-		baseTX := chunk.CX * chunk.Size
-		baseTY := chunk.CY * chunk.Size
 		dstTS := float32(tileSize)
 		halfTS := dstTS * 0.5
 		atlasTS := float32(tileset.TileSize())
@@ -696,11 +713,13 @@ func NewDualGridTilePainter(
 		verts = verts[:0]
 		inds = inds[:0]
 
-		for ly := 0; ly <= chunk.Size; ly++ {
+		for ly := 0; ly <= cs; ly++ {
 			ty := baseTY + ly
 			y0 := float32(ly)*dstTS - halfTS
 			y1 := y0 + dstTS
-			for lx := 0; lx <= chunk.Size; lx++ {
+			rowTop := ly * stride
+			rowBot := (ly + 1) * stride
+			for lx := 0; lx <= cs; lx++ {
 				if len(verts)+16 > dualGridMaxBatchVerts {
 					dst.DrawTriangles(verts, inds, atlas, nil)
 					verts = verts[:0]
@@ -710,10 +729,10 @@ func NewDualGridTilePainter(
 				x0 := float32(lx)*dstTS - halfTS
 				x1 := x0 + dstTS
 
-				tl := sampleMat(tx-1, ty-1)
-				tr := sampleMat(tx, ty-1)
-				bl := sampleMat(tx-1, ty)
-				br := sampleMat(tx, ty)
+				tl := matCache[rowTop+lx]
+				tr := matCache[rowTop+lx+1]
+				bl := matCache[rowBot+lx]
+				br := matCache[rowBot+lx+1]
 
 				verts, inds = appendDualGridCellQuads(
 					verts, inds,

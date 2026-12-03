@@ -80,6 +80,45 @@ func WithWorldFallbackColor(col color.RGBA) WorldSystemOption {
 	}
 }
 
+// WithWorldMaxChunkLoadsPerFrame caps the number of off-screen prefetch chunks loaded
+// (GPU-baked + OnChunkLoad spawned) per Update tick to eliminate chunk-boundary frame
+// spikes. Chunks currently visible inside ActiveCamera.ViewBounds always load immediately
+// so spawning, teleporting, and camera cuts never show blank terrain.
+// Default 0 means unlimited (all margin chunks load in a single Update).
+func WithWorldMaxChunkLoadsPerFrame(n int) WorldSystemOption {
+	return func(s *WorldSystem) {
+		if n < 0 {
+			n = 0
+		}
+		s.maxLoadsPerFrame = n
+	}
+}
+
+// WithWorldMaxChunkUnloadsPerFrame caps the number of distant chunks unloaded per Update
+// tick (farthest-first) to avoid single-frame entity removal and GC spikes.
+// UnloadAll always unloads every chunk immediately regardless of this cap.
+// Default 0 means unlimited.
+func WithWorldMaxChunkUnloadsPerFrame(n int) WorldSystemOption {
+	return func(s *WorldSystem) {
+		if n < 0 {
+			n = 0
+		}
+		s.maxUnloadsPerFrame = n
+	}
+}
+
+// WithWorldPrewarmPool pre-allocates up to count reusable unmanaged chunk-sized GPU images
+// into WorldSystem's image pool on the first Update tick, preventing cold-start GPU texture
+// creation stalls while exploring new areas.
+func WithWorldPrewarmPool(count int) WorldSystemOption {
+	return func(s *WorldSystem) {
+		if count < 0 {
+			count = 0
+		}
+		s.prewarmPoolCount = count
+	}
+}
+
 // WorldSystem streams, bakes, caches, and draws visible WorldGenerator chunks
 // around the active camera using a bounded GPU image pool.
 type WorldSystem struct {
@@ -92,6 +131,11 @@ type WorldSystem struct {
 	onChunkLoad   ChunkLoadHook
 	onChunkUnload ChunkUnloadHook
 	fallbackColor color.RGBA
+
+	maxLoadsPerFrame   int
+	maxUnloadsPerFrame int
+	prewarmPoolCount   int
+	poolPrewarmed      bool
 
 	imagePool       []*ebiten.Image
 	maxPooledImages int
@@ -173,56 +217,131 @@ func (s *WorldSystem) Update(w *teishoku.World, dt float64) {
 	unloadMaxCY := rawVisMaxCY + cfg.UnloadMarginChunks
 
 	chunkPx := cfg.ChunkSize * cfg.TileSize
+	if s.prewarmPoolCount > 0 && !s.poolPrewarmed {
+		s.PrewarmPool(s.prewarmPoolCount)
+		s.poolPrewarmed = true
+	}
 
-	// Unload chunks outside the unload margin and re-bake any dirty loaded chunks.
-	writeIdx := 0
-	for _, c := range s.loadedChunks {
-		if !hasVis || c.CX < unloadMinCX || c.CX > unloadMaxCX || c.CY < unloadMinCY || c.CY > unloadMaxCY {
-			s.unloadChunk(w, c)
-			continue
+	camCenterCX := (viewBounds.Min.X+viewBounds.Max.X)*0.5/chunkPixelSize - 0.5
+	camCenterCY := (viewBounds.Min.Y+viewBounds.Max.Y)*0.5/chunkPixelSize - 0.5
+
+	// Step 1: Unload distant chunks outside the unload margin (farthest-first when budgeted)
+	// so freed unmanaged chunk images return to the pool before new chunks load this frame.
+	if s.maxUnloadsPerFrame <= 0 {
+		writeIdx := 0
+		for _, c := range s.loadedChunks {
+			if !hasVis || c.CX < unloadMinCX || c.CX > unloadMaxCX || c.CY < unloadMinCY || c.CY > unloadMaxCY {
+				s.unloadChunk(w, c)
+				continue
+			}
+			if c.Dirty {
+				if c.image == nil {
+					c.image = s.acquireChunkImage(chunkPx)
+				}
+				s.bakeChunk(c.image, c)
+				c.Dirty = false
+			}
+			s.loadedChunks[writeIdx] = c
+			writeIdx++
 		}
-		if c.Dirty {
+		if writeIdx < len(s.loadedChunks) {
+			clear(s.loadedChunks[writeIdx:])
+			s.loadedChunks = s.loadedChunks[:writeIdx]
+		}
+	} else {
+		for unloaded := 0; unloaded < s.maxUnloadsPerFrame; unloaded++ {
+			bestIdx := -1
+			bestDistSq := -1.0
+			for i, c := range s.loadedChunks {
+				if hasVis && c.CX >= unloadMinCX && c.CX <= unloadMaxCX && c.CY >= unloadMinCY && c.CY <= unloadMaxCY {
+					continue
+				}
+				dx := float64(c.CX) - camCenterCX
+				dy := float64(c.CY) - camCenterCY
+				dSq := dx*dx + dy*dy
+				if dSq > bestDistSq {
+					bestDistSq = dSq
+					bestIdx = i
+				}
+			}
+			if bestIdx < 0 {
+				break
+			}
+			s.unloadChunk(w, s.loadedChunks[bestIdx])
+			last := len(s.loadedChunks) - 1
+			s.loadedChunks[bestIdx] = s.loadedChunks[last]
+			s.loadedChunks[last] = nil
+			s.loadedChunks = s.loadedChunks[:last]
+		}
+		for _, c := range s.loadedChunks {
+			if !c.Dirty {
+				continue
+			}
 			if c.image == nil {
 				c.image = s.acquireChunkImage(chunkPx)
 			}
 			s.bakeChunk(c.image, c)
 			c.Dirty = false
 		}
-		s.loadedChunks[writeIdx] = c
-		writeIdx++
-	}
-	if writeIdx < len(s.loadedChunks) {
-		clear(s.loadedChunks[writeIdx:])
-		s.loadedChunks = s.loadedChunks[:writeIdx]
 	}
 
-	// Stream in any unloaded chunks within the load margin.
+	// Step 2: Stream in unloaded chunks within the load margin.
+	// Visible chunks always load immediately (preventing blank holes on spawn/teleport/zoom),
+	// while off-screen prefetch margin chunks respect maxLoadsPerFrame (closest-first).
 	if hasVis {
 		loadMinCX := max(0, rawVisMinCX-cfg.LoadMarginChunks)
 		loadMinCY := max(0, rawVisMinCY-cfg.LoadMarginChunks)
 		loadMaxCX := min(cfg.ChunksX-1, rawVisMaxCX+cfg.LoadMarginChunks)
 		loadMaxCY := min(cfg.ChunksY-1, rawVisMaxCY+cfg.LoadMarginChunks)
 
-		for cy := loadMinCY; cy <= loadMaxCY; cy++ {
-			for cx := loadMinCX; cx <= loadMaxCX; cx++ {
-				c := s.gen.ChunkAt(cx, cy)
-				if c == nil || c.Loaded {
-					continue
+		if s.maxLoadsPerFrame <= 0 {
+			for cy := loadMinCY; cy <= loadMaxCY; cy++ {
+				for cx := loadMinCX; cx <= loadMaxCX; cx++ {
+					c := s.gen.ChunkAt(cx, cy)
+					if c == nil || c.Loaded {
+						continue
+					}
+					s.loadChunk(w, c, chunkPx)
 				}
-				img := s.acquireChunkImage(chunkPx)
-				s.bakeChunk(img, c)
-				c.image = img
-				c.Loaded = true
-				c.Dirty = false
-				if s.onChunkLoad != nil && w != nil {
-					entities := s.onChunkLoad(w, c)
-					if len(entities) > 0 {
-						c.StreamedEntities = append(c.StreamedEntities[:0], entities...)
-					} else {
-						c.StreamedEntities = c.StreamedEntities[:0]
+			}
+		} else {
+			loadedThisFrame := 0
+			if visMinCX <= visMaxCX && visMinCY <= visMaxCY {
+				for cy := visMinCY; cy <= visMaxCY; cy++ {
+					for cx := visMinCX; cx <= visMaxCX; cx++ {
+						c := s.gen.ChunkAt(cx, cy)
+						if c == nil || c.Loaded {
+							continue
+						}
+						s.loadChunk(w, c, chunkPx)
+						loadedThisFrame++
 					}
 				}
-				s.loadedChunks = append(s.loadedChunks, c)
+			}
+			for loadedThisFrame < s.maxLoadsPerFrame {
+				var best *WorldChunk
+				bestDistSq := math.Inf(1)
+				for cy := loadMinCY; cy <= loadMaxCY; cy++ {
+					dy := float64(cy) - camCenterCY
+					dySq := dy * dy
+					for cx := loadMinCX; cx <= loadMaxCX; cx++ {
+						c := s.gen.ChunkAt(cx, cy)
+						if c == nil || c.Loaded {
+							continue
+						}
+						dx := float64(cx) - camCenterCX
+						dSq := dx*dx + dySq
+						if dSq < bestDistSq {
+							bestDistSq = dSq
+							best = c
+						}
+					}
+				}
+				if best == nil {
+					break
+				}
+				s.loadChunk(w, best, chunkPx)
+				loadedThisFrame++
 			}
 		}
 	}
@@ -339,6 +458,42 @@ func (s *WorldSystem) Dispose() {
 	s.stats.VisibleChunks = 0
 	s.stats.StreamedEntities = 0
 	s.stats.PooledImages = 0
+	s.poolPrewarmed = false
+}
+
+// PrewarmPool pre-allocates reusable unmanaged chunk-sized GPU images into the image pool
+// up to min(count, maxPooledImages) so chunk streaming avoids cold-start GPU allocations.
+func (s *WorldSystem) PrewarmPool(count int) {
+	if s == nil || s.gen == nil || count <= 0 {
+		return
+	}
+	cfg := s.gen.config
+	chunkPx := cfg.ChunkSize * cfg.TileSize
+	if chunkPx <= 0 {
+		return
+	}
+	target := min(count, s.maxPooledImages)
+	for len(s.imagePool) < target {
+		s.imagePool = append(s.imagePool, newOffscreenImage(chunkPx, chunkPx))
+	}
+	s.stats.PooledImages = len(s.imagePool)
+}
+
+func (s *WorldSystem) loadChunk(w *teishoku.World, c *WorldChunk, chunkPx int) {
+	img := s.acquireChunkImage(chunkPx)
+	s.bakeChunk(img, c)
+	c.image = img
+	c.Loaded = true
+	c.Dirty = false
+	if s.onChunkLoad != nil && w != nil {
+		entities := s.onChunkLoad(w, c)
+		if len(entities) > 0 {
+			c.StreamedEntities = append(c.StreamedEntities[:0], entities...)
+		} else {
+			c.StreamedEntities = c.StreamedEntities[:0]
+		}
+	}
+	s.loadedChunks = append(s.loadedChunks, c)
 }
 
 // Stats returns the latest WorldStreamStats snapshot.
@@ -397,7 +552,7 @@ func (s *WorldSystem) acquireChunkImage(chunkPx int) *ebiten.Image {
 		}
 		img.Deallocate()
 	}
-	return ebiten.NewImage(chunkPx, chunkPx)
+	return newOffscreenImage(chunkPx, chunkPx)
 }
 
 func (s *WorldSystem) unloadChunk(w *teishoku.World, c *WorldChunk) {

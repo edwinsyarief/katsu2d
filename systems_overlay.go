@@ -233,7 +233,7 @@ func (s *CinematicOverlaySystem) ensureTarget(width, height int) {
 		s.target.Deallocate()
 		s.target = nil
 	}
-	s.target = ebiten.NewImage(width, height)
+	s.target = newOffscreenImage(width, height)
 }
 
 func (s *CinematicOverlaySystem) onEngineLayoutChanged(evt EngineLayoutChangedEvent) {

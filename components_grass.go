@@ -254,6 +254,7 @@ type GrassControllerComponent struct {
 	Orderable             bool
 	Z                     float64
 	emptyInitialArea      bool
+	skipNextAutoPrune     bool
 }
 
 // NewGrassControllerComponent creates a GrassControllerComponent, builds its spatial quadtree
@@ -483,6 +484,29 @@ func (c *GrassControllerComponent) PruneDead(w *teishoku.World) int {
 		return 0
 	}
 	return c.Quadtree.PruneDead(w)
+}
+
+// PruneDeadInBounds removes despawned or invalid grass blade entities overlapping bounds
+// from the spatial quadtree without scanning unrelated regions of the world.
+func (c *GrassControllerComponent) PruneDeadInBounds(w *teishoku.World, bounds Rectangle) int {
+	if c == nil || c.Quadtree == nil || w == nil {
+		return 0
+	}
+	removed := c.Quadtree.PruneDeadInBounds(w, bounds)
+	c.skipNextAutoPrune = true
+	return removed
+}
+
+// RemoveBladesInBounds removes all grass blade entries positioned inside bounds from the
+// spatial quadtree in O(chunk) time. Intended for WorldSystem OnChunkUnload hooks so
+// unloading a streamed chunk avoids a full-world quadtree PruneDead traversal.
+func (c *GrassControllerComponent) RemoveBladesInBounds(bounds Rectangle) int {
+	if c == nil || c.Quadtree == nil {
+		return 0
+	}
+	removed := c.Quadtree.RemoveInBounds(bounds)
+	c.skipNextAutoPrune = true
+	return removed
 }
 
 // SetForcePositions replaces the active external force sources while reusing slice capacity.

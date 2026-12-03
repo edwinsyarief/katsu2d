@@ -32,6 +32,7 @@ const (
 	orderKindLineWhole
 	orderKindLineSegment
 	orderKindRibbon
+	orderKindLightningBolt
 )
 
 type spriteRenderEntry struct {

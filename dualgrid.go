@@ -940,7 +940,7 @@ func (t *DualGridTileset) BuildAtlas() *ebiten.Image {
 	}
 
 	ts := t.tileSize
-	atlas := ebiten.NewImage(maxSlots*ts, len(t.materials)*ts)
+	atlas := newOffscreenImage(maxSlots*ts, len(t.materials)*ts)
 	var op ebiten.DrawImageOptions
 	for i := range t.materials {
 		rowImg := t.materials[i].rowImg

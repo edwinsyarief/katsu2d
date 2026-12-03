@@ -62,7 +62,7 @@ type LayerSystem struct {
 // NewLayerSystem creates a new layer renderer with specified dimensions
 // and optional configuration through LayerOptions.
 func NewLayerSystem(width, height int, opts ...LayerOption) *LayerSystem {
-	buffer := ebiten.NewImage(width, height)
+	buffer := newOffscreenImage(width, height)
 	ls := &LayerSystem{
 		batchRenderer: NewBatchRenderer(),
 		buffer:        buffer,

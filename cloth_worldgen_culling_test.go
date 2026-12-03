@@ -988,3 +988,122 @@ func BenchmarkShadowPreCull10K(b *testing.B) {
 		shadowSys.Draw(w, rdr)
 	}
 }
+
+func TestWorldSystemBudgetedStreamingAndPrewarm(t *testing.T) {
+	gen, err := NewWorldGenerator(WorldGenConfig{
+		WorldName:          "budget_stream",
+		Seed:               99,
+		ChunksX:            12,
+		ChunksY:            12,
+		ChunkSize:          8,
+		TileSize:           16,
+		LoadMarginChunks:   1,
+		UnloadMarginChunks: 2,
+		MaxPooledImages:    32,
+		Biomes:             testWorldBiomes(),
+	})
+	if err != nil {
+		t.Fatalf("NewWorldGenerator failed: %v", err)
+	}
+
+	w := teishoku.NewWorld(256)
+	teishoku.AddResource(w.Resources(), &ActiveCamera{
+		HasCamera:  true,
+		Position:   V(256, 256),
+		Zoom:       1.0,
+		ViewBounds: NewRectangle(192, 192, 320, 320),
+	})
+
+	loadCount := 0
+	unloadCount := 0
+	ws := NewWorldSystem(
+		gen,
+		WithWorldMaxChunkLoadsPerFrame(1),
+		WithWorldMaxChunkUnloadsPerFrame(1),
+		WithWorldPrewarmPool(12),
+		WithWorldOnChunkLoad(func(_ *teishoku.World, _ *WorldChunk) []teishoku.Entity {
+			loadCount++
+			return nil
+		}),
+		WithWorldOnChunkUnload(func(_ *teishoku.World, _ *WorldChunk) {
+			unloadCount++
+		}),
+	)
+	defer ws.Dispose()
+	ws.Initialize(w)
+
+	ws.Update(w, 1.0/60.0)
+	stats := ws.Stats()
+	if stats.VisibleChunks != 4 || stats.LoadedChunks != 4 || loadCount != 4 {
+		t.Fatalf("expected 4 visible chunks loaded on frame 1, got vis=%d loaded=%d loadCount=%d", stats.VisibleChunks, stats.LoadedChunks, loadCount)
+	}
+	if stats.PooledImages != 8 {
+		t.Fatalf("expected 8 pooled images remaining after prewarm(12) - 4 loads, got %d", stats.PooledImages)
+	}
+
+	for frame := 2; frame <= 13; frame++ {
+		ws.Update(w, 1.0/60.0)
+		wantLoaded := 4 + (frame - 1)
+		if ws.Stats().LoadedChunks != wantLoaded {
+			t.Fatalf("frame %d: expected %d loaded chunks, got %d", frame, wantLoaded, ws.Stats().LoadedChunks)
+		}
+	}
+
+	cam := GetActiveCamera(w)
+	cam.Position = V(1408, 1408)
+	cam.ViewBounds = NewRectangle(1344, 1344, 1472, 1472)
+
+	unloadBefore := unloadCount
+	ws.Update(w, 1.0/60.0)
+	if unloadCount-unloadBefore != 1 {
+		t.Fatalf("expected 1 chunk unloaded per frame with budget=1, got %d", unloadCount-unloadBefore)
+	}
+	for cy := 10; cy <= 11; cy++ {
+		for cx := 10; cx <= 11; cx++ {
+			if !gen.ChunkAt(cx, cy).Loaded {
+				t.Fatalf("expected visible chunk (%d,%d) loaded immediately on teleport", cx, cy)
+			}
+		}
+	}
+}
+
+func TestQuadtreeRemoveAndPruneInBounds(t *testing.T) {
+	w := teishoku.NewWorld(512)
+	qt := NewQuadtree(w, NewRectangle(0, 0, 1024, 1024))
+	tb := teishoku.NewBuilder[TransformComponent](w)
+
+	var chunkAEnts, chunkBEnts []teishoku.Entity
+	for i := range 64 {
+		trA := NewTransformComponent()
+		trA.Position = Point{X: float64(16 + (i%8)*56), Y: float64(16 + (i/8)*56)}
+		eA := tb.NewEntityWith(trA)
+		qt.InsertAt(eA, Vector(trA.Position))
+		chunkAEnts = append(chunkAEnts, eA)
+
+		trB := NewTransformComponent()
+		trB.Position = Point{X: float64(528 + (i%8)*56), Y: float64(16 + (i/8)*56)}
+		eB := tb.NewEntityWith(trB)
+		qt.InsertAt(eB, Vector(trB.Position))
+		chunkBEnts = append(chunkBEnts, eB)
+	}
+
+	chunkABounds := NewRectangle(0, 0, 512, 512)
+	if removed := qt.RemoveInBounds(chunkABounds); removed != len(chunkAEnts) {
+		t.Fatalf("expected %d removed in chunk A, got %d", len(chunkAEnts), removed)
+	}
+	if got := len(qt.Query(chunkABounds)); got != 0 {
+		t.Fatalf("expected 0 remaining in chunk A, got %d", got)
+	}
+	chunkBBounds := NewRectangle(512, 0, 1024, 512)
+	if got := len(qt.Query(chunkBBounds)); got != len(chunkBEnts) {
+		t.Fatalf("expected all %d entries in chunk B preserved, got %d", len(chunkBEnts), got)
+	}
+
+	w.RemoveEntities(chunkBEnts[:32])
+	if pruned := qt.PruneDeadInBounds(w, chunkBBounds); pruned != 32 {
+		t.Fatalf("expected 32 pruned in chunk B, got %d", pruned)
+	}
+	if got := len(qt.Query(chunkBBounds)); got != 32 {
+		t.Fatalf("expected 32 live entries remaining in chunk B, got %d", got)
+	}
+}

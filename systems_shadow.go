@@ -351,7 +351,7 @@ func (s *ShadowRenderSystem) ensureTargets(width, height int, needBlur bool) {
 		}
 	}
 	if s.shadowTarget == nil {
-		s.shadowTarget = ebiten.NewImage(width, height)
+		s.shadowTarget = newOffscreenImage(width, height)
 	}
 
 	if !needBlur {
@@ -384,7 +384,7 @@ func (s *ShadowRenderSystem) ensureTargets(width, height int, needBlur bool) {
 		}
 	}
 	if s.blurTarget == nil {
-		s.blurTarget = ebiten.NewImage(blurW, blurH)
+		s.blurTarget = newOffscreenImage(blurW, blurH)
 	}
 
 	if !useDownsample {
@@ -403,7 +403,7 @@ func (s *ShadowRenderSystem) ensureTargets(width, height int, needBlur bool) {
 		}
 	}
 	if s.blurTempTarget == nil {
-		s.blurTempTarget = ebiten.NewImage(blurW, blurH)
+		s.blurTempTarget = newOffscreenImage(blurW, blurH)
 	}
 }
 
