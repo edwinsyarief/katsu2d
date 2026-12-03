@@ -12,26 +12,29 @@ const (
 )
 
 // BatchRenderer batches 2D quad, mesh, and triangle-strip draw calls into
-// minimal GPU submissions grouped by texture and blend mode.
+// minimal GPU submissions grouped by texture, blend mode, address mode, and anti-alias flag.
 type BatchRenderer struct {
-	screen        *ebiten.Image
-	currentImage  *ebiten.Image
-	currentBlend  ebiten.Blend
-	drawOpts      ebiten.DrawTrianglesOptions
-	vertices      []ebiten.Vertex
-	indices       []uint16
-	viewMatrix    Matrix
-	va, vb, vc    float64
-	vd, vtx, vty  float64
-	hasViewMatrix bool
+	screen           *ebiten.Image
+	currentImage     *ebiten.Image
+	currentBlend     ebiten.Blend
+	currentAddress   ebiten.Address
+	currentAntiAlias bool
+	drawOpts         ebiten.DrawTrianglesOptions
+	vertices         []ebiten.Vertex
+	indices          []uint16
+	viewMatrix       Matrix
+	va, vb, vc       float64
+	vd, vtx, vty     float64
+	hasViewMatrix    bool
 }
 
 // NewBatchRenderer creates a new BatchRenderer with pre-allocated vertex and index buffers.
 func NewBatchRenderer() *BatchRenderer {
 	return &BatchRenderer{
-		currentBlend: ebiten.BlendSourceOver,
-		vertices:     make([]ebiten.Vertex, 0, 4096),
-		indices:      make([]uint16, 0, 6144),
+		currentBlend:   ebiten.BlendSourceOver,
+		currentAddress: ebiten.AddressUnsafe,
+		vertices:       make([]ebiten.Vertex, 0, 4096),
+		indices:        make([]uint16, 0, 6144),
 	}
 }
 
@@ -81,6 +84,8 @@ func (r *BatchRenderer) Begin(screen *ebiten.Image) {
 	r.indices = r.indices[:0]
 	r.currentImage = nil
 	r.currentBlend = ebiten.BlendSourceOver
+	r.currentAddress = ebiten.AddressUnsafe
+	r.currentAntiAlias = false
 	r.hasViewMatrix = false
 	r.viewMatrix.Reset()
 }
@@ -94,47 +99,84 @@ func (r *BatchRenderer) Flush() {
 		return
 	}
 	r.drawOpts.Blend = r.currentBlend
+	r.drawOpts.Address = r.currentAddress
+	r.drawOpts.AntiAlias = r.currentAntiAlias
 	r.screen.DrawTriangles(r.vertices, r.indices, r.currentImage, &r.drawOpts)
 	r.vertices = r.vertices[:0]
 	r.indices = r.indices[:0]
 	r.currentImage = nil
 }
 
-func (r *BatchRenderer) ensureBatch(img *ebiten.Image, blend ebiten.Blend, vertexCount int) {
-	if (r.currentImage != nil && (img != r.currentImage || blend != r.currentBlend)) ||
+func (r *BatchRenderer) ensureBatch(img *ebiten.Image, blend ebiten.Blend, address ebiten.Address, antiAlias bool, vertexCount int) {
+	if (r.currentImage != nil && (img != r.currentImage || blend != r.currentBlend || address != r.currentAddress || antiAlias != r.currentAntiAlias)) ||
 		len(r.vertices)+vertexCount >= maxVertices {
 		r.Flush()
 	}
 	r.currentImage = img
 	r.currentBlend = blend
+	r.currentAddress = address
+	r.currentAntiAlias = antiAlias
 }
 
 // AddCustomMeshes appends arbitrary vertices and triangle indices using BlendSourceOver.
 func (r *BatchRenderer) AddCustomMeshes(verts []ebiten.Vertex, inds []uint16, img *ebiten.Image) {
-	r.AddCustomMeshesWithBlend(verts, inds, img, ebiten.BlendSourceOver)
+	r.AddCustomMeshesWithOptions(verts, inds, img, ebiten.BlendSourceOver, ebiten.AddressUnsafe, false)
 }
 
 // AddCustomMeshesWithBlend appends arbitrary vertices and triangle indices with a custom blend mode.
 func (r *BatchRenderer) AddCustomMeshesWithBlend(verts []ebiten.Vertex, inds []uint16, img *ebiten.Image, blend ebiten.Blend) {
-	if len(verts) == 0 || len(inds) == 0 || img == nil {
+	r.AddCustomMeshesWithOptions(verts, inds, img, blend, ebiten.AddressUnsafe, false)
+}
+
+// AddCustomMeshesWithOptions appends arbitrary vertices and triangle indices with custom
+// blend mode, texture address mode, and anti-aliasing options.
+func (r *BatchRenderer) AddCustomMeshesWithOptions(
+	verts []ebiten.Vertex,
+	inds []uint16,
+	img *ebiten.Image,
+	blend ebiten.Blend,
+	address ebiten.Address,
+	antiAlias bool,
+) {
+	r.AddCustomMeshesSliceWithOptions(verts, inds, 0, len(verts), 0, len(inds), img, blend, address, antiAlias)
+}
+
+// AddCustomMeshesSliceWithOptions appends a contiguous sub-slice of vertices and indices
+// with custom blend, address, and anti-alias options, rebasing indices by -uint16(vertStart)
+// with zero heap allocations.
+func (r *BatchRenderer) AddCustomMeshesSliceWithOptions(
+	verts []ebiten.Vertex,
+	inds []uint16,
+	vertStart, vertCount, indStart, indCount int,
+	img *ebiten.Image,
+	blend ebiten.Blend,
+	address ebiten.Address,
+	antiAlias bool,
+) {
+	if img == nil || vertCount <= 0 || indCount <= 0 ||
+		vertStart < 0 || vertStart+vertCount > len(verts) ||
+		indStart < 0 || indStart+indCount > len(inds) {
 		return
 	}
-	r.ensureBatch(img, blend, len(verts))
+	r.ensureBatch(img, blend, address, antiAlias, vertCount)
 	offset := uint16(len(r.vertices))
+	base := uint16(vertStart)
+	vertSlice := verts[vertStart : vertStart+vertCount]
 	if r.hasViewMatrix {
 		va, vb, vtx := r.va, r.vb, r.vtx
 		vc, vd, vty := r.vc, r.vd, r.vty
-		for _, v := range verts {
+		for _, v := range vertSlice {
 			x, y := float64(v.DstX), float64(v.DstY)
 			v.DstX = float32(va*x + vb*y + vtx)
 			v.DstY = float32(vc*x + vd*y + vty)
 			r.vertices = append(r.vertices, v)
 		}
 	} else {
-		r.vertices = append(r.vertices, verts...)
+		r.vertices = append(r.vertices, vertSlice...)
 	}
-	for _, idx := range inds {
-		r.indices = append(r.indices, offset+idx)
+	indSlice := inds[indStart : indStart+indCount]
+	for _, idx := range indSlice {
+		r.indices = append(r.indices, offset+(idx-base))
 	}
 }
 
@@ -165,7 +207,7 @@ func (r *BatchRenderer) AddQuadWithBlend(
 	if img == nil {
 		return
 	}
-	r.ensureBatch(img, blend, 4)
+	r.ensureBatch(img, blend, ebiten.AddressUnsafe, false, 4)
 
 	tx := pos.X - origin.X
 	ty := pos.Y - origin.Y
@@ -228,7 +270,7 @@ func (r *BatchRenderer) AddTriangleStrip(verts []ebiten.Vertex, img *ebiten.Imag
 	if len(verts) < 3 || img == nil {
 		return
 	}
-	r.ensureBatch(img, ebiten.BlendSourceOver, len(verts))
+	r.ensureBatch(img, ebiten.BlendSourceOver, ebiten.AddressUnsafe, false, len(verts))
 	offset := len(r.vertices)
 	if r.hasViewMatrix {
 		va, vb, vtx := r.va, r.vb, r.vtx

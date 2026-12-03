@@ -16,6 +16,7 @@ type FoliageSystem struct {
 	activeGustsBuf []activeGustFrameData
 	localForcesBuf []ForceSource
 	localGustsBuf  []activeGustFrameData
+	frameCounter   uint32
 	initialized    bool
 }
 
@@ -68,6 +69,7 @@ func (s *FoliageSystem) Update(w *teishoku.World, dt float64) {
 		for i := range ctrls {
 			c := &ctrls[i]
 			c.WindTime += dt
+			c.WindPhase += dt * math.Max(0.0, c.WindSpeed)
 			collectFoliageActiveGusts(c, dt, &s.activeGustsBuf)
 			controller = c
 		}
@@ -83,7 +85,7 @@ func (s *FoliageSystem) Update(w *teishoku.World, dt float64) {
 		controller.noiseTable = buildFoliageNoiseTable(controller.Noise)
 	}
 
-	windTimeSpeed := controller.WindTime * controller.WindSpeed
+	windTimeSpeed := controller.WindPhase
 	params := foliageWindParams{
 		windTimeSpeed:   windTimeSpeed,
 		rippleTime:      windTimeSpeed * 2.0,
@@ -97,16 +99,20 @@ func (s *FoliageSystem) Update(w *teishoku.World, dt float64) {
 
 	cam := s.camHandle.Get()
 	hasCamCull := cam != nil && cam.HasCamera
+	zoomThrottle := hasCamCull && cam.Zoom > 0 && cam.Zoom < 0.58
+	s.frameCounter++
+	frameCounter := s.frameCounter
 	cullPad := math.Abs(params.windForce) + 32.0
+	if controller.LocalWindBoost != nil {
+		cullPad += 48.0
+	}
 	hasAnyForces := len(controller.ExternalForceSources) > 0
 	hasAnyGusts := len(s.activeGustsBuf) > 0
 
-	s.foliageFilter.EachChunk(func(
-		transforms []TransformComponent,
-		sprites []SpriteComponent,
-		meshes []MeshComponent,
-		foliages []FoliageComponent,
-	) {
+	chunks := s.foliageFilter.Chunks()
+	for chunks.Next() {
+		entities := chunks.Entities()
+		transforms, sprites, meshes, foliages := chunks.Get()
 		for i := range foliages {
 			tr := &transforms[i]
 			spr := &sprites[i]
@@ -135,6 +141,7 @@ func (s *FoliageSystem) Update(w *teishoku.World, dt float64) {
 				pivot = V(0.5, 1.0)
 			}
 
+			needsInit := wasDirty || f.cachedVertCount != vertCount || f.cachedHeight == 0 || f.cachedPivot != pivot || len(mesh.Vertices) != vertCount
 			if wasDirty || f.cachedVertCount != vertCount || f.cachedHeight == 0 || f.cachedPivot != pivot {
 				minX, maxX, minY, maxY := getVertexBounds(mesh.BaseVertices)
 				f.cachedMinX = minX
@@ -170,6 +177,10 @@ func (s *FoliageSystem) Update(w *teishoku.World, dt float64) {
 				copy(mesh.Vertices, mesh.BaseVertices)
 			}
 
+			if zoomThrottle && !needsInit && (entities[i].ID+frameCounter)&1 != 0 {
+				continue
+			}
+
 			s.localForcesBuf = s.localForcesBuf[:0]
 			if hasAnyForces {
 				for j := range controller.ExternalForceSources {
@@ -191,9 +202,23 @@ func (s *FoliageSystem) Update(w *teishoku.World, dt float64) {
 				}
 			}
 
-			applyFoliageWind(tr, mesh, f, pivot, &params, controller, s.localForcesBuf, s.localGustsBuf)
+			bushParams := params
+			if controller.LocalWindBoost != nil {
+				localBoost := Clamp(controller.LocalWindBoost(tr.Position.X, tr.Position.Y), 0.0, 2.5)
+				if localBoost > 0 {
+					boostMul := 1.0 + localBoost*0.85
+					if bushParams.windForce < 0.01 {
+						bushParams.windForce = localBoost * 12.0 * boostMul
+					} else {
+						bushParams.windForce = bushParams.windForce * boostMul
+					}
+					bushParams.rippleStrength = bushParams.rippleStrength * boostMul
+				}
+			}
+
+			applyFoliageWind(tr, mesh, f, pivot, &bushParams, controller, s.localForcesBuf, s.localGustsBuf)
 		}
-	})
+	}
 }
 
 func collectFoliageActiveGusts(controller *FoliageControllerComponent, dt float64, out *[]activeGustFrameData) {

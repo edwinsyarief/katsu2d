@@ -1,0 +1,399 @@
+package katsu2d
+
+import (
+	"image/color"
+	"math"
+
+	"github.com/edwinsyarief/teishoku"
+)
+
+// Light2DKind selects the emission geometry of a Light2DComponent.
+type Light2DKind int
+
+const (
+	// Light2DPoint emits light radially in 360 degrees.
+	Light2DPoint Light2DKind = iota
+	// Light2DSpot emits a directional cone beam along Direction with full width ConeAngle.
+	Light2DSpot
+)
+
+const (
+	defaultLightIntensity             = 1.0
+	defaultLightFalloff               = 1.5
+	defaultLightConeAngle             = math.Pi / 3.0
+	defaultLightSoftEdge              = 0.35
+	defaultLightDaylightShadowStr     = 0.35
+	defaultOccluderOpacity            = 0.94
+	defaultOccluderSelfShadowPadding  = 0.45
+)
+
+// Light2DComponent configures a real-time 2D point or directional spotlight rendered by LightingSystem.
+type Light2DComponent struct {
+	Kind                   Light2DKind
+	Color                  color.RGBA
+	Radius                 float64
+	Intensity              float64
+	Falloff                float64
+	Direction              float64 // radians (0 = +X, pi/2 = +Y)
+	ConeAngle              float64 // full cone angle in radians (for Light2DSpot)
+	SoftEdge               float64 // angular penumbra softness in [0..1]
+	FlickerAmp             float64
+	FlickerSpeed           float64
+	FlickerPhase           float64
+	Offset                 Vector
+	CastShadows            bool
+	DaylightVisible        float64         // [0..1], e.g. 0.0 for subtle torches, 0.65 for strong flashlight
+	DaylightShadowStrength float64         // [0..1], directional shadow strength cast in daylight
+	IgnoreEntity           teishoku.Entity // Optional occluder entity ignored by this light (e.g. flashlight owner)
+	HasIgnoreEntity        bool            // Enables IgnoreEntity filtering when true
+	Enabled                bool
+}
+
+// Light2DOption configures a Light2DComponent during construction.
+type Light2DOption func(*Light2DComponent)
+
+// NewPointLight2D constructs a 360-degree radial point light with smooth defaults.
+func NewPointLight2D(radius float64, col color.RGBA, opts ...Light2DOption) Light2DComponent {
+	if radius < 0 {
+		radius = 0
+	}
+	l := Light2DComponent{
+		Kind:                   Light2DPoint,
+		Color:                  col,
+		Radius:                 radius,
+		Intensity:              defaultLightIntensity,
+		Falloff:                defaultLightFalloff,
+		SoftEdge:               defaultLightSoftEdge,
+		CastShadows:            true,
+		DaylightVisible:        0.0,
+		DaylightShadowStrength: defaultLightDaylightShadowStr,
+		Enabled:                true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&l)
+		}
+	}
+	return l
+}
+
+// NewSpotLight2D constructs a directional spotlight cone with smooth angular penumbra.
+func NewSpotLight2D(radius, coneAngleRad float64, col color.RGBA, opts ...Light2DOption) Light2DComponent {
+	if radius < 0 {
+		radius = 0
+	}
+	if coneAngleRad <= 0 {
+		coneAngleRad = defaultLightConeAngle
+	}
+	l := Light2DComponent{
+		Kind:                   Light2DSpot,
+		Color:                  col,
+		Radius:                 radius,
+		Intensity:              defaultLightIntensity,
+		Falloff:                defaultLightFalloff,
+		ConeAngle:              Clamp(coneAngleRad, 0.05, math.Pi*2.0),
+		SoftEdge:               defaultLightSoftEdge,
+		CastShadows:            true,
+		DaylightVisible:        0.0,
+		DaylightShadowStrength: defaultLightDaylightShadowStr,
+		Enabled:                true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&l)
+		}
+	}
+	return l
+}
+
+// WithLightIntensity sets the light brightness multiplier (typically 0..2.5).
+func WithLightIntensity(intensity float64) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.Intensity = math.Max(0.0, intensity)
+	}
+}
+
+// WithLightFalloff sets the radial attenuation exponent (default 1.5).
+func WithLightFalloff(falloff float64) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.Falloff = math.Max(0.05, falloff)
+	}
+}
+
+// WithLightDirection sets the spotlight aim angle in radians (0 = +X, pi/2 = +Y).
+func WithLightDirection(radians float64) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.Direction = radians
+	}
+}
+
+// WithLightSoftEdge sets the spotlight angular edge softness in [0..1].
+func WithLightSoftEdge(softEdge float64) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.SoftEdge = Clamp(softEdge, 0.0, 1.0)
+	}
+}
+
+// WithLightFlicker configures smooth organic flicker modulation (e.g. campfires or torches).
+func WithLightFlicker(amp, speed, phase float64) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.FlickerAmp = Clamp(amp, 0.0, 1.0)
+		l.FlickerSpeed = math.Max(0.0, speed)
+		l.FlickerPhase = phase
+	}
+}
+
+// WithLightOffset sets a local offset from the entity's TransformComponent.Position.
+func WithLightOffset(offset Vector) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.Offset = offset
+	}
+}
+
+// WithLightCastShadows enables or disables dynamic occluder shadow casting for this light.
+func WithLightCastShadows(cast bool) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.CastShadows = cast
+	}
+}
+
+// WithLightDaylightVisible sets how strongly this light remains visible during bright daylight [0..1].
+func WithLightDaylightVisible(strength float64) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.DaylightVisible = Clamp(strength, 0.0, 1.0)
+	}
+}
+
+// WithLightDaylightShadowStrength sets the directional shadow strength cast by this light in daylight [0..1].
+func WithLightDaylightShadowStrength(strength float64) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.DaylightShadowStrength = Clamp(strength, 0.0, 1.0)
+	}
+}
+
+// WithLightIgnoreEntity causes this light to skip shadow casting from the specified entity's
+// LightOccluderComponent (e.g. a player's flashlight ignoring the player so it never self-occludes).
+func WithLightIgnoreEntity(ent teishoku.Entity) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.IgnoreEntity = ent
+		l.HasIgnoreEntity = true
+	}
+}
+
+// WithLightEnabled sets whether the light is initially active.
+func WithLightEnabled(enabled bool) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.Enabled = enabled
+	}
+}
+
+// LightOccluderShape selects the silhouette geometry used to cast 2D light shadows.
+type LightOccluderShape int
+
+const (
+	// OccluderCircle casts tangent-projected shadows with soft penumbras from a circular trunk/pillar/rock.
+	OccluderCircle LightOccluderShape = iota
+	// OccluderPolygon casts back-facing edge-projected shadows from an arbitrary convex/closed polygon.
+	OccluderPolygon
+	// OccluderChain casts continuous gap-free shadows along a connected polyline/ribbon spine
+	// (ideal for snakes, ropes, tentacles, walls, and curved bodies).
+	OccluderChain
+)
+
+// LightOccluderComponent marks an entity as a 2D light blocker that casts real-time shadows
+// away from nearby Light2DComponents.
+type LightOccluderComponent struct {
+	Shape             LightOccluderShape
+	Radius            float64
+	Vertices          []Vector
+	ChainPoints       []Vector
+	ChainRadii        []float64
+	ChainWorldSpace   bool
+	Offset            Vector
+	Opacity           float64
+	SelfShadowPadding float64
+	ShadowLength      float64 // world px; <= 0 = infinite/full light radius, > 0 = finite smooth-fading shadow length
+	ShadowSoftness    float64 // penumbra softness multiplier; <= 0 defaults to 1.0 (e.g. 2.2 = ~8.8 deg feathered edge)
+	Enabled           bool
+}
+
+// OccluderOption configures a LightOccluderComponent during construction.
+type OccluderOption func(*LightOccluderComponent)
+
+// NewCircleOccluder constructs a circular shadow occluder (ideal for tree trunks, rocks, pillars, characters).
+func NewCircleOccluder(radius float64, opts ...OccluderOption) LightOccluderComponent {
+	if radius < 0 {
+		radius = 0
+	}
+	o := LightOccluderComponent{
+		Shape:             OccluderCircle,
+		Radius:            radius,
+		Opacity:           defaultOccluderOpacity,
+		SelfShadowPadding: defaultOccluderSelfShadowPadding,
+		Enabled:           true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return o
+}
+
+// NewBoxOccluder constructs a rectangular polygon shadow occluder centered at Offset.
+func NewBoxOccluder(width, height float64, opts ...OccluderOption) LightOccluderComponent {
+	hw := math.Max(0.0, width) * 0.5
+	hh := math.Max(0.0, height) * 0.5
+	verts := []Vector{
+		{X: -hw, Y: -hh},
+		{X: hw, Y: -hh},
+		{X: hw, Y: hh},
+		{X: -hw, Y: hh},
+	}
+	return NewPolygonOccluder(verts, opts...)
+}
+
+// NewPolygonOccluder constructs a polygon shadow occluder from local-space vertices (CW or CCW).
+func NewPolygonOccluder(vertices []Vector, opts ...OccluderOption) LightOccluderComponent {
+	copied := make([]Vector, len(vertices))
+	copy(copied, vertices)
+	o := LightOccluderComponent{
+		Shape:             OccluderPolygon,
+		Vertices:          copied,
+		Opacity:           defaultOccluderOpacity,
+		SelfShadowPadding: defaultOccluderSelfShadowPadding,
+		Enabled:           true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return o
+}
+
+// NewChainOccluder constructs a continuous connected polyline shadow occluder
+// (ideal for snakes, ribbons, ropes, and curved bodies). By default points are
+// interpreted in world space (ChainWorldSpace = true); pass WithOccluderChainWorldSpace(false)
+// for local-space points transformed by TransformComponent.
+func NewChainOccluder(points []Vector, radius float64, opts ...OccluderOption) LightOccluderComponent {
+	if radius < 0 {
+		radius = 0
+	}
+	copied := make([]Vector, len(points))
+	copy(copied, points)
+	o := LightOccluderComponent{
+		Shape:             OccluderChain,
+		Radius:            radius,
+		ChainPoints:       copied,
+		ChainWorldSpace:   true,
+		Opacity:           defaultOccluderOpacity,
+		SelfShadowPadding: defaultOccluderSelfShadowPadding,
+		Enabled:           true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return o
+}
+
+// WithOccluderChainRadii configures per-point taper radii for an OccluderChain.
+// Any point index beyond len(radii) falls back to LightOccluderComponent.Radius.
+func WithOccluderChainRadii(radii []float64) OccluderOption {
+	return func(o *LightOccluderComponent) {
+		copied := make([]float64, len(radii))
+		copy(copied, radii)
+		o.ChainRadii = copied
+	}
+}
+
+// WithOccluderChainWorldSpace controls whether OccluderChain ChainPoints are in
+// world space (true, default) or local space relative to TransformComponent (false).
+func WithOccluderChainWorldSpace(worldSpace bool) OccluderOption {
+	return func(o *LightOccluderComponent) {
+		o.ChainWorldSpace = worldSpace
+	}
+}
+
+// SetChainPoints replaces the chain spine points in-place, reusing existing slice
+// capacity whenever possible for zero per-frame heap allocations.
+func (o *LightOccluderComponent) SetChainPoints(points []Vector) {
+	if o == nil {
+		return
+	}
+	n := len(points)
+	if cap(o.ChainPoints) < n {
+		o.ChainPoints = make([]Vector, n)
+	} else {
+		o.ChainPoints = o.ChainPoints[:n]
+	}
+	copy(o.ChainPoints, points)
+}
+
+// SetChainRadii replaces the per-point chain radii in-place, reusing existing slice
+// capacity whenever possible for zero per-frame heap allocations.
+func (o *LightOccluderComponent) SetChainRadii(radii []float64) {
+	if o == nil {
+		return
+	}
+	n := len(radii)
+	if cap(o.ChainRadii) < n {
+		o.ChainRadii = make([]float64, n)
+	} else {
+		o.ChainRadii = o.ChainRadii[:n]
+	}
+	copy(o.ChainRadii, radii)
+}
+
+// WithOccluderOffset sets the local offset from TransformComponent.Position.
+func WithOccluderOffset(offset Vector) OccluderOption {
+	return func(o *LightOccluderComponent) {
+		o.Offset = offset
+	}
+}
+
+// WithOccluderOpacity sets shadow darkness in [0..1] (default 0.94).
+func WithOccluderOpacity(opacity float64) OccluderOption {
+	return func(o *LightOccluderComponent) {
+		o.Opacity = Clamp(opacity, 0.0, 1.0)
+	}
+}
+
+// WithOccluderSelfShadowPadding sets the fraction of radius used to push shadow start slightly behind
+// the occluder's front face so lights illuminate the front surface cleanly while casting shadow behind it.
+func WithOccluderSelfShadowPadding(padding float64) OccluderOption {
+	return func(o *LightOccluderComponent) {
+		o.SelfShadowPadding = Clamp(padding, -0.5, 1.5)
+	}
+}
+
+// WithOccluderShadowLength sets a physically finite shadow extrusion length in world pixels.
+// Values <= 0 keep infinite full-radius shadow extrusion (suitable for tall walls/buildings);
+// values > 0 smoothly fade the shadow from Opacity at the caster base to 0.0 at length px behind the caster.
+func WithOccluderShadowLength(length float64) OccluderOption {
+	return func(o *LightOccluderComponent) {
+		o.ShadowLength = math.Max(0.0, length)
+	}
+}
+
+// WithOccluderShadowSoftness sets the penumbra angle softness multiplier.
+// Values <= 0 default to 1.0 (~4 deg circle penumbra); positive values are clamped to [0.25, 4.0]
+// (e.g. 2.2 produces soft natural feathered shadow edges).
+func WithOccluderShadowSoftness(softness float64) OccluderOption {
+	return func(o *LightOccluderComponent) {
+		if softness <= 0 {
+			o.ShadowSoftness = 0
+			return
+		}
+		o.ShadowSoftness = Clamp(softness, 0.25, 4.0)
+	}
+}
+
+// WithOccluderEnabled sets whether the occluder initially casts shadows.
+func WithOccluderEnabled(enabled bool) OccluderOption {
+	return func(o *LightOccluderComponent) {
+		o.Enabled = enabled
+	}
+}

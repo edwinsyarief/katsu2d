@@ -46,6 +46,8 @@ func NewFoliageComponent(swaySeed float64, pivot Vector) FoliageComponent {
 type FoliageControllerComponent struct {
 	// WindTime is a continuously increasing value used to drive the time-based wind simulation.
 	WindTime float64
+	// WindPhase is the monotonically integrated wind phase (integral of WindSpeed dt) to prevent jumps when WindSpeed changes.
+	WindPhase float64
 	// WindDirection is the dominant vector for the ambient wind, normalized to a unit vector.
 	WindDirection Vector
 	// WindForce controls the maximum amplitude of the wind-induced sway.
@@ -60,6 +62,8 @@ type FoliageControllerComponent struct {
 	ExternalForceSources []ForceSource
 	// StrongWindGusts holds active localized traveling wind gusts affecting foliage in world space.
 	StrongWindGusts []StrongWindGust
+	// LocalWindBoost optionally returns extra world-space wind strength (>= 0) at (worldX, worldY).
+	LocalWindBoost func(worldX, worldY float64) float64
 	// Noise is the OpenSimplex noise generator used to build the tiled wind lookup table.
 	Noise opensimplex.Noise
 
@@ -101,6 +105,14 @@ func WithFoliageRippleStrength(strength float64) FoliageOption {
 func WithFoliageShading(strength float64) FoliageOption {
 	return func(c *FoliageControllerComponent) {
 		c.ShadingStrength = strength
+	}
+}
+
+// WithFoliageLocalWindBoost registers a world-space callback returning extra local wind strength (>= 0)
+// at (worldX, worldY) (e.g. localized storm or heavy-rain wind zones).
+func WithFoliageLocalWindBoost(fn func(worldX, worldY float64) float64) FoliageOption {
+	return func(c *FoliageControllerComponent) {
+		c.LocalWindBoost = fn
 	}
 }
 

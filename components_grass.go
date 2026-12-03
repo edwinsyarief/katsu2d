@@ -126,10 +126,18 @@ func WithGrassSwayDamping(damping float64) GrassOption {
 }
 
 // WithGrassAreas sets the specific tile areas where grass should be generated.
-// If empty, grass is generated across the entire world.
+// If empty, grass is generated across the entire world unless WithEmptyGrassArea is also set.
 func WithGrassAreas(areas []Area) GrassOption {
 	return func(c *GrassControllerComponent) {
 		c.GrassAreas = areas
+	}
+}
+
+// WithEmptyGrassArea skips initial world-wide grass spawning so blades can be streamed
+// and registered dynamically via RegisterBlade.
+func WithEmptyGrassArea() GrassOption {
+	return func(c *GrassControllerComponent) {
+		c.emptyInitialArea = true
 	}
 }
 
@@ -147,6 +155,68 @@ func WithGrassWindShading(strength float64) GrassOption {
 	}
 }
 
+// WithGrassLocalWindBoost registers a world-space callback returning extra local wind strength (>= 0)
+// at (worldX, worldY) (e.g. storm or heavy-rain wind zones anchored in world space).
+func WithGrassLocalWindBoost(fn func(worldX, worldY float64) float64) GrassOption {
+	return func(c *GrassControllerComponent) {
+		c.LocalWindBoost = fn
+	}
+}
+
+// WithGrassShadows enables single-batch soft elliptical root shadows under grass blades
+// with the given peak opacity in [0, 1].
+func WithGrassShadows(opacity float64) GrassOption {
+	return func(c *GrassControllerComponent) {
+		c.ShadowEnabled = true
+		c.ShadowOpacity = Clamp(opacity, 0.0, 1.0)
+	}
+}
+
+// WithGrassShadowScale sets the horizontal and vertical scale multipliers for each blade's
+// root contact shadow ellipse relative to blade width.
+func WithGrassShadowScale(sx, sy float64) GrassOption {
+	return func(c *GrassControllerComponent) {
+		c.ShadowScale = Vector{X: math.Max(0.0, sx), Y: math.Max(0.0, sy)}
+	}
+}
+
+// WithGrassLightReaction sets how strongly grass blades react to day/night sunlight and nearby
+// Light2DComponents. Setting 0 disables light reaction.
+func WithGrassLightReaction(strength float64) GrassOption {
+	return func(c *GrassControllerComponent) {
+		c.LightReactionStrength = Clamp(strength, 0.0, 2.0)
+	}
+}
+
+// WithGrassLightTranslucency sets the warm backlit subsurface scatter multiplier when
+// Light2DComponent spotlights or point lights illuminate grass blades.
+func WithGrassLightTranslucency(strength float64) GrassOption {
+	return func(c *GrassControllerComponent) {
+		c.LightTranslucency = Clamp(strength, 0.0, 2.0)
+	}
+}
+
+// WithGrassTipGlow enables shadow-aware post-lighting subsurface crown shimmer on tall swaying
+// grass and wheat tips rendered by GrassControllerSystem.DrawTipGlow / NewGrassTipHighlightSystem.
+// Default is 0.0 (disabled); typical values are 0.25..0.55.
+func WithGrassTipGlow(strength float64) GrassOption {
+	return func(c *GrassControllerComponent) {
+		c.TipGlowStrength = Clamp(strength, 0.0, 2.0)
+	}
+}
+
+// WithGrassTipGlowMinHeight sets the minimum scaled blade height in pixels required to receive
+// post-lighting tip subsurface shimmer in DrawTipGlow (default 40 so tall wheat/reeds glow while
+// tiny ground tufts stay grounded).
+func WithGrassTipGlowMinHeight(minHeight int) GrassOption {
+	return func(c *GrassControllerComponent) {
+		if minHeight < 0 {
+			minHeight = 0
+		}
+		c.TipGlowMinHeight = minHeight
+	}
+}
+
 // GrassControllerComponent holds the configuration and simulation state for a grass field.
 type GrassControllerComponent struct {
 	WorldWidth            int
@@ -157,8 +227,10 @@ type GrassControllerComponent struct {
 	Tm                    *TextureManager
 	ExternalForceSources  []ForceSource
 	StrongWindGusts       []StrongWindGust
+	LocalWindBoost        func(worldX, worldY float64) float64
 	WindScroll            Vector
 	WindTime              float64
+	WindPhase             float64
 	noiseMap              []float64
 	NoiseMapSize          int
 	NoiseFrequency        float64
@@ -171,9 +243,17 @@ type GrassControllerComponent struct {
 	WindForce             float64
 	WindSpeed             float64
 	WindShadingStrength   float64
+	ShadowEnabled         bool
+	ShadowOpacity         float64
+	ShadowScale           Vector
+	LightReactionStrength float64
+	LightTranslucency     float64
+	TipGlowStrength       float64
+	TipGlowMinHeight      int
 	TextureID             int
 	Orderable             bool
 	Z                     float64
+	emptyInitialArea      bool
 }
 
 // NewGrassControllerComponent creates a GrassControllerComponent, builds its spatial quadtree
@@ -201,6 +281,13 @@ func NewGrassControllerComponent(
 		WindForce:             0.3,
 		WindSpeed:             0.5,
 		WindShadingStrength:   0.14,
+		ShadowEnabled:         false,
+		ShadowOpacity:         0.34,
+		ShadowScale:           Vector{X: 1.15, Y: 0.42},
+		LightReactionStrength: 0.55,
+		LightTranslucency:     0.75,
+		TipGlowStrength:       0.0,
+		TipGlowMinHeight:      40,
 		TextureID:             textureID,
 		Z:                     z,
 	}
@@ -220,6 +307,19 @@ func NewGrassControllerComponent(
 	if res.GrassDensity < 0 {
 		res.GrassDensity = 0
 	}
+	res.ShadowOpacity = Clamp(res.ShadowOpacity, 0.0, 1.0)
+	if res.ShadowScale.X <= 0 {
+		res.ShadowScale.X = 1.15
+	}
+	if res.ShadowScale.Y <= 0 {
+		res.ShadowScale.Y = 0.42
+	}
+	res.LightReactionStrength = Clamp(res.LightReactionStrength, 0.0, 2.0)
+	res.LightTranslucency = Clamp(res.LightTranslucency, 0.0, 2.0)
+	res.TipGlowStrength = Clamp(res.TipGlowStrength, 0.0, 2.0)
+	if res.TipGlowMinHeight < 0 {
+		res.TipGlowMinHeight = 0
+	}
 
 	bounds := Rectangle{
 		Min: Vector{X: 0, Y: 0},
@@ -233,7 +333,7 @@ func NewGrassControllerComponent(
 }
 
 func (c *GrassControllerComponent) initGrass(world *teishoku.World) {
-	if c.GrassDensity <= 0 || c.WorldWidth <= 0 || c.WorldHeight <= 0 {
+	if c.emptyInitialArea || c.GrassDensity <= 0 || c.WorldWidth <= 0 || c.WorldHeight <= 0 {
 		return
 	}
 
@@ -331,8 +431,8 @@ func (c *GrassControllerComponent) getWindForceAt(x, y float64) float64 {
 	sizeF := float64(size)
 	invSize := 1.0 / sizeF
 
-	sx := x + c.WindScroll.X
-	sy := y + c.WindScroll.Y
+	sx := x - c.WindScroll.X
+	sy := y - c.WindScroll.Y
 	sx -= math.Floor(sx*invSize) * sizeF
 	sy -= math.Floor(sy*invSize) * sizeF
 	if sx >= sizeF || sx < 0 {
@@ -365,6 +465,24 @@ func (c *GrassControllerComponent) getWindForceAt(x, y float64) float64 {
 	top := v00 + (v10-v00)*fx
 	bot := v01 + (v11-v01)*fx
 	return top + (bot-top)*fy
+}
+
+// RegisterBlade inserts a dynamically spawned grass blade entity into the controller's
+// spatial quadtree at pos (for streamed/chunked worlds).
+func (c *GrassControllerComponent) RegisterBlade(entity teishoku.Entity, pos Vector) {
+	if c == nil || c.Quadtree == nil {
+		return
+	}
+	c.Quadtree.InsertAt(entity, pos)
+}
+
+// PruneDead removes despawned or invalid grass blade entities from the spatial quadtree.
+// Returns the number of pruned entries.
+func (c *GrassControllerComponent) PruneDead(w *teishoku.World) int {
+	if c == nil || c.Quadtree == nil || w == nil {
+		return 0
+	}
+	return c.Quadtree.PruneDead(w)
 }
 
 // SetForcePositions replaces the active external force sources while reusing slice capacity.

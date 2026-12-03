@@ -107,7 +107,7 @@ func TestDualGridBitmaskAndCoords(t *testing.T) {
 	}
 
 	// Multi-material >= matID bitmasking verification.
-	verts, inds := appendDualGridCellQuads(nil, nil, 1, 1, 1, 1, 4, 0, 0, 32, 32, 32)
+	verts, inds := appendDualGridCellQuads(nil, nil, nil, 0, 0, 1, 1, 1, 1, 4, 0, 0, 32, 32, 32)
 	if len(verts) != 4 || len(inds) != 6 {
 		t.Fatalf("expected 1 solid quad (4 verts, 6 inds) for uniform cell, got %d verts, %d inds", len(verts), len(inds))
 	}
@@ -116,7 +116,7 @@ func TestDualGridBitmaskAndCoords(t *testing.T) {
 	}
 
 	// Mixed corners: tl=0, tr=1, bl=2, br=2 -> emits mat 0 (mask 15), mat 1 (mask 7), mat 2 (mask 3).
-	verts, inds = appendDualGridCellQuads(verts[:0], inds[:0], 0, 1, 2, 2, 4, 0, 0, 32, 32, 32)
+	verts, inds = appendDualGridCellQuads(verts[:0], inds[:0], nil, 0, 0, 0, 1, 2, 2, 4, 0, 0, 32, 32, 32)
 	if len(verts) != 12 || len(inds) != 18 {
 		t.Fatalf("expected 3 quads (12 verts, 18 inds) for 3-material cell, got %d verts, %d inds", len(verts), len(inds))
 	}
@@ -167,8 +167,14 @@ func TestDualGridBitmaskAndCoords(t *testing.T) {
 func TestDualGridTilesetAndMasks(t *testing.T) {
 	const ts = 16
 
-	// Verify all 3 mask styles allocate 4*ts x 4*ts and dispose cleanly.
-	styles := []DualMaskStyle{DualMaskSoft, DualMaskOrganic, DualMaskRocky}
+	// Verify all 5 mask styles allocate 4*ts x 4*ts and dispose cleanly.
+	styles := []DualMaskStyle{
+		DualMaskSoft,
+		DualMaskOrganic,
+		DualMaskRocky,
+		DualMaskFoliage,
+		DualMaskShoreline,
+	}
 	for _, st := range styles {
 		mask := NewDualGridMask(ts, st)
 		if mask == nil {
@@ -433,8 +439,436 @@ func TestDualGridSystemAndWorldPainter(t *testing.T) {
 	}
 }
 
+func TestDualGridMaskSeamContinuityAndCustomAPI(t *testing.T) {
+	const ts = 32
+	styles := []DualMaskStyle{
+		DualMaskSoft,
+		DualMaskOrganic,
+		DualMaskRocky,
+		DualMaskFoliage,
+		DualMaskShoreline,
+	}
+
+	for _, st := range styles {
+		// 1. Horizontal edge bitmasks (12=top-half, 3=bottom-half):
+		// left edge (px=0) must match right edge (px=ts-1) pixel-for-pixel along every py.
+		for _, bm := range []int{12, 3} {
+			for py := range ts {
+				left := evalDualGridMaskPixel(st, bm, 0, py, ts)
+				right := evalDualGridMaskPixel(st, bm, ts-1, py, ts)
+				if left != right {
+					t.Fatalf("style=%d bitmask=%d horizontal seam mismatch at py=%d: left=%+v right=%+v",
+						st, bm, py, left, right)
+				}
+			}
+		}
+
+		// 2. Vertical edge bitmasks (10=left-half, 5=right-half):
+		// top edge (py=0) must match bottom edge (py=ts-1) pixel-for-pixel along every px.
+		for _, bm := range []int{10, 5} {
+			for px := range ts {
+				top := evalDualGridMaskPixel(st, bm, px, 0, ts)
+				bottom := evalDualGridMaskPixel(st, bm, px, ts-1, ts)
+				if top != bottom {
+					t.Fatalf("style=%d bitmask=%d vertical seam mismatch at px=%d: top=%+v bottom=%+v",
+						st, bm, px, top, bottom)
+				}
+			}
+		}
+
+		// 3. Adjacent mixed transition seam: right edge of bitmask 12 (TR=1,BR=0) vs left edge of bitmask 8 (TL=1,BL=0).
+		// Transition pixel row must match within 1 subpixel (no jagged seam step).
+		for py := range ts {
+			a := evalDualGridMaskPixel(st, 12, ts-1, py, ts)
+			b := evalDualGridMaskPixel(st, 8, 0, py, ts)
+			diffA := int(a.A) - int(b.A)
+			if diffA < 0 {
+				diffA = -diffA
+			}
+			if diffA > 20 {
+				t.Fatalf("style=%d bitmask 12->8 seam jump at py=%d: a=%+v b=%+v", st, py, a, b)
+			}
+		}
+
+		// 4. Solid corners stay fully opaque and empty corners stay fully transparent.
+		if c := evalDualGridMaskPixel(st, 8, 0, 0, ts); c.A != 255 {
+			t.Fatalf("style=%d bitmask=8 TL corner should be opaque, got %+v", st, c)
+		}
+		if c := evalDualGridMaskPixel(st, 8, ts-1, ts-1, ts); c.A != 0 {
+			t.Fatalf("style=%d bitmask=8 BR corner should be transparent, got %+v", st, c)
+		}
+		if c := evalDualGridMaskPixel(st, 14, ts-1, ts-1, ts); c.A != 0 {
+			t.Fatalf("style=%d bitmask=14 BR corner should be transparent, got %+v", st, c)
+		}
+	}
+
+	// Verify organic/foliage/shoreline/rocky produce genuinely displaced non-flat borders on bitmask 12.
+	for _, st := range []DualMaskStyle{DualMaskOrganic, DualMaskRocky, DualMaskFoliage, DualMaskShoreline} {
+		minRow, maxRow := ts, -1
+		for px := range ts {
+			row := 0
+			for py := range ts {
+				if evalDualGridMaskPixel(st, 12, px, py, ts).A >= 128 {
+					row = py
+				}
+			}
+			if row < minRow {
+				minRow = row
+			}
+			if row > maxRow {
+				maxRow = row
+			}
+		}
+		if maxRow-minRow < 2 {
+			t.Fatalf("style=%d expected visible edge displacement on bitmask 12 (ts=%d), got row span [%d..%d]",
+				st, ts, minRow, maxRow)
+		}
+	}
+
+	// Verify NewDualGridMaskFromFunc builds a 4*ts x 4*ts custom mask and invokes fn cleanly.
+	invoked := 0
+	customMask := NewDualGridMaskFromFunc(16, func(bitmask int, u, v float64) color.RGBA {
+		invoked++
+		if bitmask == 0 {
+			return color.RGBA{}
+		}
+		if bitmask == 15 || evalDualGridMaskSDF(bitmask, u, v, false) <= 0 {
+			return color.RGBA{R: 255, G: 255, B: 255, A: 255}
+		}
+		return color.RGBA{}
+	})
+	defer customMask.Deallocate()
+	if invoked != 16*16*16 {
+		t.Fatalf("NewDualGridMaskFromFunc invoked %d times, want %d", invoked, 16*16*16)
+	}
+	if b := customMask.Bounds(); b.Dx() != 64 || b.Dy() != 64 {
+		t.Fatalf("customMask bounds = %dx%d, want 64x64", b.Dx(), b.Dy())
+	}
+
+	// Verify SetDefaultMaskStyle and SetDefaultMask (and non-deallocation of user-owned custom mask).
+	tileset := NewDualGridTileset(16)
+	tileset.SetDefaultMaskStyle(DualMaskFoliage)
+	if tileset.defaultMaskStyle != DualMaskFoliage {
+		t.Fatalf("expected defaultMaskStyle DualMaskFoliage, got %v", tileset.defaultMaskStyle)
+	}
+
+	matImg := ebiten.NewImage(16, 16)
+	defer matImg.Deallocate()
+	matImg.Fill(color.RGBA{R: 80, G: 180, B: 90, A: 255})
+
+	// Material 0 uses procedural DualMaskFoliage default (owned by tileset).
+	tileset.AddMaterialWithMask("foliage", matImg, nil)
+	if tileset.defaultMask == nil || !tileset.ownsDefaultMask {
+		t.Fatal("expected procedural default mask to be lazily generated and owned by tileset")
+	}
+
+	// Switch to user-owned customMask; Dispose must NOT deallocate customMask.
+	tileset.SetDefaultMask(customMask)
+	if tileset.defaultMask != customMask || tileset.ownsDefaultMask {
+		t.Fatal("expected user-owned customMask to be stored with ownsDefaultMask=false")
+	}
+	tileset.AddMaterialWithMask("custom", matImg, nil)
+	if atlas := tileset.BuildAtlas(); atlas == nil {
+		t.Fatal("expected valid atlas with custom default mask")
+	}
+	tileset.Dispose()
+
+	// customMask must still be usable after tileset.Dispose()!
+	tileset2 := NewDualGridTileset(16)
+	defer tileset2.Dispose()
+	tileset2.SetDefaultMask(customMask)
+	tileset2.AddMaterialWithMask("reused", matImg, nil)
+	if atlas := tileset2.BuildAtlas(); atlas == nil {
+		t.Fatal("expected customMask to remain valid after previous tileset.Dispose()")
+	}
+}
+
+func TestDualGridVariantMaskAndCrossVariantSeams(t *testing.T) {
+	const ts = 32
+
+	// 1. Verify NewDualGridVariantMask dimensions and DualVariantMap slot layout.
+	varMask, vm := NewDualGridVariantMask(ts, DualMaskFoliage)
+	if varMask == nil {
+		t.Fatal("NewDualGridVariantMask returned nil image")
+	}
+	defer varMask.Deallocate()
+
+	if b := varMask.Bounds(); b.Dx() != 4*ts || b.Dy() != 8*ts {
+		t.Fatalf("variant mask bounds = %dx%d, want %dx%d", b.Dx(), b.Dy(), 4*ts, 8*ts)
+	}
+
+	straightEdges := []int{3, 5, 10, 12}
+	outerCorners := []int{1, 2, 4, 8}
+	for _, bm := range straightEdges {
+		if len(vm[bm]) != 3 {
+			t.Fatalf("bitmask %d extra variants = %d (want 3 -> 4 total slots): %v", bm, len(vm[bm]), vm[bm])
+		}
+	}
+	for _, bm := range outerCorners {
+		if len(vm[bm]) != 1 {
+			t.Fatalf("bitmask %d extra variants = %d (want 1 -> 2 total slots): %v", bm, len(vm[bm]), vm[bm])
+		}
+	}
+	for _, bm := range []int{0, 6, 7, 9, 11, 13, 14, 15} {
+		if len(vm[bm]) != 0 {
+			t.Fatalf("bitmask %d unexpected extra variants: %v", bm, vm[bm])
+		}
+	}
+
+	// 2. Verify cross-variant pixel-for-pixel seam continuity AND distinct interior silhouettes
+	// directly on the rendered 4x8 pixel buffer across styles.
+	atlasW := 4 * ts
+	cellPixel := func(pixels []byte, cellIdx, px, py int) color.RGBA {
+		col := cellIdx % 4
+		row := cellIdx / 4
+		x := col*ts + px
+		y := row*ts + py
+		off := (y*atlasW + x) * 4
+		return color.RGBA{R: pixels[off], G: pixels[off+1], B: pixels[off+2], A: pixels[off+3]}
+	}
+	canonicalCell := func(bitmask int) int {
+		for idx, bm := range DefaultDualMaskOrder {
+			if bm == bitmask {
+				return idx
+			}
+		}
+		return -1
+	}
+
+	styles := []DualMaskStyle{
+		DualMaskSoft,
+		DualMaskOrganic,
+		DualMaskRocky,
+		DualMaskFoliage,
+		DualMaskShoreline,
+	}
+	for _, st := range styles {
+		pixels, stVM := renderDualGridVariantMaskPixels(ts, st)
+
+		// Horizontal straight edges (12, 3): right edge (px=ts-1) of variant A must match
+		// left edge (px=0) of variant B pixel-for-pixel for every pair (A, B).
+		for _, bm := range []int{12, 3} {
+			cells := append([]int{canonicalCell(bm)}, stVM[bm]...)
+			for _, cellA := range cells {
+				for _, cellB := range cells {
+					for py := range ts {
+						pRight := cellPixel(pixels, cellA, ts-1, py)
+						pLeft := cellPixel(pixels, cellB, 0, py)
+						if pRight != pLeft {
+							t.Fatalf("style=%d bitmask=%d cross-variant horizontal seam mismatch cellA=%d cellB=%d py=%d: right=%+v left=%+v",
+								st, bm, cellA, cellB, py, pRight, pLeft)
+						}
+					}
+				}
+			}
+
+			// Verify variant A (canonical) and each extra variant B have visibly different interior silhouettes.
+			for _, cellB := range stVM[bm] {
+				diffPixels := 0
+				for py := range ts {
+					for px := 3; px < ts-3; px++ {
+						a := cellPixel(pixels, cells[0], px, py)
+						b := cellPixel(pixels, cellB, px, py)
+						if (a.A >= 128) != (b.A >= 128) {
+							diffPixels++
+						}
+					}
+				}
+				if diffPixels < 6 {
+					t.Fatalf("style=%d bitmask=%d variant cell %d too similar to canonical cell %d (%d differing silhouette pixels)",
+						st, bm, cellB, cells[0], diffPixels)
+				}
+			}
+		}
+
+		// Vertical straight edges (10, 5): bottom edge (py=ts-1) of variant A must match
+		// top edge (py=0) of variant B pixel-for-pixel for every pair (A, B).
+		for _, bm := range []int{10, 5} {
+			cells := append([]int{canonicalCell(bm)}, stVM[bm]...)
+			for _, cellA := range cells {
+				for _, cellB := range cells {
+					for px := range ts {
+						pBottom := cellPixel(pixels, cellA, px, ts-1)
+						pTop := cellPixel(pixels, cellB, px, 0)
+						if pBottom != pTop {
+							t.Fatalf("style=%d bitmask=%d cross-variant vertical seam mismatch cellA=%d cellB=%d px=%d: bottom=%+v top=%+v",
+								st, bm, cellA, cellB, px, pBottom, pTop)
+						}
+					}
+				}
+			}
+		}
+
+		// Mixed transition seam: right edge of any variant of bitmask 12 vs left edge of any variant of bitmask 8.
+		cells12 := append([]int{canonicalCell(12)}, stVM[12]...)
+		cells8 := append([]int{canonicalCell(8)}, stVM[8]...)
+		for _, c12 := range cells12 {
+			for _, c8 := range cells8 {
+				for py := range ts {
+					a := cellPixel(pixels, c12, ts-1, py)
+					b := cellPixel(pixels, c8, 0, py)
+					diffA := int(a.A) - int(b.A)
+					if diffA < 0 {
+						diffA = -diffA
+					}
+					if diffA > 20 {
+						t.Fatalf("style=%d cross-variant 12(%d)->8(%d) seam jump at py=%d: a=%+v b=%+v",
+							st, c12, c8, py, a, b)
+					}
+				}
+			}
+		}
+	}
+
+	// Verify DualMaskFoliage is genuinely asymmetric (not mirror-symmetric left vs right).
+	asymDiffs := 0
+	for py := range ts {
+		for px := 3; px < ts/2; px++ {
+			left := evalDualGridMaskPixel(DualMaskFoliage, 12, px, py, ts)
+			right := evalDualGridMaskPixel(DualMaskFoliage, 12, ts-1-px, py, ts)
+			if (left.A >= 128) != (right.A >= 128) {
+				asymDiffs++
+			}
+		}
+	}
+	if asymDiffs < 4 {
+		t.Fatalf("expected DualMaskFoliage bitmask 12 to be genuinely asymmetric, got only %d mirrored silhouette diffs", asymDiffs)
+	}
+
+	// 3. Verify DualGridTileset atlas packing, ResolveSlot distribution, SetDefaultMaskWithVariants,
+	// AddMaterialSheet with variants, and NewDualGridTilePainter integration.
+	tileset := NewDualGridTileset(ts)
+	defer tileset.Dispose()
+
+	waterImg := ebiten.NewImage(ts, ts)
+	defer waterImg.Deallocate()
+	waterImg.Fill(color.RGBA{R: 35, G: 110, B: 205, A: 255})
+
+	grassImg := ebiten.NewImage(ts, ts)
+	defer grassImg.Deallocate()
+	grassImg.Fill(color.RGBA{R: 65, G: 175, B: 70, A: 255})
+
+	matWater := tileset.AddMaterialWithMask("water", waterImg, nil)
+	matGrass := tileset.AddMaterialWithMask("grass", grassImg, varMask, WithDualVariantMap(vm))
+
+	// Also verify SetDefaultMaskWithVariants applies variants to nil-mask registrations.
+	tileset.SetDefaultMaskWithVariants(varMask, vm)
+	matMoss := tileset.AddMaterialWithMask("moss", grassImg, nil)
+
+	// Also verify AddMaterialSheet supports 4x8 multi-row sheets with variants.
+	sheet4x8 := ebiten.NewImage(4*ts, 8*ts)
+	defer sheet4x8.Deallocate()
+	sheet4x8.Fill(color.RGBA{R: 130, G: 120, B: 105, A: 255})
+	matStone := tileset.AddMaterialSheet("stone", sheet4x8, WithDualVariantMap(vm))
+
+	atlas := tileset.BuildAtlas()
+	if atlas == nil {
+		t.Fatal("expected non-nil variant atlas")
+	}
+	if b := atlas.Bounds(); b.Dx() != 32*ts || b.Dy() != 4*ts {
+		t.Fatalf("variant atlas bounds = %dx%d, want %dx%d", b.Dx(), b.Dy(), 32*ts, 4*ts)
+	}
+
+	// Water has no variants -> always returns canonical bitmask.
+	for wx := range 16 {
+		if got := tileset.ResolveSlot(matWater, 12, wx, 5); got != 12 {
+			t.Fatalf("non-variant material ResolveSlot = %d, want 12", got)
+		}
+	}
+
+	// Grass, moss (via SetDefaultMaskWithVariants), and stone (via AddMaterialSheet) must
+	// deterministically distribute across all 4 slots for straight edges and all 2 slots for corners.
+	for _, mat := range []DualMaterialID{matGrass, matMoss, matStone} {
+		for _, bm := range straightEdges {
+			seen := make(map[int]bool, 4)
+			for wy := range 12 {
+				for wx := range 12 {
+					s1 := tileset.ResolveSlot(mat, bm, wx, wy)
+					s2 := tileset.ResolveSlot(mat, bm, wx, wy)
+					if s1 != s2 {
+						t.Fatalf("ResolveSlot not deterministic for mat=%d bm=%d (%d,%d): %d vs %d", mat, bm, wx, wy, s1, s2)
+					}
+					if s1 < 0 || s1 >= 32 {
+						t.Fatalf("ResolveSlot out of atlas range: %d", s1)
+					}
+					seen[s1] = true
+				}
+			}
+			if len(seen) != 4 {
+				t.Fatalf("mat=%d straight edge bm=%d hit %d unique slots (want 4): %v", mat, bm, len(seen), seen)
+			}
+		}
+		for _, bm := range outerCorners {
+			seen := make(map[int]bool, 2)
+			for wy := range 12 {
+				for wx := range 12 {
+					seen[tileset.ResolveSlot(mat, bm, wx, wy)] = true
+				}
+			}
+			if len(seen) != 2 {
+				t.Fatalf("mat=%d outer corner bm=%d hit %d unique slots (want 2): %v", mat, bm, len(seen), seen)
+			}
+		}
+		if got := tileset.ResolveSlot(mat, 15, 7, 9); got != 15 {
+			t.Fatalf("mat=%d solid bm=15 ResolveSlot = %d, want 15", mat, got)
+		}
+	}
+
+	// Verify buildDualGridChunkVerts emits variant slots (SrcX >= 16*ts) on borders.
+	m := NewDualGridMap(16, 16, ts, matWater, WithDualGridChunkSize(16))
+	m.PaintRect(2, 2, 13, 13, matGrass)
+	verts, inds := buildDualGridChunkVerts(nil, nil, m, tileset, tileset.MaterialCount(), float32(ts), 0, 0)
+	if len(verts) == 0 || len(inds) == 0 {
+		t.Fatal("expected non-empty chunk verts")
+	}
+	variantQuads := 0
+	for i := 0; i < len(verts); i += 4 {
+		if verts[i].SrcX >= float32(16*ts) {
+			variantQuads++
+		}
+	}
+	if variantQuads == 0 {
+		t.Fatal("expected buildDualGridChunkVerts to emit quads referencing variant atlas slots (SrcX >= 16*ts)")
+	}
+
+	// Verify NewDualGridTilePainter runs cleanly with the variant tileset.
+	gen, err := NewWorldGenerator(WorldGenConfig{
+		WorldName: "dual_variant_painter_test",
+		Seed:      77,
+		ChunksX:   2,
+		ChunksY:   2,
+		ChunkSize: 8,
+		TileSize:  ts,
+		Biomes: []BiomeDef{
+			{ID: 1, Name: "Water", BaseTileID: 0},
+			{ID: 2, Name: "Grass", BaseTileID: 1},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWorldGenerator failed: %v", err)
+	}
+	painter := NewDualGridTilePainter(gen, tileset, func(_, _ int, tileID uint16, _ BiomeID) DualMaterialID {
+		if tileID == 0 {
+			return matWater
+		}
+		return matGrass
+	})
+	chunkDst := ebiten.NewImage(8*ts, 8*ts)
+	defer chunkDst.Deallocate()
+	painter(chunkDst, gen.ChunkAt(0, 0), ts)
+}
+
 func BenchmarkDualGridBuildChunkVerts(b *testing.B) {
-	m := NewDualGridMap(32, 32, 32, 0, WithDualGridChunkSize(16))
+	const ts = 32
+	tileset := NewDualGridTileset(ts)
+	defer tileset.Dispose()
+	varMask, vm := NewDualGridVariantMask(ts, DualMaskFoliage)
+	defer varMask.Deallocate()
+	tileset.AddMaterialWithMask("water", nil, nil)
+	tileset.AddMaterialWithMask("grass", nil, varMask, WithDualVariantMap(vm))
+	tileset.AddMaterialWithMask("moss", nil, varMask, WithDualVariantMap(vm))
+
+	m := NewDualGridMap(32, 32, ts, 0, WithDualGridChunkSize(16))
 	m.PaintRect(2, 2, 14, 14, 1)
 	m.PaintBrush(8, 8, 4, 2)
 
@@ -442,7 +876,7 @@ func BenchmarkDualGridBuildChunkVerts(b *testing.B) {
 	inds := make([]uint16, 0, 6144)
 
 	// Warm buffers before measuring.
-	verts, inds = buildDualGridChunkVerts(verts, inds, m, 3, 32, 0, 0)
+	verts, inds = buildDualGridChunkVerts(verts, inds, m, tileset, 3, ts, 0, 0)
 	if len(verts) == 0 || len(inds) == 0 {
 		b.Fatal("expected non-empty chunk mesh")
 	}
@@ -450,6 +884,6 @@ func BenchmarkDualGridBuildChunkVerts(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for range b.N {
-		verts, inds = buildDualGridChunkVerts(verts, inds, m, 3, 32, 0, 0)
+		verts, inds = buildDualGridChunkVerts(verts, inds, m, tileset, 3, ts, 0, 0)
 	}
 }

@@ -556,6 +556,8 @@ func (s *DualGridSystem) bakeChunk(
 
 			s.verts, s.inds = appendDualGridCellQuads(
 				s.verts, s.inds,
+				tileset,
+				dx, dy,
 				tl, tr, bl, br,
 				matCount,
 				x0, y0, x1, y1,
@@ -715,6 +717,8 @@ func NewDualGridTilePainter(
 
 				verts, inds = appendDualGridCellQuads(
 					verts, inds,
+					tileset,
+					tx, ty,
 					tl, tr, bl, br,
 					matCount,
 					x0, y0, x1, y1,
@@ -735,6 +739,7 @@ func buildDualGridChunkVerts(
 	verts []ebiten.Vertex,
 	inds []uint16,
 	m *DualGridMap,
+	tileset *DualGridTileset,
 	matCount int,
 	atlasTileSize float32,
 	cx, cy int,
@@ -768,6 +773,8 @@ func buildDualGridChunkVerts(
 
 			verts, inds = appendDualGridCellQuads(
 				verts, inds,
+				tileset,
+				dx, dy,
 				tl, tr, bl, br,
 				matCount,
 				x0, y0, x1, y1,
@@ -781,6 +788,8 @@ func buildDualGridChunkVerts(
 func appendDualGridCellQuads(
 	verts []ebiten.Vertex,
 	inds []uint16,
+	tileset *DualGridTileset,
+	worldX, worldY int,
 	tl, tr, bl, br DualMaterialID,
 	matCount int,
 	dstX0, dstY0, dstX1, dstY1 float32,
@@ -788,7 +797,11 @@ func appendDualGridCellQuads(
 ) ([]ebiten.Vertex, []uint16) {
 	if tl == tr && tl == bl && tl == br {
 		if int(tl) < matCount {
-			verts, inds = appendDualGridMaskQuad(verts, inds, 15, tl, dstX0, dstY0, dstX1, dstY1, atlasTileSize)
+			slot := 15
+			if tileset != nil {
+				slot = tileset.ResolveSlot(tl, 15, worldX, worldY)
+			}
+			verts, inds = appendDualGridMaskQuad(verts, inds, slot, tl, dstX0, dstY0, dstX1, dstY1, atlasTileSize)
 		}
 		return verts, inds
 	}
@@ -841,7 +854,11 @@ func appendDualGridCellQuads(
 		if mask == 0 {
 			continue
 		}
-		verts, inds = appendDualGridMaskQuad(verts, inds, mask, mat, dstX0, dstY0, dstX1, dstY1, atlasTileSize)
+		slot := mask
+		if tileset != nil {
+			slot = tileset.ResolveSlot(mat, mask, worldX, worldY)
+		}
+		verts, inds = appendDualGridMaskQuad(verts, inds, slot, mat, dstX0, dstY0, dstX1, dstY1, atlasTileSize)
 	}
 	return verts, inds
 }
@@ -849,12 +866,12 @@ func appendDualGridCellQuads(
 func appendDualGridMaskQuad(
 	verts []ebiten.Vertex,
 	inds []uint16,
-	bitmask int,
+	slot int,
 	mat DualMaterialID,
 	dstX0, dstY0, dstX1, dstY1 float32,
 	atlasTileSize float32,
 ) ([]ebiten.Vertex, []uint16) {
-	srcX0 := float32(bitmask) * atlasTileSize
+	srcX0 := float32(slot) * atlasTileSize
 	srcY0 := float32(mat) * atlasTileSize
 	srcX1 := srcX0 + atlasTileSize
 	srcY1 := srcY0 + atlasTileSize

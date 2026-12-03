@@ -15,35 +15,42 @@ type Line struct {
 	texture      *ebiten.Image
 	whiteDot     *ebiten.Image
 	builder      *LineBuilder
-	vertices     []ebiten.Vertex
-	indices      []uint16
-	points       []Vector
-	widths       []float64
-	colors       []color.RGBA
-	debugPoints  []Vector
-	splineBuf    []Vector
-	resampleBuf  []Vector
-	debugVerts   []ebiten.Vertex
-	debugIndices []uint16
+	vertices           []ebiten.Vertex
+	indices            []uint16
+	segments           []LineSegmentSlice
+	points             []Vector
+	widths             []float64
+	colors             []color.RGBA
+	rolls              []float64
+	debugPoints        []Vector
+	splineBuf          []Vector
+	resampleBuf        []Vector
+	splineRollsBuf     []float64
+	resampleRollsBuf   []float64
+	debugVerts         []ebiten.Vertex
+	debugIndices       []uint16
 
-	pointLimit      int
-	width           float64
-	jointMode       LineJointMode
-	beginCapMode    LineCapMode
-	endCapMode      LineCapMode
-	sharpLimit      float64
-	roundPrecision  int
-	textureMode     LineTextureMode
-	tileAspect      float64
-	textureScale    float64
-	textureOffset   float64
-	stepDistance    float64
-	splinePrecision float64
-	defaultColor    color.RGBA
-	isDirty         bool
-	isClosed        bool
-	catmullRom      bool
-	debugDraw       bool
+	pointLimit         int
+	width              float64
+	jointMode          LineJointMode
+	beginCapMode       LineCapMode
+	endCapMode         LineCapMode
+	sharpLimit         float64
+	roundPrecision     int
+	textureMode        LineTextureMode
+	tileAspect         float64
+	textureScale       float64
+	textureOffset      float64
+	stepDistance       float64
+	splinePrecision    float64
+	defaultColor       color.RGBA
+	cylHighlightBoost  float32
+	cylShadowDepth     float32
+	cylindricalShading bool
+	isDirty            bool
+	isClosed           bool
+	catmullRom         bool
+	debugDraw          bool
 }
 
 // NewLine creates a new Line instance with default settings.
@@ -72,6 +79,63 @@ func NewLine() *Line {
 // GetMesh returns the current vertex and index data for the line's mesh.
 func (l *Line) GetMesh() ([]ebiten.Vertex, []uint16) {
 	return l.vertices, l.indices
+}
+
+// GetSegments returns the recorded per-segment mesh slices and Y-sort keys from the latest BuildMesh.
+func (l *Line) GetSegments() []LineSegmentSlice {
+	return l.segments
+}
+
+// GetTexture returns the texture currently assigned to the line, or nil if untextured.
+func (l *Line) GetTexture() *ebiten.Image {
+	return l.texture
+}
+
+// GetTextureMode returns the line's active LineTextureMode.
+func (l *Line) GetTextureMode() LineTextureMode {
+	return l.textureMode
+}
+
+// GetTextureOffset returns the line's current horizontal UV offset.
+func (l *Line) GetTextureOffset() float64 {
+	return l.textureOffset
+}
+
+// IsDirty reports whether the line's mesh needs rebuilding.
+func (l *Line) IsDirty() bool {
+	return l.isDirty
+}
+
+// SetDirty marks the line's mesh for rebuilding on the next BuildMesh or Draw call.
+func (l *Line) SetDirty() {
+	l.isDirty = true
+}
+
+// NeedsRepeatAddress reports whether textured rendering of this line benefits from AddressRepeat
+// (tiled textures, cylindrical shading, or non-empty per-point rolls).
+func (l *Line) NeedsRepeatAddress() bool {
+	return l.texture != nil && l.textureMode != LineTextureNone &&
+		(l.textureMode == LineTextureTile || l.cylindricalShading || len(l.rolls) > 0)
+}
+
+// SetPointRolls assigns per-point roll angles (in radians) along the polyline, copying into an
+// internal buffer to avoid aliasing and allocations on steady-state updates.
+func (l *Line) SetPointRolls(rolls []float64) {
+	l.isDirty = true
+	if len(rolls) == 0 {
+		l.rolls = l.rolls[:0]
+		return
+	}
+	l.rolls = append(l.rolls[:0], rolls...)
+}
+
+// SetCylindricalShading enables or disables 6-strip (7-row) 3D cylindrical cross-section
+// projection and lighting across the tube width with configurable highlight boost and underside shadow depth.
+func (l *Line) SetCylindricalShading(enabled bool, highlightBoost, shadowDepth float32) {
+	l.isDirty = true
+	l.cylindricalShading = enabled
+	l.cylHighlightBoost = highlightBoost
+	l.cylShadowDepth = shadowDepth
 }
 
 // AddPoint adds a new point to the line if it is not a duplicate of the last point.
@@ -240,11 +304,12 @@ func (l *Line) BuildMesh() {
 	}
 
 	pointsToProcess := l.points
+	rollsToProcess := l.rolls
 	if l.catmullRom && len(l.points) >= 4 {
-		pointsToProcess = l.generateSplinePoints(l.points, int(l.splinePrecision))
+		pointsToProcess, rollsToProcess = l.generateSplinePointsWithRolls(l.points, rollsToProcess, int(l.splinePrecision))
 	}
 	if l.stepDistance > 0 && len(pointsToProcess) > 1 {
-		pointsToProcess = l.resamplePoints(pointsToProcess, l.stepDistance)
+		pointsToProcess, rollsToProcess = l.resamplePointsWithRolls(pointsToProcess, rollsToProcess, l.stepDistance)
 	}
 	l.debugPoints = pointsToProcess
 
@@ -258,6 +323,10 @@ func (l *Line) BuildMesh() {
 	l.builder.widths = l.widths
 	l.builder.defaultColor = l.defaultColor
 	l.builder.colors = l.colors
+	l.builder.rolls = rollsToProcess
+	l.builder.cylindricalShading = l.cylindricalShading
+	l.builder.cylHighlightBoost = l.cylHighlightBoost
+	l.builder.cylShadowDepth = l.cylShadowDepth
 	l.builder.jointMode = l.jointMode
 	l.builder.beginCapMode = l.beginCapMode
 	l.builder.endCapMode = l.endCapMode
@@ -276,6 +345,7 @@ func (l *Line) BuildMesh() {
 
 	l.vertices = l.builder.vertices
 	l.indices = l.builder.indices
+	l.segments = l.builder.segments
 	l.isDirty = false
 }
 
@@ -297,7 +367,7 @@ func (l *Line) Draw(screen *ebiten.Image, op *ebiten.DrawTrianglesOptions) {
 	img := l.whiteDot
 	if l.textureMode != LineTextureNone && l.texture != nil {
 		img = l.texture
-		if drawOp.Address == ebiten.AddressUnsafe && l.textureMode == LineTextureTile {
+		if drawOp.Address == ebiten.AddressUnsafe && l.NeedsRepeatAddress() {
 			drawOp.Address = ebiten.AddressRepeat
 		}
 	}
@@ -376,16 +446,52 @@ func (l *Line) Reset() {
 func (l *Line) resetMesh() {
 	l.vertices = l.vertices[:0]
 	l.indices = l.indices[:0]
+	l.segments = l.segments[:0]
 	l.isDirty = true
 }
 
-func (l *Line) generateSplinePoints(points []Vector, precision int) []Vector {
-	if len(points) < 2 || precision <= 0 {
-		return points
+func sampleRollSlice(rolls []float64, idx, totalPoints int) float64 {
+	if len(rolls) == 0 {
+		return 0
 	}
+	if len(rolls) == 1 {
+		return rolls[0]
+	}
+	if len(rolls) == totalPoints {
+		if idx < 0 {
+			return rolls[0]
+		}
+		if idx >= len(rolls) {
+			return rolls[len(rolls)-1]
+		}
+		return rolls[idx]
+	}
+	if totalPoints <= 1 {
+		return rolls[0]
+	}
+	t := float64(idx) / float64(totalPoints-1)
+	pos := Clamp(t, 0.0, 1.0) * float64(len(rolls)-1)
+	i1 := int(pos)
+	if i1 >= len(rolls)-1 {
+		return rolls[len(rolls)-1]
+	}
+	frac := pos - float64(i1)
+	return rolls[i1] + (rolls[i1+1]-rolls[i1])*frac
+}
+
+func (l *Line) generateSplinePointsWithRolls(points []Vector, rolls []float64, precision int) ([]Vector, []float64) {
+	if len(points) < 2 || precision <= 0 {
+		return points, rolls
+	}
+	hasRolls := len(rolls) > 0
 	l.splineBuf = l.splineBuf[:0]
 	l.splineBuf = append(l.splineBuf, points[0])
-	for i := 0; i < len(points)-1; i++ {
+	if hasRolls {
+		l.splineRollsBuf = l.splineRollsBuf[:0]
+		l.splineRollsBuf = append(l.splineRollsBuf, sampleRollSlice(rolls, 0, len(points)))
+	}
+	n := len(points)
+	for i := 0; i < n-1; i++ {
 		p0 := points[i]
 		if i > 0 {
 			p0 = points[i-1]
@@ -393,40 +499,70 @@ func (l *Line) generateSplinePoints(points []Vector, precision int) []Vector {
 		p1 := points[i]
 		p2 := points[i+1]
 		p3 := points[i+1]
-		if i < len(points)-2 {
+		if i < n-2 {
 			p3 = points[i+2]
+		}
+		var r1, r2 float64
+		if hasRolls {
+			r1 = sampleRollSlice(rolls, i, n)
+			r2 = sampleRollSlice(rolls, i+1, n)
 		}
 		for j := 1; j <= precision; j++ {
 			t := float64(j) / float64(precision)
 			l.splineBuf = append(l.splineBuf, catmullRomPoint(p0, p1, p2, p3, t))
+			if hasRolls {
+				l.splineRollsBuf = append(l.splineRollsBuf, r1+(r2-r1)*t)
+			}
 		}
 	}
-	return l.splineBuf
+	if hasRolls {
+		return l.splineBuf, l.splineRollsBuf
+	}
+	return l.splineBuf, nil
 }
 
-func (l *Line) resamplePoints(points []Vector, step float64) []Vector {
+func (l *Line) resamplePointsWithRolls(points []Vector, rolls []float64, step float64) ([]Vector, []float64) {
 	if len(points) < 2 || step <= 0 {
-		return points
+		return points, rolls
 	}
+	hasRolls := len(rolls) > 0
+	n := len(points)
 	l.resampleBuf = l.resampleBuf[:0]
 	l.resampleBuf = append(l.resampleBuf, points[0])
+	if hasRolls {
+		l.resampleRollsBuf = l.resampleRollsBuf[:0]
+		l.resampleRollsBuf = append(l.resampleRollsBuf, sampleRollSlice(rolls, 0, n))
+	}
 	distanceNeeded := step
-	for i := 0; i < len(points)-1; i++ {
+	for i := 0; i < n-1; i++ {
 		p1 := points[i]
 		p2 := points[i+1]
 		segmentLen := p2.Sub(p1).Length()
 		if segmentLen < 1e-6 {
 			continue
 		}
+		var r1, r2 float64
+		if hasRolls {
+			r1 = sampleRollSlice(rolls, i, n)
+			r2 = sampleRollSlice(rolls, i+1, n)
+		}
 		for segmentLen >= distanceNeeded {
 			t := distanceNeeded / segmentLen
 			newPos := p1.Lerp(p2, t)
 			l.resampleBuf = append(l.resampleBuf, newPos)
+			if hasRolls {
+				newRoll := r1 + (r2-r1)*t
+				l.resampleRollsBuf = append(l.resampleRollsBuf, newRoll)
+				r1 = newRoll
+			}
 			segmentLen -= distanceNeeded
 			p1 = newPos
 			distanceNeeded = step
 		}
 		distanceNeeded -= segmentLen
 	}
-	return l.resampleBuf
+	if hasRolls {
+		return l.resampleBuf, l.resampleRollsBuf
+	}
+	return l.resampleBuf, nil
 }

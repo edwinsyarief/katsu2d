@@ -18,6 +18,9 @@ const (
 
 // ShadowComponent configures a cast shadow, drop shadow, contact blob, or reflection for an entity.
 // It is a pure POD struct containing zero pointers and zero GPU image references.
+//
+// Offset shifts the shadow anchor in world pixels consistently across Projected, Drop, and Contact shadows
+// (in addition to any global ShadowRenderSystem offset and ShadowLightComponent.Offset when UseGlobalLight is true).
 type ShadowComponent struct {
 	Type           ShadowType
 	Angle          float64
@@ -99,19 +102,37 @@ func NewReflectionShadow(length float64) ShadowComponent {
 type ShadowLightComponent struct {
 	Angle   float64
 	Length  float64
+	Offset  Vector
 	Color   color.RGBA
 	Opacity float64
 	Enabled bool
 }
 
+// ShadowLightOption configures a ShadowLightComponent during construction.
+type ShadowLightOption func(*ShadowLightComponent)
+
+// WithShadowLightOffset sets a global world-space anchor offset applied to all
+// shadows that inherit from this ShadowLightComponent (UseGlobalLight == true).
+func WithShadowLightOffset(offset Vector) ShadowLightOption {
+	return func(l *ShadowLightComponent) {
+		l.Offset = offset
+	}
+}
+
 // NewShadowLightComponent creates an enabled global directional shadow light
-// with default black shadow tint.
-func NewShadowLightComponent(angle, length, opacity float64) ShadowLightComponent {
-	return ShadowLightComponent{
+// with default black shadow tint and zero anchor offset.
+func NewShadowLightComponent(angle, length, opacity float64, opts ...ShadowLightOption) ShadowLightComponent {
+	l := ShadowLightComponent{
 		Angle:   angle,
 		Length:  length,
 		Color:   color.RGBA{R: 0, G: 0, B: 0, A: 255},
 		Opacity: opacity,
 		Enabled: true,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&l)
+		}
+	}
+	return l
 }

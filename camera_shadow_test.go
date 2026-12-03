@@ -995,10 +995,56 @@ func TestShadowVertexBuildersAndLight(t *testing.T) {
 		}
 
 		// Global ShadowLightComponent constructor & world initialization guard.
-		light := NewShadowLightComponent(0.35, 1.25, 0.55)
-		if !light.Enabled || light.Angle != 0.35 || light.Length != 1.25 || light.Opacity != 0.55 {
+		light := NewShadowLightComponent(0.35, 1.25, 0.55, WithShadowLightOffset(V(2, -4)))
+		if !light.Enabled || light.Angle != 0.35 || light.Length != 1.25 || light.Opacity != 0.55 || light.Offset != V(2, -4) {
 			t.Fatalf("unexpected ShadowLightComponent: %+v", light)
 		}
+
+		// Global shadow offset option & runtime getter/setter.
+		sysOff := NewShadowRenderSystem(WithShadowGlobalOffset(V(3, -5)))
+		if sysOff.GlobalOffset() != V(3, -5) {
+			t.Fatalf("expected GlobalOffset=(3,-5), got %+v", sysOff.GlobalOffset())
+		}
+		sysOff.SetGlobalOffset(V(-1, -6))
+		if sysOff.GlobalOffset() != V(-1, -6) {
+			t.Fatalf("expected updated GlobalOffset=(-1,-6), got %+v", sysOff.GlobalOffset())
+		}
+
+		// Verify extraOffset shifts Projected, Drop, and Contact shadow anchors cleanly.
+		var vProj, vDrop, vCont [4]ebiten.Vertex
+		trOff := TransformComponent{
+			Position: Point{X: 100, Y: 200},
+			Scale:    Point{X: 1, Y: 1},
+			Offset:   Point{X: 16, Y: 32},
+		}
+		spOff := NewSpriteComponent(0, 32, 32)
+		extra := V(5, -7)
+
+		shProj := NewProjectedShadow(0.25, -0.5)
+		shProj.Offset = V(2, -3)
+		buildProjectedShadowVerticesOffset(&vProj, &trOff, &spOff, &shProj, extra, shProj.Angle, shProj.Length, 0, 0, 32, 32, shProj.Color, shProj.Opacity, false)
+		// Base shifted by sh.Offset + extra = (7, -10) -> X in [91, 123], Y = 190; tip Y = 190 - 16 = 174.
+		if !approxEqual32(vProj[0].DstX, 91, 1e-4) || !approxEqual32(vProj[0].DstY, 190, 1e-4) || !approxEqual32(vProj[3].DstY, 174, 1e-4) {
+			t.Fatalf("unexpected projected shadow vertices with extraOffset: %+v", vProj)
+		}
+
+		shDrop := NewDropShadow(V(2, -3))
+		buildDropShadowVerticesOffset(&vDrop, &trOff, &spOff, &shDrop, extra, 0, 0, 0, 32, 32, shDrop.Color, shDrop.Opacity, false)
+		// Top-left shifted by (7, -10) from (84, 168) -> (91, 158).
+		if !approxEqual32(vDrop[0].DstX, 91, 1e-4) || !approxEqual32(vDrop[0].DstY, 158, 1e-4) {
+			t.Fatalf("unexpected drop shadow vertices with extraOffset: %+v", vDrop)
+		}
+
+		shCont := NewContactShadow(10, 5)
+		shCont.Offset = V(2, -3)
+		if !buildContactShadowVerticesOffset(&vCont, &trOff, &spOff, &shCont, extra, 0, 0, 64, 64, shCont.Color, shCont.Opacity) {
+			t.Fatal("expected contact shadow with extraOffset to succeed")
+		}
+		// Center shifted by (7, -10) from (100, 200) -> (107, 190) -> X in [97, 117], Y in [185, 195].
+		if !approxEqual32(vCont[0].DstX, 97, 1e-4) || !approxEqual32(vCont[0].DstY, 185, 1e-4) {
+			t.Fatalf("unexpected contact shadow vertices with extraOffset: %+v", vCont)
+		}
+
 		w := teishoku.NewWorld(16)
 		sys.Initialize(w)
 		sys.Initialize(w)

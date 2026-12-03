@@ -128,6 +128,14 @@ func WithShadowGlobalColor(col color.RGBA) ShadowOption {
 	}
 }
 
+// WithShadowGlobalOffset sets a global world-space anchor offset applied to all
+// projected, drop, and contact shadows rendered by ShadowRenderSystem.
+func WithShadowGlobalOffset(offset Vector) ShadowOption {
+	return func(s *ShadowRenderSystem) {
+		s.globalOffset = offset
+	}
+}
+
 // WithShadowFrustumMargin sets the extra world-space padding around ActiveCamera.ViewBounds
 // used for shadow frustum culling (default 128).
 func WithShadowFrustumMargin(margin float64) ShadowOption {
@@ -154,6 +162,7 @@ type ShadowRenderSystem struct {
 	globalOpacity  float64
 	globalColor    color.RGBA
 	hasGlobalColor bool
+	globalOffset   Vector
 	frustumMargin  float64
 
 	quadVerts          [4]ebiten.Vertex
@@ -255,6 +264,22 @@ func (s *ShadowRenderSystem) SetGlobalOpacity(opacity float64) {
 	s.globalOpacity = Clamp(opacity, 0.0, 1.0)
 }
 
+// SetGlobalOffset sets the world-space anchor offset applied to all rendered shadows.
+func (s *ShadowRenderSystem) SetGlobalOffset(offset Vector) {
+	if s == nil {
+		return
+	}
+	s.globalOffset = offset
+}
+
+// GlobalOffset returns the world-space anchor offset applied to all rendered shadows.
+func (s *ShadowRenderSystem) GlobalOffset() Vector {
+	if s == nil {
+		return Vector{}
+	}
+	return s.globalOffset
+}
+
 // IsComposited reports whether offscreen shadow mask compositing is enabled.
 func (s *ShadowRenderSystem) IsComposited() bool {
 	return s.composited
@@ -330,13 +355,15 @@ func (s *ShadowRenderSystem) ensureTargets(width, height int, needBlur bool) {
 	}
 
 	if !needBlur {
-		if s.blurTarget != nil {
-			s.blurTarget.Deallocate()
-			s.blurTarget = nil
-		}
-		if s.blurTempTarget != nil {
-			s.blurTempTarget.Deallocate()
-			s.blurTempTarget = nil
+		if s.blurRadius <= 0 {
+			if s.blurTarget != nil {
+				s.blurTarget.Deallocate()
+				s.blurTarget = nil
+			}
+			if s.blurTempTarget != nil {
+				s.blurTempTarget.Deallocate()
+				s.blurTempTarget = nil
+			}
 		}
 		return
 	}
@@ -456,6 +483,9 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 
 	useComposited := s.composited
 	useBlur := useComposited && s.blurRadius > 0
+	if useBlur && cam != nil && cam.HasCamera && cam.Zoom > 0 && cam.Zoom < 0.58 {
+		useBlur = false
+	}
 	maskBegun := false
 
 	s.contactMaskVerts = s.contactMaskVerts[:0]
@@ -477,11 +507,14 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 			length := sh.Length
 			col := sh.Color
 			opacity := sh.Opacity
+			extraOffset := s.globalOffset
 			if sh.UseGlobalLight && hasLight {
 				angle = light.Angle
 				length = light.Length
 				col = light.Color
 				opacity = light.Opacity
+				extraOffset.X += light.Offset.X
+				extraOffset.Y += light.Offset.Y
 			}
 
 			t := &transforms[i]
@@ -489,7 +522,7 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				scaleMax := math.Max(1.0, math.Max(math.Abs(t.Scale.X), math.Abs(t.Scale.Y)))
 				ext := math.Max(256.0, math.Max(math.Abs(length), math.Abs(angle))*256.0) * scaleMax
 				coarseMargin := s.frustumMargin + ext +
-					math.Abs(sh.Offset.X) + math.Abs(sh.Offset.Y) + math.Abs(sh.Elevation) +
+					math.Abs(sh.Offset.X+extraOffset.X) + math.Abs(sh.Offset.Y+extraOffset.Y) + math.Abs(sh.Elevation) +
 					math.Abs(t.Origin.X) + math.Abs(t.Origin.Y)
 				if !cam.IsPointVisible(Vector(t.Position), coarseMargin) {
 					continue
@@ -513,8 +546,8 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 			case ShadowTypeContact:
 				tex = contactShadowTexture()
 				tb := tex.Bounds()
-				if !buildContactShadowVertices(
-					&s.quadVerts, t, sp, sh,
+				if !buildContactShadowVerticesOffset(
+					&s.quadVerts, t, sp, sh, extraOffset,
 					float32(tb.Min.X), float32(tb.Min.Y), float32(tb.Max.X), float32(tb.Max.Y),
 					drawCol, drawOpacity,
 				) {
@@ -529,8 +562,8 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 					continue
 				}
 				srcMinX, srcMinY, srcMaxX, srcMaxY := resolveSpriteSourceBounds(sp, tex)
-				buildProjectedShadowVertices(
-					&s.quadVerts, t, sp, sh, angle, length,
+				buildProjectedShadowVerticesOffset(
+					&s.quadVerts, t, sp, sh, extraOffset, angle, length,
 					srcMinX, srcMinY, srcMaxX, srcMaxY,
 					drawCol, drawOpacity, toMask,
 				)
@@ -543,8 +576,8 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 					continue
 				}
 				srcMinX, srcMinY, srcMaxX, srcMaxY := resolveSpriteSourceBounds(sp, tex)
-				buildDropShadowVertices(
-					&s.quadVerts, t, sp, sh, angle,
+				buildDropShadowVerticesOffset(
+					&s.quadVerts, t, sp, sh, extraOffset, angle,
 					srcMinX, srcMinY, srcMaxX, srcMaxY,
 					drawCol, drawOpacity, sh.PreserveColor,
 				)
@@ -774,6 +807,25 @@ func buildProjectedShadowVertices(
 	opacity float64,
 	isMask bool,
 ) {
+	buildProjectedShadowVerticesOffset(
+		dst, t, sp, sh, Vector{}, angle, length,
+		srcMinX, srcMinY, srcMaxX, srcMaxY,
+		col, opacity, isMask,
+	)
+}
+
+func buildProjectedShadowVerticesOffset(
+	dst *[4]ebiten.Vertex,
+	t *TransformComponent,
+	sp *SpriteComponent,
+	sh *ShadowComponent,
+	extraOffset Vector,
+	angle, length float64,
+	srcMinX, srcMinY, srcMaxX, srcMaxY float32,
+	col color.RGBA,
+	opacity float64,
+	isMask bool,
+) {
 	shScaleX := sh.Scale.X
 	if shScaleX == 0 {
 		shScaleX = 1
@@ -819,8 +871,8 @@ func buildProjectedShadowVertices(
 
 	elevX := sh.Elevation * angle
 	elevY := sh.Elevation * 0.5
-	tx := t.Position.X - t.Origin.X + sh.Offset.X + elevX
-	ty := t.Position.Y - t.Origin.Y + sh.Offset.Y + elevY
+	tx := t.Position.X - t.Origin.X + sh.Offset.X + extraOffset.X + elevX
+	ty := t.Position.Y - t.Origin.Y + sh.Offset.Y + extraOffset.Y + elevY
 	bx0 += tx
 	by0 += ty
 	bx1 += tx
@@ -881,6 +933,25 @@ func buildDropShadowVertices(
 	opacity float64,
 	preserveColor bool,
 ) {
+	buildDropShadowVerticesOffset(
+		dst, t, sp, sh, Vector{}, angle,
+		srcMinX, srcMinY, srcMaxX, srcMaxY,
+		col, opacity, preserveColor,
+	)
+}
+
+func buildDropShadowVerticesOffset(
+	dst *[4]ebiten.Vertex,
+	t *TransformComponent,
+	sp *SpriteComponent,
+	sh *ShadowComponent,
+	extraOffset Vector,
+	angle float64,
+	srcMinX, srcMinY, srcMaxX, srcMaxY float32,
+	col color.RGBA,
+	opacity float64,
+	preserveColor bool,
+) {
 	shScaleX := sh.Scale.X
 	if shScaleX == 0 {
 		shScaleX = 1
@@ -908,8 +979,8 @@ func buildDropShadowVertices(
 
 	elevX := sh.Elevation * angle
 	elevY := sh.Elevation * 0.5
-	tx := t.Position.X - t.Origin.X + sh.Offset.X + elevX
-	ty := t.Position.Y - t.Origin.Y + sh.Offset.Y + elevY
+	tx := t.Position.X - t.Origin.X + sh.Offset.X + extraOffset.X + elevX
+	ty := t.Position.Y - t.Origin.Y + sh.Offset.Y + extraOffset.Y + elevY
 
 	var p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y float64
 	if t.Rotation == 0 {
@@ -944,6 +1015,23 @@ func buildContactShadowVertices(
 	t *TransformComponent,
 	sp *SpriteComponent,
 	sh *ShadowComponent,
+	srcMinX, srcMinY, srcMaxX, srcMaxY float32,
+	col color.RGBA,
+	opacity float64,
+) bool {
+	return buildContactShadowVerticesOffset(
+		dst, t, sp, sh, Vector{},
+		srcMinX, srcMinY, srcMaxX, srcMaxY,
+		col, opacity,
+	)
+}
+
+func buildContactShadowVerticesOffset(
+	dst *[4]ebiten.Vertex,
+	t *TransformComponent,
+	sp *SpriteComponent,
+	sh *ShadowComponent,
+	extraOffset Vector,
 	srcMinX, srcMinY, srcMaxX, srcMaxY float32,
 	col color.RGBA,
 	opacity float64,
@@ -989,8 +1077,8 @@ func buildContactShadowVertices(
 		lx, ly = lx*cos-ly*sin, lx*sin+ly*cos
 	}
 
-	cx := lx + (t.Position.X - t.Origin.X) + sh.Offset.X
-	cy := ly + (t.Position.Y - t.Origin.Y) + sh.Offset.Y
+	cx := lx + (t.Position.X - t.Origin.X) + sh.Offset.X + extraOffset.X
+	cy := ly + (t.Position.Y - t.Origin.Y) + sh.Offset.Y + extraOffset.Y
 
 	x0 := float32(cx - rx)
 	y0 := float32(cy - ry)

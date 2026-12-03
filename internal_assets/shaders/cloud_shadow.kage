@@ -1,0 +1,62 @@
+//kage:unit pixels
+package main
+
+var ScreenSize vec2
+var CamMin vec2
+var CamSpan vec2
+var CloudOffset vec2
+var CloudScale float
+var Coverage float
+var Opacity float
+var Softness float
+var ShadowColor vec3
+
+func hash21(p vec2) float {
+	q := fract(p * vec2(0.1031, 0.1030))
+	q += dot(q, q.yx+33.33)
+	return fract((q.x + q.y) * q.x)
+}
+
+func valueNoise(p vec2) float {
+	i := floor(p)
+	f := fract(p)
+	u := f * f * (3.0 - 2.0*f)
+	a := hash21(i)
+	b := hash21(i + vec2(1.0, 0.0))
+	c := hash21(i + vec2(0.0, 1.0))
+	d := hash21(i + vec2(1.0, 1.0))
+	return mix(mix(a, b, u.x), mix(c, d, u.x), u.y)
+}
+
+func fbmCumulus(p vec2) float {
+	// 3-octave billowy cumulus noise with octave domain rotation.
+	n0 := valueNoise(p)
+	// Slightly billow the primary octave for soft rounded cumulus silhouettes.
+	v := (0.5 + 0.5*smoothstep(0.18, 0.86, n0)) * 0.56
+
+	p2 := vec2(p.x*1.62-p.y*1.22, p.x*1.22+p.y*1.62) + vec2(13.7, 7.1)
+	v += valueNoise(p2) * 0.29
+
+	p3 := vec2(p2.x*1.62-p2.y*1.22, p2.x*1.22+p2.y*1.62) + vec2(5.3, 19.4)
+	v += valueNoise(p3) * 0.15
+	return v
+}
+
+func Fragment(dstPos vec4, _ vec2, _ vec4) vec4 {
+	if Opacity <= 0.001 || Coverage <= 0.001 {
+		return vec4(0.0)
+	}
+
+	uv := (dstPos.xy - imageDstOrigin()) / max(ScreenSize, vec2(1.0))
+	wpos := CamMin + uv*CamSpan
+
+	scale := max(CloudScale, 1.0)
+	samplePos := (wpos - CloudOffset) / scale
+
+	n := fbmCumulus(samplePos)
+	threshold := 1.0 - clamp(Coverage, 0.0, 1.0)
+	soft := max(Softness, 0.001)
+	mask := smoothstep(threshold-soft, threshold+soft, n)
+	alpha := clamp(mask*clamp(Opacity, 0.0, 1.0), 0.0, 1.0)
+	return vec4(ShadowColor*alpha, alpha)
+}

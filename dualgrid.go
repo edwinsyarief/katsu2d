@@ -22,10 +22,14 @@ type DualMaskStyle int
 const (
 	// DualMaskSoft produces smooth rounded quarter-circle corner transitions.
 	DualMaskSoft DualMaskStyle = iota
-	// DualMaskOrganic produces pixel-art rounded borders with deterministic edge jitter.
+	// DualMaskOrganic produces organic painterly tufted borders with subtle deterministic detail.
 	DualMaskOrganic
-	// DualMaskRocky produces beveled octagonal transitions with a subtle dark boundary rim.
+	// DualMaskRocky produces beveled cobblestone/pebble transitions with subtle stone rim shading.
 	DualMaskRocky
+	// DualMaskFoliage produces deep scalloped and tufted grass/leaf-cluster borders.
+	DualMaskFoliage
+	// DualMaskShoreline produces smooth multi-frequency wavy hand-drawn coastline contours.
+	DualMaskShoreline
 )
 
 // DefaultDualMaskOrder maps each row-major cell index (0..15) in a 4x4 mask or
@@ -37,10 +41,17 @@ const (
 	defaultDualGridChunk    = 16
 	dualGridMaskCols        = 4
 	dualGridMaskRows        = 4
+	dualGridVariantMaskRows = 8
 	dualGridBitmaskCount    = 16
 	dualGridRockyRimShade   = uint8(180)
 	dualGridOctagonDiagCoef = 0.7071067811865475
 )
+
+// DualVariantMap maps each canonical 4-bit dual-grid corner bitmask (0..15) to
+// extra row-major cell indices (>= 16) in a 4xN mask or spritesheet image
+// (width = 4*tileSize, height >= 4*tileSize, height % tileSize == 0), where
+// row = cellIdx / 4 and col = cellIdx % 4.
+type DualVariantMap [dualGridBitmaskCount][]int
 
 var dualGridMultiplyMaskBlend = ebiten.Blend{
 	BlendFactorSourceRGB:        ebiten.BlendFactorZero,
@@ -52,9 +63,11 @@ var dualGridMultiplyMaskBlend = ebiten.Blend{
 }
 
 type dualMaterialConfig struct {
-	maskOrder [16]int
-	color     color.RGBA
-	hasColor  bool
+	maskOrder   [16]int
+	variants    DualVariantMap
+	hasVariants bool
+	color       color.RGBA
+	hasColor    bool
 }
 
 // DualMaterialOption configures a material registered on DualGridTileset.
@@ -68,6 +81,28 @@ func WithDualMaskOrder(order [16]int) DualMaterialOption {
 	}
 }
 
+// WithDualVariantMap configures extra variant cell indices (>= 16) in a 4xN
+// multi-row mask or spritesheet for any canonical corner bitmask (0..15).
+func WithDualVariantMap(variants DualVariantMap) DualMaterialOption {
+	cloned := cloneDualVariantMap(variants)
+	return func(cfg *dualMaterialConfig) {
+		cfg.variants = cloneDualVariantMap(cloned)
+		cfg.hasVariants = true
+	}
+}
+
+func cloneDualVariantMap(variants DualVariantMap) DualVariantMap {
+	var out DualVariantMap
+	for i := range variants {
+		if len(variants[i]) > 0 {
+			cp := make([]int, len(variants[i]))
+			copy(cp, variants[i])
+			out[i] = cp
+		}
+	}
+	return out
+}
+
 // WithDualMaterialColor assigns a swatch color used for minimaps, editors, or
 // fallback solid rendering when no material image is provided.
 func WithDualMaterialColor(col color.RGBA) DualMaterialOption {
@@ -75,6 +110,32 @@ func WithDualMaterialColor(col color.RGBA) DualMaterialOption {
 		cfg.color = col
 		cfg.hasColor = true
 	}
+}
+
+type dualVariantCellSpec struct {
+	bitmask int
+	seed    int
+}
+
+var defaultDualVariantSpecs = [dualGridBitmaskCount]dualVariantCellSpec{
+	// 3 extra variants per straight edge (3, 5, 10, 12) -> cells 16..27
+	{bitmask: 3, seed: 1},
+	{bitmask: 3, seed: 2},
+	{bitmask: 3, seed: 3},
+	{bitmask: 5, seed: 1},
+	{bitmask: 5, seed: 2},
+	{bitmask: 5, seed: 3},
+	{bitmask: 10, seed: 1},
+	{bitmask: 10, seed: 2},
+	{bitmask: 10, seed: 3},
+	{bitmask: 12, seed: 1},
+	{bitmask: 12, seed: 2},
+	{bitmask: 12, seed: 3},
+	// 1 extra variant per outer corner (1, 2, 4, 8) -> cells 28..31
+	{bitmask: 1, seed: 1},
+	{bitmask: 2, seed: 1},
+	{bitmask: 4, seed: 1},
+	{bitmask: 8, seed: 1},
 }
 
 // NewDualGridMask generates a seamless 4*tileSize x 4*tileSize white-on-transparent
@@ -86,11 +147,50 @@ func NewDualGridMask(tileSize int, style DualMaskStyle) *ebiten.Image {
 
 	atlasW := dualGridMaskCols * tileSize
 	atlasH := dualGridMaskRows * tileSize
-	pixels := make([]byte, atlasW*atlasH*4)
+	pixels := renderDualGridMaskPixels(tileSize, style)
 
+	img := ebiten.NewImage(atlasW, atlasH)
+	img.WritePixels(pixels)
+	return img
+}
+
+// NewDualGridVariantMask generates a 4*tileSize x 8*tileSize (32-cell) multi-variant
+// dual-grid mask and its matching DualVariantMap. Rows 0..3 (cells 0..15) contain the
+// 16 canonical bitmasks in DefaultDualMaskOrder (seed 0), and rows 4..7 (cells 16..31)
+// contain 16 extra asymmetric organic variants: 3 additional variants for each straight
+// edge (bitmasks 3, 5, 10, 12 -> 4 total shapes each) and 1 additional variant for each
+// outer corner (bitmasks 1, 2, 4, 8 -> 2 total shapes each). Every variant smoothly pins
+// its displacement to zero at cell boundaries so any two variants stitch with zero seams.
+func NewDualGridVariantMask(tileSize int, style DualMaskStyle) (*ebiten.Image, DualVariantMap) {
+	if tileSize <= 0 {
+		tileSize = 1
+	}
+
+	atlasW := dualGridMaskCols * tileSize
+	atlasH := dualGridVariantMaskRows * tileSize
+	pixels, variants := renderDualGridVariantMaskPixels(tileSize, style)
+
+	img := ebiten.NewImage(atlasW, atlasH)
+	img.WritePixels(pixels)
+	return img, variants
+}
+
+// NewDualGridMaskFromFunc generates a 4*tileSize x 4*tileSize dual-grid mask by
+// invoking fn(bitmask, u, v) for every pixel across all 16 bitmasks arranged in
+// DefaultDualMaskOrder, where u and v are pixel-center coordinates in (0, 1).
+// If fn is nil, a default DualMaskSoft mask is generated.
+func NewDualGridMaskFromFunc(tileSize int, fn func(bitmask int, u, v float64) color.RGBA) *ebiten.Image {
+	if tileSize <= 0 {
+		tileSize = 1
+	}
+	if fn == nil {
+		return NewDualGridMask(tileSize, DualMaskSoft)
+	}
+
+	atlasW := dualGridMaskCols * tileSize
+	atlasH := dualGridMaskRows * tileSize
+	pixels := make([]byte, atlasW*atlasH*4)
 	tsFloat := float64(tileSize)
-	organicAmp := math.Min(1.5, tsFloat*0.12)
-	rockyRimWidth := math.Min(1.25, tsFloat*0.25)
 
 	for cellIdx := range dualGridBitmaskCount {
 		bitmask := DefaultDualMaskOrder[cellIdx]
@@ -99,68 +199,24 @@ func NewDualGridMask(tileSize int, style DualMaskStyle) *ebiten.Image {
 		baseX := cellCol * tileSize
 		baseY := cellRow * tileSize
 
-		if bitmask == 0 {
-			continue
-		}
-		if bitmask == 15 {
-			for py := range tileSize {
-				rowStart := ((baseY+py)*atlasW + baseX) * 4
-				for px := range tileSize {
-					idx := rowStart + px*4
-					pixels[idx] = 255
-					pixels[idx+1] = 255
-					pixels[idx+2] = 255
-					pixels[idx+3] = 255
-				}
-			}
-			continue
-		}
-
 		for py := range tileSize {
 			v := (float64(py) + 0.5) / tsFloat
 			rowStart := ((baseY+py)*atlasW + baseX) * 4
 			for px := range tileSize {
 				u := (float64(px) + 0.5) / tsFloat
-				sd := evalDualGridMaskSDF(bitmask, u, v, style == DualMaskRocky)
-				sdPx := sd * tsFloat
-				idx := rowStart + px*4
-
-				switch style {
-				case DualMaskOrganic:
-					hx := px
-					if px == 0 || px == tileSize-1 {
-						hx = 0
-					}
-					hy := py
-					if py == 0 || py == tileSize-1 {
-						hy = 0
-					}
-					jitter := dualOrganicHash(hx, hy) * organicAmp
-					if sdPx+jitter <= 0 {
-						pixels[idx] = 255
-						pixels[idx+1] = 255
-						pixels[idx+2] = 255
-						pixels[idx+3] = 255
-					}
-				case DualMaskRocky:
-					if sdPx <= 0 {
-						shade := uint8(255)
-						if sdPx >= -rockyRimWidth {
-							shade = dualGridRockyRimShade
-						}
-						pixels[idx] = shade
-						pixels[idx+1] = shade
-						pixels[idx+2] = shade
-						pixels[idx+3] = 255
-					}
-				default:
-					cov := Clamp(0.5-sdPx, 0.0, 1.0)
-					val := uint8(math.Round(cov * 255.0))
-					pixels[idx] = val
-					pixels[idx+1] = val
-					pixels[idx+2] = val
-					pixels[idx+3] = val
+				c := fn(bitmask, u, v)
+				r, g, b, a := c.R, c.G, c.B, c.A
+				if r > a || g > a || b > a {
+					a16 := uint16(a)
+					r = uint8((uint16(r)*a16 + 127) / 255)
+					g = uint8((uint16(g)*a16 + 127) / 255)
+					b = uint8((uint16(b)*a16 + 127) / 255)
 				}
+				idx := rowStart + px*4
+				pixels[idx] = r
+				pixels[idx+1] = g
+				pixels[idx+2] = b
+				pixels[idx+3] = a
 			}
 		}
 	}
@@ -168,6 +224,270 @@ func NewDualGridMask(tileSize int, style DualMaskStyle) *ebiten.Image {
 	img := ebiten.NewImage(atlasW, atlasH)
 	img.WritePixels(pixels)
 	return img
+}
+
+func renderDualGridMaskCell(pixels []byte, atlasW, cellIdx, tileSize int, style DualMaskStyle, bitmask, variantSeed int) {
+	cellCol := cellIdx % dualGridMaskCols
+	cellRow := cellIdx / dualGridMaskCols
+	baseX := cellCol * tileSize
+	baseY := cellRow * tileSize
+
+	if bitmask == 0 {
+		return
+	}
+	if bitmask == 15 {
+		for py := range tileSize {
+			rowStart := ((baseY+py)*atlasW + baseX) * 4
+			for px := range tileSize {
+				idx := rowStart + px*4
+				pixels[idx] = 255
+				pixels[idx+1] = 255
+				pixels[idx+2] = 255
+				pixels[idx+3] = 255
+			}
+		}
+		return
+	}
+
+	params := makeDualMaskVariantParams(bitmask, variantSeed)
+	for py := range tileSize {
+		rowStart := ((baseY+py)*atlasW + baseX) * 4
+		for px := range tileSize {
+			c := evalDualGridMaskPixelWithParams(style, bitmask, px, py, tileSize, variantSeed, &params)
+			idx := rowStart + px*4
+			pixels[idx] = c.R
+			pixels[idx+1] = c.G
+			pixels[idx+2] = c.B
+			pixels[idx+3] = c.A
+		}
+	}
+}
+
+func renderDualGridMaskPixels(tileSize int, style DualMaskStyle) []byte {
+	atlasW := dualGridMaskCols * tileSize
+	atlasH := dualGridMaskRows * tileSize
+	pixels := make([]byte, atlasW*atlasH*4)
+
+	for cellIdx := range dualGridBitmaskCount {
+		renderDualGridMaskCell(pixels, atlasW, cellIdx, tileSize, style, DefaultDualMaskOrder[cellIdx], 0)
+	}
+	return pixels
+}
+
+func renderDualGridVariantMaskPixels(tileSize int, style DualMaskStyle) ([]byte, DualVariantMap) {
+	atlasW := dualGridMaskCols * tileSize
+	atlasH := dualGridVariantMaskRows * tileSize
+	pixels := make([]byte, atlasW*atlasH*4)
+
+	for cellIdx := range dualGridBitmaskCount {
+		renderDualGridMaskCell(pixels, atlasW, cellIdx, tileSize, style, DefaultDualMaskOrder[cellIdx], 0)
+	}
+
+	var variants DualVariantMap
+	for i, spec := range defaultDualVariantSpecs {
+		cellIdx := dualGridBitmaskCount + i
+		renderDualGridMaskCell(pixels, atlasW, cellIdx, tileSize, style, spec.bitmask, spec.seed)
+		variants[spec.bitmask] = append(variants[spec.bitmask], cellIdx)
+	}
+	return pixels, variants
+}
+
+type dualMaskVariantParams struct {
+	f1, p1u, p1v, sk1u, sk1v, tilt1 float64
+	f2, p2u, p2v, sk2u, sk2v, tilt2 float64
+	f3, p3u, p3v, sk3u, sk3v        float64
+	ampPhaseU, ampPhaseV            float64
+}
+
+func makeDualMaskVariantParams(bitmask, variantSeed int) dualMaskVariantParams {
+	const twoPi = 2.0 * math.Pi
+	return dualMaskVariantParams{
+		f1:        2.2 + 1.1*dualVariantHash01(bitmask, variantSeed, 1),
+		p1u:       dualVariantHash01(bitmask, variantSeed, 2),
+		p1v:       dualVariantHash01(bitmask, variantSeed, 3),
+		sk1u:      0.22 + 0.56*dualVariantHash01(bitmask, variantSeed, 4),
+		sk1v:      0.22 + 0.56*dualVariantHash01(bitmask, variantSeed, 5),
+		tilt1:     (dualVariantHash01(bitmask, variantSeed, 6) - 0.5) * 1.1,
+		f2:        4.2 + 2.0*dualVariantHash01(bitmask, variantSeed, 7),
+		p2u:       dualVariantHash01(bitmask, variantSeed, 8),
+		p2v:       dualVariantHash01(bitmask, variantSeed, 9),
+		sk2u:      0.18 + 0.64*dualVariantHash01(bitmask, variantSeed, 10),
+		sk2v:      0.18 + 0.64*dualVariantHash01(bitmask, variantSeed, 11),
+		tilt2:     (dualVariantHash01(bitmask, variantSeed, 12) - 0.5) * 1.3,
+		f3:        7.5 + 3.0*dualVariantHash01(bitmask, variantSeed, 13),
+		p3u:       dualVariantHash01(bitmask, variantSeed, 14),
+		p3v:       dualVariantHash01(bitmask, variantSeed, 15),
+		sk3u:      0.25 + 0.50*dualVariantHash01(bitmask, variantSeed, 16),
+		sk3v:      0.25 + 0.50*dualVariantHash01(bitmask, variantSeed, 17),
+		ampPhaseU: twoPi * dualVariantHash01(bitmask, variantSeed, 18),
+		ampPhaseV: twoPi * dualVariantHash01(bitmask, variantSeed, 19),
+	}
+}
+
+// evalDualGridMaskPixel evaluates the premultiplied canonical (seed 0) mask pixel for (bitmask, px, py).
+func evalDualGridMaskPixel(style DualMaskStyle, bitmask, px, py, tileSize int) color.RGBA {
+	return evalDualGridMaskPixelSeeded(style, bitmask, px, py, tileSize, 0)
+}
+
+// evalDualGridMaskPixelSeeded evaluates the premultiplied mask pixel for (bitmask, px, py)
+// using the given variantSeed. Every procedural displacement smoothly pins to zero within
+// 0.10 of cell boundaries so any two variants stitch pixel-for-pixel across shared edges.
+func evalDualGridMaskPixelSeeded(style DualMaskStyle, bitmask, px, py, tileSize, variantSeed int) color.RGBA {
+	if bitmask == 0 {
+		return color.RGBA{}
+	}
+	if bitmask == 15 {
+		return color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	}
+	params := makeDualMaskVariantParams(bitmask, variantSeed)
+	return evalDualGridMaskPixelWithParams(style, bitmask, px, py, tileSize, variantSeed, &params)
+}
+
+func evalDualGridMaskPixelWithParams(
+	style DualMaskStyle,
+	bitmask, px, py, tileSize, variantSeed int,
+	p *dualMaskVariantParams,
+) color.RGBA {
+	if bitmask == 0 {
+		return color.RGBA{}
+	}
+	if bitmask == 15 {
+		return color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	}
+
+	tsFloat := float64(tileSize)
+	u := (float64(px) + 0.5) / tsFloat
+	v := (float64(py) + 0.5) / tsFloat
+	sd := evalDualGridMaskSDF(bitmask, u, v, style == DualMaskRocky)
+	env := dualMaskEdgeEnvelope(px, py, tileSize)
+
+	const twoPi = 2.0 * math.Pi
+
+	switch style {
+	case DualMaskOrganic:
+		orgU := 0.052*math.Sin(twoPi*(p.f1*0.65*u+p.p1u)) +
+			0.032*dualSkewedTriangle(p.f2*0.60*u+0.35*p.tilt1*v+p.p2u, p.sk2u)
+		orgV := 0.052*math.Sin(twoPi*(p.f1*0.65*v+p.p1v)) +
+			0.032*dualSkewedTriangle(p.f2*0.60*v-0.35*p.tilt1*u+p.p2v, p.sk2v)
+		microPx := dualOrganicHash(px+variantSeed*31, py+bitmask*17) * math.Min(0.85, tsFloat*0.045) * env
+		disp := Clamp(orgU+orgV, -0.13, 0.13) * env
+		effSdPx := (sd+disp)*tsFloat + microPx
+		cov := Clamp(0.5-effSdPx/0.75, 0.0, 1.0)
+		val := uint8(math.Round(cov * 255.0))
+		return color.RGBA{R: val, G: val, B: val, A: val}
+
+	case DualMaskRocky:
+		pebbleU := 0.052*dualSkewedTriangle(p.f1*0.85*u+0.30*p.tilt1*v+p.p1u, p.sk1u) +
+			0.030*dualSkewedTriangle(p.f2*0.75*u-0.25*p.tilt2*v+p.p2u, p.sk2u)
+		pebbleV := 0.052*dualSkewedTriangle(p.f1*0.85*v-0.30*p.tilt1*u+p.p1v, p.sk1v) +
+			0.030*dualSkewedTriangle(p.f2*0.75*v+0.25*p.tilt2*u+p.p2v, p.sk2v)
+		disp := Clamp(pebbleU+pebbleV, -0.13, 0.13) * env
+		effSdPx := (sd + disp) * tsFloat
+		cov := Clamp(0.5-effSdPx/0.8, 0.0, 1.0)
+		if cov <= 0 {
+			return color.RGBA{}
+		}
+		rockyRimWidth := math.Min(1.75, tsFloat*0.22)
+		shade := 255.0
+		if effSdPx >= -rockyRimWidth {
+			rimT := Clamp((effSdPx+rockyRimWidth)/math.Max(0.25, rockyRimWidth), 0.0, 1.0)
+			shade = 255.0 - (255.0-float64(dualGridRockyRimShade))*rimT
+		}
+		a := uint8(math.Round(cov * 255.0))
+		rgb := uint8(math.Round(cov * shade))
+		if rgb > a {
+			rgb = a
+		}
+		return color.RGBA{R: rgb, G: rgb, B: rgb, A: a}
+
+	case DualMaskFoliage:
+		// Asymmetric directional grass-tuft clusters with sharp skewed spikes and
+		// irregular cluster modulation, tapering smoothly to zero only near cell edges.
+		clusterModU := 0.75 + 0.45*math.Sin(twoPi*1.35*u+p.ampPhaseU)
+		clusterModV := 0.75 + 0.45*math.Sin(twoPi*1.35*v+p.ampPhaseV)
+		tuftU := (-0.072*dualGrassSpike(p.f1*u+p.tilt1*v+p.p1u, p.sk1u) -
+			0.056*dualGrassSpike(p.f2*u+p.tilt2*v+p.p2u, p.sk2u) -
+			0.026*dualSkewedTriangle(p.f3*u-0.45*p.f3*v+p.p3u, p.sk3u)) * clusterModU
+		tuftV := (-0.072*dualGrassSpike(p.f1*v-p.tilt1*u+p.p1v, p.sk1v) -
+			0.056*dualGrassSpike(p.f2*v+p.tilt2*u+p.p2v, p.sk2v) -
+			0.026*dualSkewedTriangle(p.f3*v+0.45*p.f3*u+p.p3v, p.sk3v)) * clusterModV
+		disp := Clamp(tuftU+tuftV, -0.19, 0.17) * env
+		effSdPx := (sd + disp) * tsFloat
+		cov := Clamp(0.5-effSdPx/0.75, 0.0, 1.0)
+		val := uint8(math.Round(cov * 255.0))
+		return color.RGBA{R: val, G: val, B: val, A: val}
+
+	case DualMaskShoreline:
+		waveU := 0.068*math.Sin(twoPi*(p.f1*0.55*u+0.25*p.tilt1*v+p.p1u)) +
+			0.036*math.Sin(twoPi*(p.f2*0.45*u-0.20*p.tilt2*v+p.p2u))
+		waveV := 0.068*math.Sin(twoPi*(p.f1*0.55*v-0.25*p.tilt1*u+p.p1v)) +
+			0.036*math.Sin(twoPi*(p.f2*0.45*v+0.20*p.tilt2*u+p.p2v))
+		disp := Clamp(waveU+waveV, -0.15, 0.15) * env
+		effSdPx := (sd + disp) * tsFloat
+		cov := Clamp(0.5-effSdPx/1.20, 0.0, 1.0)
+		val := uint8(math.Round(cov * 255.0))
+		return color.RGBA{R: val, G: val, B: val, A: val}
+
+	default:
+		disp := 0.0
+		if variantSeed != 0 {
+			softU := 0.035 * math.Sin(twoPi*(p.f1*0.5*u+p.p1u))
+			softV := 0.035 * math.Sin(twoPi*(p.f1*0.5*v+p.p1v))
+			disp = Clamp(softU+softV, -0.06, 0.06) * env
+		}
+		sdPx := (sd + disp) * tsFloat
+		cov := Clamp(0.5-sdPx, 0.0, 1.0)
+		val := uint8(math.Round(cov * 255.0))
+		return color.RGBA{R: val, G: val, B: val, A: val}
+	}
+}
+
+func dualMaskEdgeEnvelope(px, py, tileSize int) float64 {
+	mx := px
+	if opp := tileSize - 1 - px; opp < mx {
+		mx = opp
+	}
+	my := py
+	if opp := tileSize - 1 - py; opp < my {
+		my = opp
+	}
+	if mx == 0 || my == 0 {
+		return 0.0
+	}
+
+	tsFloat := float64(tileSize)
+	dU := (float64(mx) + 0.5) / tsFloat
+	dV := (float64(my) + 0.5) / tsFloat
+	edgeStart := 0.5 / tsFloat
+	edgeEnd := math.Max(0.10, 1.5/tsFloat)
+	invSpan := 1.0 / (edgeEnd - edgeStart)
+
+	tU := Clamp((dU-edgeStart)*invSpan, 0.0, 1.0)
+	tV := Clamp((dV-edgeStart)*invSpan, 0.0, 1.0)
+	envU := tU * tU * (3.0 - 2.0*tU)
+	envV := tV * tV * (3.0 - 2.0*tV)
+	return envU * envV
+}
+
+func dualVariantHash01(bitmask, seed, salt int) float64 {
+	h := uint32(seed+1)*2654435761 ^ uint32(bitmask+7)*2246822519 ^ uint32(salt+13)*3266489917
+	h = (h ^ (h >> 13)) * 1274126177
+	h ^= h >> 16
+	return float64(h&0xFFFFFF) / float64(0x1000000)
+}
+
+func dualSkewedTriangle(x, skew float64) float64 {
+	f := x - math.Floor(x)
+	if f < skew {
+		return 2.0*(f/skew) - 1.0
+	}
+	return 2.0*((1.0-f)/(1.0-skew)) - 1.0
+}
+
+func dualGrassSpike(x, skew float64) float64 {
+	t := 0.5 * (dualSkewedTriangle(x, skew) + 1.0)
+	// Pointed crest (+1.26) and scooped trough (-0.74) with zero cycle mean.
+	return 2.0*(t*t*(1.45-0.45*t)) - 0.7417
 }
 
 func evalDualGridMaskSDF(bitmask int, u, v float64, rocky bool) float64 {
@@ -225,20 +545,76 @@ func dualOrganicHash(px, py int) float64 {
 }
 
 type dualGridMaterial struct {
-	name   string
-	color  color.RGBA
-	rowImg *ebiten.Image
+	name         string
+	color        color.RGBA
+	rowImg       *ebiten.Image
+	slotCount    int
+	variantSlots [dualGridBitmaskCount][]int
 }
 
-// DualGridTileset stores dual-grid materials and packs their 16 bitmask variants
-// into a single GPU atlas of size (16*tileSize) x (numMaterials*tileSize).
+type dualVariantEntry struct {
+	slot    int
+	cellIdx int
+}
+
+func dualGridSheetMetrics(bounds image.Rectangle) (cellW, cellH, totalCells int) {
+	cellW = max(1, bounds.Dx()/dualGridMaskCols)
+	if bounds.Dy() >= dualGridMaskRows*cellW && bounds.Dy()%cellW == 0 {
+		cellH = cellW
+		rows := bounds.Dy() / cellH
+		return cellW, cellH, rows * dualGridMaskCols
+	}
+	cellH = max(1, bounds.Dy()/dualGridMaskRows)
+	return cellW, cellH, dualGridBitmaskCount
+}
+
+func buildDualVariantLayout(variants DualVariantMap, totalCells int, allowZero bool) (int, [dualGridBitmaskCount][]int, []dualVariantEntry) {
+	slotCount := dualGridBitmaskCount
+	var variantSlots [dualGridBitmaskCount][]int
+	var entries []dualVariantEntry
+
+	startBitmask := 1
+	if allowZero {
+		startBitmask = 0
+	}
+	for bitmask := startBitmask; bitmask < dualGridBitmaskCount; bitmask++ {
+		extras := variants[bitmask]
+		if len(extras) == 0 {
+			continue
+		}
+		var slots []int
+		for _, cellIdx := range extras {
+			if cellIdx < dualGridBitmaskCount || cellIdx >= totalCells {
+				continue
+			}
+			if slots == nil {
+				slots = make([]int, 1, 1+len(extras))
+				slots[0] = bitmask
+			}
+			slot := slotCount
+			slotCount++
+			slots = append(slots, slot)
+			entries = append(entries, dualVariantEntry{slot: slot, cellIdx: cellIdx})
+		}
+		variantSlots[bitmask] = slots
+	}
+	return slotCount, variantSlots, entries
+}
+
+// DualGridTileset stores dual-grid materials and packs their 16 canonical bitmask
+// tiles (plus any optional per-bitmask variants) into a single GPU atlas of size
+// (maxSlots*tileSize) x (numMaterials*tileSize).
 type DualGridTileset struct {
-	tileSize        int
-	materials       []dualGridMaterial
-	atlas           *ebiten.Image
-	atlasDirty      bool
-	defaultSoftMask *ebiten.Image
-	version         uint64
+	tileSize            int
+	materials           []dualGridMaterial
+	atlas               *ebiten.Image
+	atlasDirty          bool
+	defaultMaskStyle    DualMaskStyle
+	defaultMask         *ebiten.Image
+	defaultMaskVariants DualVariantMap
+	hasDefaultVariants  bool
+	ownsDefaultMask     bool
+	version             uint64
 }
 
 // NewDualGridTileset creates a DualGridTileset for tiles of tileSize x tileSize pixels.
@@ -249,6 +625,63 @@ func NewDualGridTileset(tileSize int) *DualGridTileset {
 	return &DualGridTileset{
 		tileSize: tileSize,
 	}
+}
+
+// SetDefaultMask sets a user-owned 4x4 mask image used whenever AddMaterialWithMask
+// is called with a nil mask4x4. The caller retains ownership of mask4x4 and it will
+// NOT be deallocated by DualGridTileset.Dispose. Passing nil reverts to lazy procedural
+// generation using the configured default DualMaskStyle.
+func (t *DualGridTileset) SetDefaultMask(mask4x4 *ebiten.Image) {
+	if t == nil {
+		return
+	}
+	if t.defaultMask != nil && t.ownsDefaultMask {
+		t.defaultMask.Deallocate()
+	}
+	t.defaultMask = mask4x4
+	t.defaultMaskVariants = DualVariantMap{}
+	t.hasDefaultVariants = false
+	t.ownsDefaultMask = false
+}
+
+// SetDefaultMaskWithVariants sets a user-owned 4xN mask image and its DualVariantMap
+// used whenever AddMaterialWithMask is called with a nil mask and no explicit
+// WithDualVariantMap option. The caller retains ownership of mask and it will NOT be
+// deallocated by DualGridTileset.Dispose. Passing a nil mask reverts to lazy procedural
+// generation using the configured default DualMaskStyle.
+func (t *DualGridTileset) SetDefaultMaskWithVariants(mask *ebiten.Image, variants DualVariantMap) {
+	if t == nil {
+		return
+	}
+	if t.defaultMask != nil && t.ownsDefaultMask {
+		t.defaultMask.Deallocate()
+	}
+	t.defaultMask = mask
+	t.ownsDefaultMask = false
+	if mask == nil {
+		t.defaultMaskVariants = DualVariantMap{}
+		t.hasDefaultVariants = false
+		return
+	}
+	t.defaultMaskVariants = cloneDualVariantMap(variants)
+	t.hasDefaultVariants = true
+}
+
+// SetDefaultMaskStyle selects the procedural DualMaskStyle generated whenever
+// AddMaterialWithMask is called with a nil mask4x4. Any previously set custom
+// default mask is cleared without deallocating user-owned images.
+func (t *DualGridTileset) SetDefaultMaskStyle(style DualMaskStyle) {
+	if t == nil {
+		return
+	}
+	if t.defaultMask != nil && t.ownsDefaultMask {
+		t.defaultMask.Deallocate()
+	}
+	t.defaultMask = nil
+	t.defaultMaskVariants = DualVariantMap{}
+	t.hasDefaultVariants = false
+	t.ownsDefaultMask = false
+	t.defaultMaskStyle = style
 }
 
 // TileSize returns the pixel size of a single tile in the tileset.
@@ -283,9 +716,28 @@ func (t *DualGridTileset) MaterialColor(id DualMaterialID) color.RGBA {
 	return t.materials[id].color
 }
 
+// ResolveSlot deterministically selects the packed atlas column slot for (mat, bitmask)
+// at dual-grid cell coordinate (worldX, worldY). When no extra variants are registered
+// for (mat, bitmask), it returns bitmask directly with zero allocations.
+func (t *DualGridTileset) ResolveSlot(mat DualMaterialID, bitmask, worldX, worldY int) int {
+	if t == nil || int(mat) >= len(t.materials) || bitmask < 0 || bitmask >= dualGridBitmaskCount {
+		return bitmask
+	}
+	slots := t.materials[mat].variantSlots[bitmask]
+	if len(slots) <= 1 {
+		return bitmask
+	}
+	h := uint32(worldX)*7919 ^ uint32(worldY)*6151 ^ uint32(mat)*2654435761
+	h = (h ^ (h >> 13)) * 1274126177
+	h ^= h >> 16
+	return slots[int(h%uint32(len(slots)))]
+}
+
 // AddMaterialWithMask registers a new material by multiplying materialImg against
-// each 4x4 cell of mask4x4. If mask4x4 is nil, a default DualMaskSoft mask is
-// generated and owned by the tileset.
+// each cell of a 4x4 (or multi-row 4xN when using WithDualVariantMap) mask image.
+// If mask4x4 is nil, the tileset's configured default mask (via SetDefaultMask or
+// SetDefaultMaskWithVariants) or procedural DualMaskStyle (via SetDefaultMaskStyle,
+// defaulting to DualMaskSoft) is used.
 func (t *DualGridTileset) AddMaterialWithMask(name string, materialImg, mask4x4 *ebiten.Image, opts ...DualMaterialOption) DualMaterialID {
 	cfg := dualMaterialConfig{
 		maskOrder: DefaultDualMaskOrder,
@@ -298,20 +750,25 @@ func (t *DualGridTileset) AddMaterialWithMask(name string, materialImg, mask4x4 
 	}
 
 	if mask4x4 == nil {
-		if t.defaultSoftMask == nil {
-			t.defaultSoftMask = NewDualGridMask(t.tileSize, DualMaskSoft)
+		if t.defaultMask == nil {
+			t.defaultMask = NewDualGridMask(t.tileSize, t.defaultMaskStyle)
+			t.ownsDefaultMask = true
 		}
-		mask4x4 = t.defaultSoftMask
+		mask4x4 = t.defaultMask
+		if !cfg.hasVariants && t.hasDefaultVariants {
+			cfg.variants = t.defaultMaskVariants
+			cfg.hasVariants = true
+		}
 	}
 
 	ts := t.tileSize
-	rowImg := ebiten.NewImage(dualGridBitmaskCount*ts, ts)
+	maskBounds := mask4x4.Bounds()
+	maskCellW, maskCellH, totalMaskCells := dualGridSheetMetrics(maskBounds)
+	slotCount, variantSlots, variantEntries := buildDualVariantLayout(cfg.variants, totalMaskCells, false)
+
+	rowImg := ebiten.NewImage(slotCount*ts, ts)
 	cellImg := ebiten.NewImage(ts, ts)
 	defer cellImg.Deallocate()
-
-	maskBounds := mask4x4.Bounds()
-	maskCellW := max(1, maskBounds.Dx()/dualGridMaskCols)
-	maskCellH := max(1, maskBounds.Dy()/dualGridMaskRows)
 
 	var matDrawOpts, maskDrawOpts, blitOpts ebiten.DrawImageOptions
 	maskDrawOpts.Blend = dualGridMultiplyMaskBlend
@@ -321,12 +778,7 @@ func (t *DualGridTileset) AddMaterialWithMask(name string, materialImg, mask4x4 
 		fillCol = color.RGBA{R: 255, G: 255, B: 255, A: 255}
 	}
 
-	for cellIdx := range dualGridBitmaskCount {
-		bitmask := cfg.maskOrder[cellIdx]
-		if bitmask <= 0 || bitmask >= dualGridBitmaskCount {
-			continue
-		}
-
+	stampMaskCell := func(cellIdx, dstSlot int) {
 		cellCol := cellIdx % dualGridMaskCols
 		cellRow := cellIdx / dualGridMaskCols
 
@@ -355,23 +807,37 @@ func (t *DualGridTileset) AddMaterialWithMask(name string, materialImg, mask4x4 
 		cellImg.DrawImage(maskSub, &maskDrawOpts)
 
 		blitOpts.GeoM.Reset()
-		blitOpts.GeoM.Translate(float64(bitmask*ts), 0)
+		blitOpts.GeoM.Translate(float64(dstSlot*ts), 0)
 		rowImg.DrawImage(cellImg, &blitOpts)
+	}
+
+	for cellIdx := range dualGridBitmaskCount {
+		bitmask := cfg.maskOrder[cellIdx]
+		if bitmask <= 0 || bitmask >= dualGridBitmaskCount {
+			continue
+		}
+		stampMaskCell(cellIdx, bitmask)
+	}
+	for _, entry := range variantEntries {
+		stampMaskCell(entry.cellIdx, entry.slot)
 	}
 
 	id := DualMaterialID(len(t.materials))
 	t.materials = append(t.materials, dualGridMaterial{
-		name:   name,
-		color:  cfg.color,
-		rowImg: rowImg,
+		name:         name,
+		color:        cfg.color,
+		rowImg:       rowImg,
+		slotCount:    slotCount,
+		variantSlots: variantSlots,
 	})
 	t.atlasDirty = true
 	t.version++
 	return id
 }
 
-// AddMaterialSheet registers a pre-authored 4x4 dual-grid spritesheet mapped by
-// maskOrder (defaulting to DefaultDualMaskOrder).
+// AddMaterialSheet registers a pre-authored 4x4 (or multi-row 4xN when using
+// WithDualVariantMap) dual-grid spritesheet mapped by maskOrder (defaulting to
+// DefaultDualMaskOrder).
 func (t *DualGridTileset) AddMaterialSheet(name string, sheet4x4 *ebiten.Image, opts ...DualMaterialOption) DualMaterialID {
 	cfg := dualMaterialConfig{
 		maskOrder: DefaultDualMaskOrder,
@@ -384,19 +850,24 @@ func (t *DualGridTileset) AddMaterialSheet(name string, sheet4x4 *ebiten.Image, 
 	}
 
 	ts := t.tileSize
-	rowImg := ebiten.NewImage(dualGridBitmaskCount*ts, ts)
+	slotCount := dualGridBitmaskCount
+	var variantSlots [dualGridBitmaskCount][]int
+	var variantEntries []dualVariantEntry
+	var sb image.Rectangle
+	var cellW, cellH int
 
 	if sheet4x4 != nil {
-		sb := sheet4x4.Bounds()
-		cellW := max(1, sb.Dx()/dualGridMaskCols)
-		cellH := max(1, sb.Dy()/dualGridMaskRows)
-		var drawOpts ebiten.DrawImageOptions
+		sb = sheet4x4.Bounds()
+		var totalCells int
+		cellW, cellH, totalCells = dualGridSheetMetrics(sb)
+		slotCount, variantSlots, variantEntries = buildDualVariantLayout(cfg.variants, totalCells, true)
+	}
 
-		for cellIdx := range dualGridBitmaskCount {
-			bitmask := cfg.maskOrder[cellIdx]
-			if bitmask < 0 || bitmask >= dualGridBitmaskCount {
-				continue
-			}
+	rowImg := ebiten.NewImage(slotCount*ts, ts)
+
+	if sheet4x4 != nil {
+		var drawOpts ebiten.DrawImageOptions
+		stampSheetCell := func(cellIdx, dstSlot int) {
 			cellCol := cellIdx % dualGridMaskCols
 			cellRow := cellIdx / dualGridMaskCols
 			sx0 := sb.Min.X + cellCol*cellW
@@ -407,16 +878,29 @@ func (t *DualGridTileset) AddMaterialSheet(name string, sheet4x4 *ebiten.Image, 
 			if cellW != ts || cellH != ts {
 				drawOpts.GeoM.Scale(float64(ts)/float64(cellW), float64(ts)/float64(cellH))
 			}
-			drawOpts.GeoM.Translate(float64(bitmask*ts), 0)
+			drawOpts.GeoM.Translate(float64(dstSlot*ts), 0)
 			rowImg.DrawImage(sub, &drawOpts)
+		}
+
+		for cellIdx := range dualGridBitmaskCount {
+			bitmask := cfg.maskOrder[cellIdx]
+			if bitmask < 0 || bitmask >= dualGridBitmaskCount {
+				continue
+			}
+			stampSheetCell(cellIdx, bitmask)
+		}
+		for _, entry := range variantEntries {
+			stampSheetCell(entry.cellIdx, entry.slot)
 		}
 	}
 
 	id := DualMaterialID(len(t.materials))
 	t.materials = append(t.materials, dualGridMaterial{
-		name:   name,
-		color:  cfg.color,
-		rowImg: rowImg,
+		name:         name,
+		color:        cfg.color,
+		rowImg:       rowImg,
+		slotCount:    slotCount,
+		variantSlots: variantSlots,
 	})
 	t.atlasDirty = true
 	t.version++
@@ -424,8 +908,9 @@ func (t *DualGridTileset) AddMaterialSheet(name string, sheet4x4 *ebiten.Image, 
 }
 
 // BuildAtlas builds (or rebuilds if dirty) the packed GPU atlas of size
-// (16 * tileSize) x (numMaterials * tileSize), where column = bitmask (0..15)
-// and row = materialID. Returns nil if no materials are registered.
+// (maxSlots * tileSize) x (numMaterials * tileSize), where columns 0..15 hold
+// canonical bitmasks, columns >= 16 hold optional per-bitmask variants, and row =
+// materialID. Returns nil if no materials are registered.
 func (t *DualGridTileset) BuildAtlas() *ebiten.Image {
 	if t == nil || len(t.materials) == 0 {
 		if t != nil && t.atlas != nil {
@@ -447,8 +932,15 @@ func (t *DualGridTileset) BuildAtlas() *ebiten.Image {
 		t.atlas = nil
 	}
 
+	maxSlots := dualGridBitmaskCount
+	for i := range t.materials {
+		if t.materials[i].slotCount > maxSlots {
+			maxSlots = t.materials[i].slotCount
+		}
+	}
+
 	ts := t.tileSize
-	atlas := ebiten.NewImage(dualGridBitmaskCount*ts, len(t.materials)*ts)
+	atlas := ebiten.NewImage(maxSlots*ts, len(t.materials)*ts)
 	var op ebiten.DrawImageOptions
 	for i := range t.materials {
 		rowImg := t.materials[i].rowImg
@@ -485,10 +977,15 @@ func (t *DualGridTileset) Dispose() {
 		t.atlas.Deallocate()
 		t.atlas = nil
 	}
-	if t.defaultSoftMask != nil {
-		t.defaultSoftMask.Deallocate()
-		t.defaultSoftMask = nil
+	if t.defaultMask != nil {
+		if t.ownsDefaultMask {
+			t.defaultMask.Deallocate()
+		}
+		t.defaultMask = nil
+		t.ownsDefaultMask = false
 	}
+	t.defaultMaskVariants = DualVariantMap{}
+	t.hasDefaultVariants = false
 	for i := range t.materials {
 		if t.materials[i].rowImg != nil {
 			t.materials[i].rowImg.Deallocate()

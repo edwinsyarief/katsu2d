@@ -1,0 +1,40 @@
+//kage:unit pixels
+package main
+
+var LightPos vec2
+var LightRadius float
+var LightColor vec3
+var Intensity float
+var Falloff float
+var IsSpot float
+var SpotDir vec2
+var CosHalfCone float
+var CosInnerCone float
+
+func Fragment(dstPos vec4, _ vec2, _ vec4) vec4 {
+	p := dstPos.xy - imageDstOrigin()
+	delta := p - LightPos
+	dist := length(delta)
+	radius := max(LightRadius, 1.0)
+	if dist >= radius {
+		return vec4(0.0)
+	}
+
+	t := clamp(1.0-dist/radius, 0.0, 1.0)
+	att := pow(t, max(Falloff, 0.05)) * smoothstep(0.0, 0.14, t)
+
+	if IsSpot > 0.5 {
+		dir := delta / max(dist, 0.001)
+		cosA := dot(dir, SpotDir)
+		innerEdge := max(CosInnerCone, CosHalfCone+0.001)
+		cone := smoothstep(CosHalfCone, innerEdge, cosA)
+		forwardW := smoothstep(-0.25, 0.35, cosA)
+		tipGlow := (1.0 - smoothstep(0.0, max(radius*0.075, 1.0), dist)) * 0.35 * forwardW
+		att *= max(cone, tipGlow)
+	}
+
+	strength := clamp(att*Intensity, 0.0, 4.0)
+	rgb := LightColor * strength
+	a := clamp(strength, 0.0, 1.0)
+	return vec4(rgb, a)
+}

@@ -72,8 +72,9 @@ type WorldGenConfig struct {
 	MoistureScale      float64
 	TemperatureScale   float64
 	Octaves            int
-	Biomes             []BiomeDef
-	Classifier         BiomeClassifier
+	Biomes       []BiomeDef
+	Classifier   BiomeClassifier
+	PostGenerate func(g *WorldGenerator)
 }
 
 // WorldChunk holds tile, biome, streaming, and GPU backing state for a single
@@ -271,6 +272,25 @@ func (g *WorldGenerator) SetTile(tx, ty int, tileID uint16) bool {
 	chunk := &g.chunks[(ty/cs)*g.config.ChunksX+(tx/cs)]
 	idx := (ty%cs)*cs + (tx % cs)
 	if chunk.Tiles[idx] != tileID {
+		chunk.Tiles[idx] = tileID
+		chunk.Dirty = true
+	}
+	return true
+}
+
+// SetRawTileAndBiome updates both the biome ID and tile ID at global tile coordinates
+// (tx, ty) and marks its owning chunk dirty if modified. Intended for PostGenerate
+// passes (such as carving rivers) and bulk world edits. Returns false if out of bounds.
+func (g *WorldGenerator) SetRawTileAndBiome(tx, ty int, biome BiomeID, tileID uint16) bool {
+	w, h := g.WorldTileSize()
+	if tx < 0 || ty < 0 || tx >= w || ty >= h {
+		return false
+	}
+	cs := g.config.ChunkSize
+	chunk := &g.chunks[(ty/cs)*g.config.ChunksX+(tx/cs)]
+	idx := (ty%cs)*cs + (tx % cs)
+	if chunk.Biomes[idx] != biome || chunk.Tiles[idx] != tileID {
+		chunk.Biomes[idx] = biome
 		chunk.Tiles[idx] = tileID
 		chunk.Dirty = true
 	}
@@ -592,6 +612,19 @@ func (g *WorldGenerator) generateAllChunks(markDirty bool) {
 		c.DominantBiome = dominantBiomeFromCounts(&biomeCounts)
 		if markDirty {
 			c.Dirty = true
+		}
+	}
+
+	if g.config.PostGenerate != nil {
+		g.config.PostGenerate(g)
+		for i := range g.chunks {
+			c := &g.chunks[i]
+			var counts [256]int
+			for _, b := range c.Biomes {
+				counts[b]++
+			}
+			c.DominantBiome = dominantBiomeFromCounts(&counts)
+			c.Dirty = markDirty
 		}
 	}
 }

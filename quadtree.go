@@ -47,11 +47,32 @@ func (q *Quadtree) Bounds() Rectangle {
 
 // Insert adds an entity with a TransformComponent to the quadtree.
 func (q *Quadtree) Insert(e teishoku.Entity) {
+	if q == nil || q.root == nil {
+		return
+	}
 	t := q.builder.Get(e)
 	if t == nil {
 		return
 	}
 	q.root.insert(e, Vector(t.Position))
+}
+
+// InsertAt adds an entity to the quadtree using an explicit world position.
+func (q *Quadtree) InsertAt(e teishoku.Entity, pos Vector) {
+	if q == nil || q.root == nil {
+		return
+	}
+	q.root.insert(e, pos)
+}
+
+// PruneDead removes all entities that are no longer valid in w (or lack a TransformComponent)
+// from the quadtree in-place, collapsing empty child subtrees back to the node pool.
+// Returns the number of pruned entity entries.
+func (q *Quadtree) PruneDead(w *teishoku.World) int {
+	if q == nil || q.root == nil || w == nil {
+		return 0
+	}
+	return q.root.pruneDead(w)
 }
 
 // Query returns all entities within the given rectangular bounds.
@@ -196,4 +217,37 @@ func (n *quadtreeNode) queryCircle(center Vector, radius, radiusSq float64, resu
 	for _, child := range n.children {
 		child.queryCircle(center, radius, radiusSq, result)
 	}
+}
+
+func (n *quadtreeNode) pruneDead(w *teishoku.World) int {
+	if n.children[0] == nil {
+		kept := 0
+		pruned := 0
+		for _, e := range n.objects {
+			if w.IsValid(e) && n.builder.Get(e) != nil {
+				n.objects[kept] = e
+				kept++
+			} else {
+				pruned++
+			}
+		}
+		n.objects = n.objects[:kept]
+		return pruned
+	}
+
+	pruned := 0
+	allEmptyLeaves := true
+	for _, child := range n.children {
+		pruned += child.pruneDead(w)
+		if child.children[0] != nil || len(child.objects) > 0 {
+			allEmptyLeaves = false
+		}
+	}
+	if allEmptyLeaves {
+		for i, child := range n.children {
+			child.release()
+			n.children[i] = nil
+		}
+	}
+	return pruned
 }

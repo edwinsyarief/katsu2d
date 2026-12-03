@@ -457,6 +457,178 @@ func TestWorldGeneratorDeterministicAndJSONCache(t *testing.T) {
 	}
 }
 
+func TestWorldGeneratorPostGenerateRiverAndRLECache(t *testing.T) {
+	dir := t.TempDir()
+	biomes := testWorldBiomes()
+	postCalls := 0
+
+	carveRiver := func(g *WorldGenerator) {
+		postCalls++
+		tw, th := g.WorldTileSize()
+		for tx := range tw {
+			cy := th/2 + int(math.Round(math.Sin(float64(tx)*0.25)*3.0))
+			for dy := -1; dy <= 1; dy++ {
+				g.SetRawTileAndBiome(tx, cy+dy, 1, 10)
+			}
+		}
+	}
+
+	gen1, err := NewWorldGenerator(WorldGenConfig{
+		WorldName:    "river_realm",
+		Seed:         777,
+		StorageDir:   dir,
+		ChunksX:      4,
+		ChunksY:      4,
+		ChunkSize:    8,
+		TileSize:     16,
+		Biomes:       biomes,
+		PostGenerate: carveRiver,
+	})
+	if err != nil {
+		t.Fatalf("NewWorldGenerator(gen1) failed: %v", err)
+	}
+	if postCalls != 1 {
+		t.Fatalf("expected PostGenerate called once on initial gen, got %d", postCalls)
+	}
+
+	tw, th := gen1.WorldTileSize()
+	for tx := range tw {
+		cy := th/2 + int(math.Round(math.Sin(float64(tx)*0.25)*3.0))
+		if gen1.BiomeAt(tx, cy) != 1 || gen1.TileAt(tx, cy) != 10 {
+			t.Fatalf("expected carved river at (%d,%d), got biome=%d tile=%d", tx, cy, gen1.BiomeAt(tx, cy), gen1.TileAt(tx, cy))
+		}
+	}
+
+	// Reload from RLE JSON cache: PostGenerate should NOT re-run, and river tiles must match 100%.
+	gen2, err := NewWorldGenerator(WorldGenConfig{
+		WorldName:    "river_realm",
+		Seed:         999,
+		StorageDir:   dir,
+		ChunksX:      4,
+		ChunksY:      4,
+		ChunkSize:    8,
+		TileSize:     16,
+		Biomes:       biomes,
+		PostGenerate: carveRiver,
+	})
+	if err != nil {
+		t.Fatalf("NewWorldGenerator(gen2) failed: %v", err)
+	}
+	if !gen2.LoadedFromCache() {
+		t.Fatal("expected gen2 to load from cache")
+	}
+	if postCalls != 1 {
+		t.Fatalf("expected PostGenerate NOT to re-run on cache load, got %d calls", postCalls)
+	}
+	for ty := range th {
+		for tx := range tw {
+			if gen2.TileAt(tx, ty) != gen1.TileAt(tx, ty) || gen2.BiomeAt(tx, ty) != gen1.BiomeAt(tx, ty) {
+				t.Fatalf("river RLE cache mismatch at (%d,%d)", tx, ty)
+			}
+		}
+	}
+
+	// Regenerate re-runs PostGenerate.
+	if err := gen1.Regenerate(888); err != nil {
+		t.Fatalf("Regenerate failed: %v", err)
+	}
+	if postCalls != 2 {
+		t.Fatalf("expected PostGenerate called again on Regenerate, got %d", postCalls)
+	}
+}
+
+func TestZoomAwareLODGrassOrderedAndShadow(t *testing.T) {
+	w := teishoku.NewWorld(256)
+	teishoku.AddResource(w.Resources(), NewTextureManager())
+
+	camSys := NewCameraSystem()
+	camSys.Initialize(w)
+	camEnt := teishoku.NewBuilder[CameraComponent](w).NewEntityWith(
+		*NewCameraComponent(800, 600, WithCameraPosition(V(400, 300))),
+	)
+
+	// Spawn 16 orderable grass blades + 8 orderable non-grass trees inside the viewport.
+	grassBuilder := teishoku.NewBuilder4[TransformComponent, SpriteComponent, OrderableComponent, GrassComponent](w)
+	for i := range 16 {
+		tr := NewTransformComponent()
+		tr.Position = Point{X: float64(100 + i*20), Y: 300}
+		grassBuilder.NewEntityWith(tr, NewSpriteComponent(0, 8, 16), NewYOrderableComponent(0), GrassComponent{SwaySeed: float64(i)})
+	}
+	treeBuilder := teishoku.NewBuilder3[TransformComponent, SpriteComponent, OrderableComponent](w)
+	treeEnts := make([]teishoku.Entity, 8)
+	for i := range 8 {
+		tr := NewTransformComponent()
+		tr.Position = Point{X: float64(120 + i*40), Y: 250}
+		treeEnts[i] = treeBuilder.NewEntityWith(tr, NewSpriteComponent(0, 32, 48), NewYOrderableComponent(0))
+	}
+
+	orderedSys := NewOrderedSpriteSystem()
+	orderedSys.Initialize(w)
+
+	// At default zoom 1.0 -> all 16 grass + 8 trees = 24 entries.
+	camSys.Update(w, 1.0/60.0)
+	orderedSys.Update(w, 1.0/60.0)
+	if len(orderedSys.entries) != 24 {
+		t.Fatalf("expected 24 entries at zoom=1.0, got %d", len(orderedSys.entries))
+	}
+
+	// Zoom out to 0.45 (< 0.48 -> stride=4): keeps all 8 trees + ~1/4 of grass (4 blades) = 12 entries.
+	cam := teishoku.GetComponent[CameraComponent](w, camEnt)
+	cam.SetZoom(0.45)
+	camSys.Update(w, 1.0/60.0)
+	orderedSys.Update(w, 1.0/60.0)
+
+	treeSeen := 0
+	for _, e := range orderedSys.entries {
+		for _, te := range treeEnts {
+			if e.entity == te {
+				treeSeen++
+				break
+			}
+		}
+	}
+	if treeSeen != 8 {
+		t.Fatalf("expected all 8 non-grass trees preserved at zoom=0.45, got %d", treeSeen)
+	}
+	if len(orderedSys.entries) >= 20 {
+		t.Fatalf("expected grass LOD stride=4 to drop ~75%% of grass at zoom=0.45, got %d total entries", len(orderedSys.entries))
+	}
+
+	// ShadowRenderSystem skips blur pass at zoom=0.45 cleanly without dropping targets.
+	sb := teishoku.NewBuilder3[TransformComponent, SpriteComponent, ShadowComponent](w)
+	tr := NewTransformComponent()
+	tr.Position = Point{X: 400, Y: 300}
+	sb.NewEntityWith(tr, NewSpriteComponent(0, 32, 32), NewContactShadow(0, 0))
+
+	shadowSys := NewShadowRenderSystem(WithShadowBlur(4.0))
+	shadowSys.Initialize(w)
+	defer shadowSys.Dispose()
+
+	screen := ebiten.NewImage(800, 600)
+	defer screen.Deallocate()
+	rdr := NewBatchRenderer()
+
+	// Draw zoomed in first (allocates blur targets).
+	cam.SetZoom(1.0)
+	camSys.Update(w, 1.0/60.0)
+	rdr.Begin(screen)
+	shadowSys.Draw(w, rdr)
+	rdr.Flush()
+	if shadowSys.blurTarget == nil {
+		t.Fatal("expected blurTarget allocated when zoomed in")
+	}
+
+	// Zoom out to 0.45 (< 0.58): skips blur pass cleanly and keeps blurTarget cached for zoom-in.
+	cam.SetZoom(0.45)
+	camSys.Update(w, 1.0/60.0)
+	rdr.Begin(screen)
+	shadowSys.Draw(w, rdr)
+	rdr.Flush()
+	if shadowSys.blurTarget == nil {
+		t.Fatal("expected blurTarget retained across temporary zoom-out LOD")
+	}
+}
+
 func TestWorldSystemChunkStreamingAndUnload(t *testing.T) {
 	// 16x16 chunks, each 8x8 tiles of 16px = 128x128px per chunk (2048x2048px world).
 	gen, err := NewWorldGenerator(WorldGenConfig{

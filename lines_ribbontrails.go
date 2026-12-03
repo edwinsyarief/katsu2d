@@ -1,6 +1,7 @@
 package katsu2d
 
 import (
+	"image"
 	"image/color"
 	"math"
 
@@ -62,6 +63,81 @@ func NewRibbonTrails() *RibbonTrails {
 		textureScale:      1.0,
 		whiteDot:          defaultWhiteImage(),
 	}
+}
+
+// GetMesh returns the current vertex and index buffers generated for the ribbon trail.
+func (rt *RibbonTrails) GetMesh() ([]ebiten.Vertex, []uint16) {
+	return rt.vertices, rt.indices
+}
+
+// ClearPoints removes all trail points and clears the generated mesh while preserving slice capacity.
+func (rt *RibbonTrails) ClearPoints() {
+	rt.points = rt.points[:0]
+	rt.debugPoints = rt.debugPoints[:0]
+	rt.vertices = rt.vertices[:0]
+	rt.indices = rt.indices[:0]
+}
+
+// Reset clears all points, mesh buffers, and resets the internal simulation clock to zero.
+func (rt *RibbonTrails) Reset() {
+	rt.ClearPoints()
+	rt.currentTime = 0
+}
+
+// GetBounds returns the axis-aligned bounding rectangle of the trail points expanded by half the maximum width.
+func (rt *RibbonTrails) GetBounds() image.Rectangle {
+	if len(rt.points) == 0 {
+		return image.Rectangle{}
+	}
+	minX, minY := math.MaxFloat64, math.MaxFloat64
+	maxX, maxY := -math.MaxFloat64, -math.MaxFloat64
+	for _, p := range rt.points {
+		if p.pos.X < minX {
+			minX = p.pos.X
+		}
+		if p.pos.Y < minY {
+			minY = p.pos.Y
+		}
+		if p.pos.X > maxX {
+			maxX = p.pos.X
+		}
+		if p.pos.Y > maxY {
+			maxY = p.pos.Y
+		}
+	}
+	maxW := 0.0
+	for _, w := range rt.segmentWidths {
+		if w > maxW {
+			maxW = w
+		}
+	}
+	halfW := maxW * 0.5
+	return image.Rect(
+		int(math.Floor(minX-halfW)),
+		int(math.Floor(minY-halfW)),
+		int(math.Ceil(maxX+halfW)),
+		int(math.Ceil(maxY+halfW)),
+	)
+}
+
+// GetTexture returns the texture assigned to the ribbon trail, or nil if untextured.
+func (rt *RibbonTrails) GetTexture() *ebiten.Image {
+	return rt.texture
+}
+
+// GetTextureMode returns the active LineTextureMode for the ribbon trail.
+func (rt *RibbonTrails) GetTextureMode() LineTextureMode {
+	return rt.textureMode
+}
+
+// GetTextureOffset returns the current horizontal UV offset along the trail.
+func (rt *RibbonTrails) GetTextureOffset() float64 {
+	return rt.textureOffset
+}
+
+// PointCount returns the number of active points currently stored in the trail.
+func (rt *RibbonTrails) PointCount() int {
+	return len(rt.points)
 }
 
 // SetLifetime sets the maximum time a trail segment can exist before it is removed.

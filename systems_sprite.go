@@ -25,10 +25,23 @@ func WithSpriteFrustumMargin(margin float64) SpriteSystemOption {
 	}
 }
 
+type orderEntryKind uint8
+
+const (
+	orderKindSprite orderEntryKind = iota
+	orderKindLineWhole
+	orderKindLineSegment
+	orderKindRibbon
+)
+
 type spriteRenderEntry struct {
-	entity teishoku.Entity
-	z      float64
-	order  float64
+	entity  teishoku.Entity
+	segIdx  int
+	z       float64
+	order   float64
+	kind    orderEntryKind
+	isFirst bool
+	isLast  bool
 }
 
 // SpriteSystem sorts and renders entities possessing TransformComponent and SpriteComponent.
@@ -150,81 +163,108 @@ func drawSpriteEntries(
 	if tm == nil {
 		return worldVertices
 	}
-	const inv255 = float32(1.0 / 255.0)
 	for _, entry := range entries {
-		t, sp := tsBuilder.Get(entry.entity)
-		if t == nil || sp == nil {
-			continue
-		}
-		img := tm.Get(sp.TextureID)
-		if img == nil {
-			continue
-		}
-		transform.SetFromComponent(t)
+		worldVertices = drawSingleSpriteEntry(
+			entry.entity,
+			tsBuilder,
+			meshBuilder,
+			particleBuilder,
+			tm,
+			transform,
+			worldVertices,
+			rdr,
+		)
+	}
+	return worldVertices
+}
 
-		if m := meshBuilder.Get(entry.entity); m != nil {
-			SyncMeshUVs(m, sp, img)
-			worldVertices = worldVertices[:0]
-			matrix := transform.Matrix()
-			op := float32(Clamp(sp.Opacity, 0.0, 1.0))
-			cr := float32(sp.Color.R) * inv255 * op
-			cg := float32(sp.Color.G) * inv255 * op
-			cb := float32(sp.Color.B) * inv255 * op
-			ca := float32(sp.Color.A) * inv255 * op
-			for _, v := range m.Vertices {
-				v.ColorR *= cr
-				v.ColorG *= cg
-				v.ColorB *= cb
-				v.ColorA *= ca
-				vx, vy := matrix.Apply(float64(v.DstX), float64(v.DstY))
-				v.DstX = float32(vx)
-				v.DstY = float32(vy)
-				worldVertices = append(worldVertices, v)
+func drawSingleSpriteEntry(
+	entity teishoku.Entity,
+	tsBuilder *teishoku.Builder2[TransformComponent, SpriteComponent],
+	meshBuilder *teishoku.Builder[MeshComponent],
+	particleBuilder *teishoku.Builder[ParticleComponent],
+	tm *TextureManager,
+	transform *Transform,
+	worldVertices []ebiten.Vertex,
+	rdr *BatchRenderer,
+) []ebiten.Vertex {
+	if tm == nil {
+		return worldVertices
+	}
+	const inv255 = float32(1.0 / 255.0)
+	t, sp := tsBuilder.Get(entity)
+	if t == nil || sp == nil {
+		return worldVertices
+	}
+	img := tm.Get(sp.TextureID)
+	if img == nil {
+		return worldVertices
+	}
+	transform.SetFromComponent(t)
+
+	if m := meshBuilder.Get(entity); m != nil {
+		SyncMeshUVs(m, sp, img)
+		worldVertices = worldVertices[:0]
+		matrix := transform.Matrix()
+		op := float32(Clamp(sp.Opacity, 0.0, 1.0))
+		cr := float32(sp.Color.R) * inv255 * op
+		cg := float32(sp.Color.G) * inv255 * op
+		cb := float32(sp.Color.B) * inv255 * op
+		ca := float32(sp.Color.A) * inv255 * op
+		for _, v := range m.Vertices {
+			v.ColorR *= cr
+			v.ColorG *= cg
+			v.ColorB *= cb
+			v.ColorA *= ca
+			vx, vy := matrix.Apply(float64(v.DstX), float64(v.DstY))
+			v.DstX = float32(vx)
+			v.DstY = float32(vy)
+			worldVertices = append(worldVertices, v)
+		}
+		rdr.AddCustomMeshes(worldVertices, m.Indices, img)
+		return worldVertices
+	}
+
+	op := Clamp(sp.Opacity, 0.0, 1.0)
+	col := sp.Color
+	if op < 1.0 {
+		col.R = uint8(float64(col.R) * op)
+		col.G = uint8(float64(col.G) * op)
+		col.B = uint8(float64(col.B) * op)
+		col.A = uint8(float64(col.A) * op)
+	}
+	srcMinX, srcMinY, srcMaxX, srcMaxY := resolveSpriteSourceBounds(sp, img)
+	if particleBuilder != nil {
+		if p := particleBuilder.Get(entity); p != nil {
+			blend := p.BlendMode
+			if blend == (ebiten.Blend{}) {
+				blend = ebiten.BlendSourceOver
 			}
-			rdr.AddCustomMeshes(worldVertices, m.Indices, img)
-		} else {
-			op := Clamp(sp.Opacity, 0.0, 1.0)
-			col := sp.Color
-			if op < 1.0 {
-				col.R = uint8(float64(col.R) * op)
-				col.G = uint8(float64(col.G) * op)
-				col.B = uint8(float64(col.B) * op)
-				col.A = uint8(float64(col.A) * op)
-			}
-			srcMinX, srcMinY, srcMaxX, srcMaxY := resolveSpriteSourceBounds(sp, img)
-			if particleBuilder != nil {
-				if p := particleBuilder.Get(entry.entity); p != nil {
-					blend := p.BlendMode
-					if blend == (ebiten.Blend{}) {
-						blend = ebiten.BlendSourceOver
-					}
-					rdr.AddQuadWithBlend(
-						transform.Position(),
-						transform.Offset(),
-						transform.Origin(),
-						transform.Scale(),
-						transform.Rotation(),
-						img, col, blend,
-						srcMinX, srcMinY,
-						srcMaxX, srcMaxY,
-						float64(sp.Width), float64(sp.Height),
-					)
-					continue
-				}
-			}
-			rdr.AddQuad(
+			rdr.AddQuadWithBlend(
 				transform.Position(),
 				transform.Offset(),
 				transform.Origin(),
 				transform.Scale(),
 				transform.Rotation(),
-				img, col,
+				img, col, blend,
 				srcMinX, srcMinY,
 				srcMaxX, srcMaxY,
 				float64(sp.Width), float64(sp.Height),
 			)
+			return worldVertices
 		}
 	}
+	rdr.AddQuad(
+		transform.Position(),
+		transform.Offset(),
+		transform.Origin(),
+		transform.Scale(),
+		transform.Rotation(),
+		img, col,
+		srcMinX, srcMinY,
+		srcMaxX, srcMaxY,
+		float64(sp.Width), float64(sp.Height),
+	)
 	return worldVertices
 }
 

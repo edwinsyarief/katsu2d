@@ -286,6 +286,7 @@ func (am *AudioManager) createAudioSource(trackID TrackID, pan float64, loop boo
 		source.player.SetVolume(0)
 	} else {
 		targetVolume = 0
+		source.player.SetVolume(Clamp(defaultVolume, 0.0, 1.0))
 	}
 	source.player.Play()
 	source.isFading = true
@@ -344,9 +345,21 @@ func (am *AudioManager) PlaySound(trackID TrackID, pan float64, stackConfig *Sta
 	return am.internalPlay(trackID, pan, false, 1.0, 0, AudioFadeIn, stackConfig)
 }
 
+// PlaySoundWithVolume plays a one-shot sound effect with its initial volume applied
+// before playback starts to prevent volume-spike clicks.
+func (am *AudioManager) PlaySoundWithVolume(trackID TrackID, pan, initialVolume float64, stackConfig *StackingConfig) (PlaybackID, error) {
+	return am.internalPlay(trackID, pan, false, Clamp(initialVolume, 0.0, 1.0), 0, AudioFadeIn, stackConfig)
+}
+
 // PlayMusic plays a music track.
 func (am *AudioManager) PlayMusic(trackID TrackID, loop bool) (PlaybackID, error) {
 	return am.internalPlay(trackID, 0, loop, 0.5, 0, AudioFadeIn, nil)
+}
+
+// PlayMusicWithVolume plays a music or ambient track with its initial volume applied
+// before playback starts so looping tracks never burst at full volume on startup.
+func (am *AudioManager) PlayMusicWithVolume(trackID TrackID, loop bool, initialVolume float64) (PlaybackID, error) {
+	return am.internalPlay(trackID, 0, loop, Clamp(initialVolume, 0.0, 1.0), 0, AudioFadeIn, nil)
 }
 
 // FadeSound plays a sound effect with a fade effect.
