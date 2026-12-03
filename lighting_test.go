@@ -9,163 +9,87 @@ import (
 	"github.com/hajimehoshi/ebiten/v2"
 )
 
-func TestDayNightCycleProgressionAndSync(t *testing.T) {
-	w := teishoku.NewWorld(32)
+func TestLightingAmbientLightResourceAndCustomDrawSorting(t *testing.T) {
+	w := teishoku.NewWorld(64)
+	tm := NewTextureManager()
+	texID := tm.Add(ebiten.NewImage(16, 16))
+	teishoku.AddResource(w.Resources(), tm)
+	teishoku.AddResource(w.Resources(), &ActiveCamera{
+		HasCamera:  true,
+		ViewBounds: NewRectangle(0, 0, 640, 360),
+	})
 
-	var phaseTransitions []string
-	dnEnt := teishoku.NewBuilder[DayNightComponent](w).NewEntityWith(
-		NewDayNightComponent(
-			WithDayNightTime(23.5),
-			WithDayNightCycleDuration(24.0), // 1 real second == 1 in-game hour
-			WithDayNightSpeed(1.0),
-			WithDayNightShadowOpacity(0.42, 0.14),
-			WithDayNightOnPhaseChanged(func(phase string, timeOfDay float64) {
-				phaseTransitions = append(phaseTransitions, phase)
-			}),
-		),
+	// 1. Generic AmbientLight resource syncs cleanly into LightingSystem.
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 60, G: 80, B: 120, A: 255}
+	amb.DaylightFactor = 0.25
+	amb.FlashBoost = 0.5
+	amb.FlashColor = color.RGBA{R: 240, G: 248, B: 255, A: 255}
+
+	ls := NewLightingSystem(WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	ls.Update(w, 1.0/60.0)
+	gotAmb, gotDaylight := ls.resolveAmbientAndDaylight(w, nil)
+	wantAmb := lerpAmbientRGBA(amb.Color, amb.FlashColor, amb.FlashBoost*0.72)
+	if gotAmb != wantAmb {
+		t.Fatalf("expected resolved AmbientColor=%+v (with flash blend), got %+v", wantAmb, gotAmb)
+	}
+	if math.Abs(gotDaylight-0.25) > 1e-6 {
+		t.Fatalf("expected daylightFactor=0.25, got %v", gotDaylight)
+	}
+	ls.Dispose()
+
+	// 2. Generic CustomDrawComponent Y-sorts properly between sprites in OrderedSpriteSystem.
+	spriteB := teishoku.NewBuilder3[TransformComponent, SpriteComponent, OrderableComponent](w)
+	bgTree := spriteB.NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 140}, Scale: Point{X: 1, Y: 1}, Z: 1},
+		NewSpriteComponent(texID, 16, 16),
+		OrderableComponent{AutoSortY: true},
+	)
+	fgTree := spriteB.NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 240}, Scale: Point{X: 1, Y: 1}, Z: 1},
+		NewSpriteComponent(texID, 16, 16),
+		OrderableComponent{AutoSortY: true},
 	)
 
-	lightEnt := teishoku.NewBuilder[ShadowLightComponent](w).NewEntityWith(
-		NewShadowLightComponent(0.0, 0.5, 0.4),
+	drawn := 0
+	customB := teishoku.NewBuilder2[CustomDrawComponent, OrderableComponent](w)
+	customEnt := customB.NewEntityWith(
+		NewCustomDrawComponent(1, func(_ *teishoku.World, _ teishoku.Entity, _ *BatchRenderer) {
+			drawn++
+		}),
+		OrderableComponent{Index: 190},
 	)
 
-	shadowSys := NewShadowRenderSystem(WithShadowComposited(true))
-	dnSys := NewDayNightSystem(WithDayNightShadowSystem(shadowSys))
-	dnSys.Initialize(w)
+	os := NewOrderedSpriteSystem()
+	os.Initialize(w)
+	os.Update(w, 1.0/60.0)
 
-	// Step 1.0s => 23.5 + 1.0 wraps cleanly to 0.5 (Midnight).
-	dnSys.Update(w, 1.0)
-	dn := teishoku.GetComponent[DayNightComponent](w, dnEnt)
-	if math.Abs(dn.TimeOfDay-0.5) > 1e-6 {
-		t.Fatalf("expected wrapped TimeOfDay 0.5, got %v", dn.TimeOfDay)
-	}
-	if dn.FormattedClock() != "00:30" {
-		t.Fatalf("expected formatted clock 00:30, got %q", dn.FormattedClock())
-	}
-
-	// Negative wrapping check.
-	dn.SetTimeOfDay(-2.0)
-	if math.Abs(dn.TimeOfDay-22.0) > 1e-6 {
-		t.Fatalf("expected negative wrap -2.0 -> 22.0, got %v", dn.TimeOfDay)
-	}
-
-	// Verify all 8 phase names.
-	phaseCases := []struct {
-		hour float64
-		want string
-	}{
-		{0.0, "Midnight"},
-		{5.5, "Dawn"},
-		{9.0, "Morning"},
-		{12.0, "Midday"},
-		{15.5, "Afternoon"},
-		{18.0, "Sunset"},
-		{20.0, "Twilight"},
-		{22.0, "Night"},
-	}
-	for _, tc := range phaseCases {
-		dn.SetTimeOfDay(tc.hour)
-		if got := dn.PhaseName(); got != tc.want {
-			t.Errorf("hour %.1f: expected phase %q, got %q", tc.hour, tc.want, got)
+	bgIdx, customIdx, fgIdx := -1, -1, -1
+	for i, e := range os.entries {
+		switch {
+		case e.kind == orderKindSprite && e.entity == bgTree:
+			bgIdx = i
+		case e.kind == orderKindCustomDraw && e.entity == customEnt:
+			customIdx = i
+		case e.kind == orderKindSprite && e.entity == fgTree:
+			fgIdx = i
 		}
 	}
-
-	// Verify DaylightFactor at midnight, dawn, noon, sunset.
-	dn.SetTimeOfDay(0.0)
-	if f := dn.DaylightFactor(); f != 0.0 {
-		t.Fatalf("expected midnight DaylightFactor 0.0, got %v", f)
-	}
-	dn.SetTimeOfDay(6.5)
-	if f := dn.DaylightFactor(); f <= 0.1 || f >= 0.9 {
-		t.Fatalf("expected intermediate dawn DaylightFactor in (0.1, 0.9), got %v", f)
-	}
-	dn.SetTimeOfDay(12.0)
-	if f := dn.DaylightFactor(); f != 1.0 {
-		t.Fatalf("expected noon DaylightFactor 1.0, got %v", f)
-	}
-	dn.SetTimeOfDay(18.5)
-	if f := dn.DaylightFactor(); f <= 0.1 || f >= 0.9 {
-		t.Fatalf("expected intermediate sunset DaylightFactor in (0.1, 0.9), got %v", f)
+	if !(bgIdx >= 0 && bgIdx < customIdx && customIdx < fgIdx) {
+		t.Fatalf("expected sort order bgTree(140) < customDraw(190) < fgTree(240), got indices %d, %d, %d",
+			bgIdx, customIdx, fgIdx)
 	}
 
-	// Verify AmbientColor warmth at sunset vs cool blue at midnight.
-	dn.SetTimeOfDay(0.0)
-	nightAmb := dn.AmbientColor()
-	if nightAmb.B <= nightAmb.R {
-		t.Fatalf("expected cool blue-dominant midnight ambient, got %+v", nightAmb)
-	}
-	dn.SetTimeOfDay(17.8)
-	sunsetAmb := dn.AmbientColor()
-	if sunsetAmb.R <= sunsetAmb.B {
-		t.Fatalf("expected warm red/orange-dominant sunset ambient, got %+v", sunsetAmb)
-	}
-
-	// Verify sun shadow arc & smooth zero-crossing dip at horizon handoffs.
-	dn.SetTimeOfDay(7.5)
-	morningAngle, morningLen, morningOp := dn.SunShadowParams()
-	dn.SetTimeOfDay(12.25)
-	noonAngle, noonLen, noonOp := dn.SunShadowParams()
-	dn.SetTimeOfDay(17.0)
-	eveningAngle, _, _ := dn.SunShadowParams()
-
-	if morningAngle >= 0 || eveningAngle <= 0 || math.Abs(noonAngle) > 0.08 {
-		t.Fatalf("expected morning<0, noon~0, evening>0 shadow angles, got %.3f / %.3f / %.3f",
-			morningAngle, noonAngle, eveningAngle)
-	}
-	if morningLen >= 0 || noonLen >= 0 {
-		t.Fatalf("expected default grounded negative shadow lengths, got morning=%.3f noon=%.3f", morningLen, noonLen)
-	}
-	if math.Abs(morningLen) <= math.Abs(noonLen) {
-		t.Fatalf("expected longer morning shadow magnitude (%.3f) than compact noon shadow (%.3f)", morningLen, noonLen)
-	}
-	if morningOp <= 0 || noonOp <= 0 {
-		t.Fatalf("expected positive daytime shadow opacities, got %.3f / %.3f", morningOp, noonOp)
-	}
-
-	// Verify explicit +1.0 ShadowProjectionSign override projects downward (+Y).
-	dnPos := NewDayNightComponent(WithDayNightTime(7.5), WithDayNightShadowProjectionSign(1.0))
-	_, posMorningLen, _ := dnPos.SunShadowParams()
-	dnPos.SetTimeOfDay(12.25)
-	_, posNoonLen, _ := dnPos.SunShadowParams()
-	if posMorningLen <= 0 || posNoonLen <= 0 || posMorningLen <= posNoonLen {
-		t.Fatalf("expected +1.0 ShadowProjectionSign positive lengths with morning>noon, got morning=%.3f noon=%.3f",
-			posMorningLen, posNoonLen)
-	}
-
-	dn.SetTimeOfDay(5.5)
-	_, _, handoffOp1 := dn.SunShadowParams()
-	dn.SetTimeOfDay(19.0)
-	_, _, handoffOp2 := dn.SunShadowParams()
-	if handoffOp1 > 1e-6 || handoffOp2 > 1e-6 {
-		t.Fatalf("expected zero shadow opacity at horizon handoffs, got %.6f / %.6f", handoffOp1, handoffOp2)
-	}
-
-	// Verify automatic ShadowLightComponent, ShadowRenderSystem, ActiveDayNight, and phase callback sync.
-	dn.SetTimeOfDay(10.5)
-	dnSys.Update(w, 0.0) // sync current Morning state
-	phaseTransitions = phaseTransitions[:0]
-
-	dnSys.Update(w, 1.5) // 10.5 -> 12.0 (Morning -> Midday)
-	if len(phaseTransitions) != 1 || phaseTransitions[0] != "Midday" {
-		t.Fatalf("expected OnPhaseChanged(['Midday']), got %v", phaseTransitions)
-	}
-
-	active := GetActiveDayNight(w)
-	if active == nil || !active.Active {
-		t.Fatal("expected ActiveDayNight resource to be active")
-	}
-	if active.PhaseName != "Midday" || active.DaylightFactor != 1.0 {
-		t.Fatalf("unexpected ActiveDayNight state: %+v", active)
-	}
-
-	sl := teishoku.GetComponent[ShadowLightComponent](w, lightEnt)
-	wantAngle, wantLen, wantOp := dn.SunShadowParams()
-	if math.Abs(sl.Angle-wantAngle) > 1e-6 || math.Abs(sl.Length-wantLen) > 1e-6 || math.Abs(sl.Opacity-wantOp) > 1e-6 {
-		t.Fatalf("ShadowLightComponent not synced: got (%v,%v,%v), want (%v,%v,%v)",
-			sl.Angle, sl.Length, sl.Opacity, wantAngle, wantLen, wantOp)
-	}
-	if math.Abs(shadowSys.globalOpacity-wantOp) > 1e-6 {
-		t.Fatalf("ShadowRenderSystem globalOpacity not synced: got %v, want %v", shadowSys.globalOpacity, wantOp)
+	screen := ebiten.NewImage(320, 240)
+	defer screen.Deallocate()
+	rdr := NewBatchRenderer()
+	rdr.Begin(screen)
+	os.Draw(w, rdr)
+	rdr.Flush()
+	if drawn != 1 {
+		t.Fatalf("expected CustomDrawComponent callback to fire once during Draw, got %d", drawn)
 	}
 }
 
@@ -525,7 +449,7 @@ func TestLightingSplitLayerGroundAndObjectPass(t *testing.T) {
 	ls := NewLightingSystem(
 		WithLightingAmbient(color.RGBA{R: 60, G: 72, B: 110, A: 255}),
 		WithLightingDownsample(0.5),
-		WithLightingSyncDayNight(false),
+		WithLightingSyncAmbient(false),
 	)
 
 	groundPass := ls.GroundPass()

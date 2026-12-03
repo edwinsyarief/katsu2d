@@ -70,17 +70,11 @@ func WithLightingDownsample(scale float64) LightingOption {
 	}
 }
 
-// WithLightingSyncDayNight enables or disables automatic syncing with the ActiveDayNight resource (default true).
-func WithLightingSyncDayNight(sync bool) LightingOption {
+// WithLightingSyncAmbient enables or disables automatic syncing with the world's generic
+// AmbientLight resource (default true).
+func WithLightingSyncAmbient(sync bool) LightingOption {
 	return func(s *LightingSystem) {
-		s.syncDayNight = sync
-	}
-}
-
-// WithLightingSyncLightning enables or disables brief ambient flashes synced with WeatherComponent.LightningAlpha (default true).
-func WithLightingSyncLightning(sync bool) LightingOption {
-	return func(s *LightingSystem) {
-		s.syncLightning = sync
+		s.syncAmbient = sync
 	}
 }
 
@@ -150,23 +144,25 @@ func (m *lightmapTransform) worldDirToLightmap(dx, dy float64) (float32, float32
 }
 
 // LightingSystem renders real-time 2D point lights and directional spotlights with
-// dynamic circle and polygon shadow casting, day/night ambient color grading,
-// lightning synchronization, and daylight-visible directional beams & shadows.
+// dynamic circle, polygon, and chain shadow casting, ambient color grading,
+// and daylight-visible directional beams & shadows.
 type LightingSystem struct {
 	lightFilter    *teishoku.Filter2[TransformComponent, Light2DComponent]
 	occluderFilter *teishoku.Filter2[TransformComponent, LightOccluderComponent]
-	weatherFilter  *teishoku.Filter[WeatherComponent]
 	camHandle      teishoku.ResourceHandle[ActiveCamera]
-	dayNightHandle teishoku.ResourceHandle[ActiveDayNight]
+	ambientHandle  teishoku.ResourceHandle[AmbientLight]
 
-	ambientColor     color.RGBA
-	downsample       float64
-	syncDayNight     bool
-	syncLightning    bool
-	bloomStrength    float64
-	maxVisibleLights int
-	enabled          bool
-	elapsed          float64
+	ambientColor       color.RGBA
+	hasDaylightFactor  bool
+	daylightFactor     float64
+	ambientFlashBoost  float64
+	ambientFlashColor  color.RGBA
+	downsample         float64
+	syncAmbient        bool
+	bloomStrength      float64
+	maxVisibleLights   int
+	enabled            bool
+	elapsed            float64
 
 	// Offscreen GPU buffers (downsampled to lw x lh, except objectBuf at sw x sh).
 	lightmapBuf       *ebiten.Image
@@ -220,13 +216,13 @@ type LightingSystem struct {
 // NewLightingSystem creates a new LightingSystem with pre-allocated rendering buffers.
 func NewLightingSystem(opts ...LightingOption) *LightingSystem {
 	s := &LightingSystem{
-		ambientColor:     color.RGBA{R: 255, G: 255, B: 255, A: 255},
-		downsample:       defaultLightingDownsample,
-		syncDayNight:     true,
-		syncLightning:    true,
-		bloomStrength:    defaultLightingBloomStrength,
-		maxVisibleLights: defaultLightingMaxVisibleLights,
-		enabled:          true,
+		ambientColor:      color.RGBA{R: 255, G: 255, B: 255, A: 255},
+		ambientFlashColor: color.RGBA{R: 215, G: 230, B: 255, A: 255},
+		downsample:        defaultLightingDownsample,
+		syncAmbient:       true,
+		bloomStrength:     defaultLightingBloomStrength,
+		maxVisibleLights:  defaultLightingMaxVisibleLights,
+		enabled:           true,
 		occludersBuf:     make([]collectedOccluder, 0, 128),
 		polyVertsBuf:     make([]Vector, 0, 512),
 		chainVertsBuf:    make([]Vector, 0, 256),
@@ -344,6 +340,29 @@ func (s *LightingSystem) AmbientColor() color.RGBA {
 	return s.ambientColor
 }
 
+// SetDaylightFactor explicitly sets the normalized daylight level in [0..1] used to scale
+// night bloom and daylight beams/shadows when no active AmbientLight resource overrides it.
+func (s *LightingSystem) SetDaylightFactor(factor float64) {
+	if s == nil {
+		return
+	}
+	s.daylightFactor = Clamp(factor, 0.0, 1.0)
+	s.hasDaylightFactor = true
+}
+
+// SetAmbientFlash applies a transient ambient flash blend [0..1] toward col (defaults to icy
+// white when col.A == 0), useful for lightning flashes, explosions, or screen-wide strobes.
+func (s *LightingSystem) SetAmbientFlash(boost float64, col color.RGBA) {
+	if s == nil {
+		return
+	}
+	s.ambientFlashBoost = Clamp(boost, 0.0, 1.0)
+	if col.A > 0 {
+		col.A = 255
+		s.ambientFlashColor = col
+	}
+}
+
 // SetDownsample changes the offscreen lightmap resolution scale, clamped to [0.25, 1.0].
 func (s *LightingSystem) SetDownsample(scale float64) {
 	if s == nil {
@@ -408,9 +427,8 @@ func (s *LightingSystem) Initialize(w *teishoku.World) {
 	}
 	s.lightFilter = teishoku.NewFilter2[TransformComponent, Light2DComponent](w)
 	s.occluderFilter = teishoku.NewFilter2[TransformComponent, LightOccluderComponent](w)
-	s.weatherFilter = teishoku.NewFilter[WeatherComponent](w)
 	s.camHandle = teishoku.UseResource[ActiveCamera](w.Resources())
-	s.dayNightHandle = teishoku.UseResource[ActiveDayNight](w.Resources())
+	s.ambientHandle = teishoku.UseResource[AmbientLight](w.Resources())
 	s.initialized = true
 }
 
@@ -457,72 +475,64 @@ func ensureOffscreenImage(img *ebiten.Image, w, h int) *ebiten.Image {
 	return newOffscreenImage(w, h)
 }
 
-func (s *LightingSystem) resolveAmbientAndDaylight(w *teishoku.World, cam *ActiveCamera) (color.RGBA, float64) {
+func smoothstep01(t float64) float64 {
+	t = Clamp(t, 0.0, 1.0)
+	return t * t * (3.0 - 2.0*t)
+}
+
+func lerpAmbientRGBA(a, b color.RGBA, t float64) color.RGBA {
+	t = Clamp(t, 0.0, 1.0)
+	return color.RGBA{
+		R: uint8(math.Round(float64(a.R) + (float64(b.R)-float64(a.R))*t)),
+		G: uint8(math.Round(float64(a.G) + (float64(b.G)-float64(a.G))*t)),
+		B: uint8(math.Round(float64(a.B) + (float64(b.B)-float64(a.B))*t)),
+		A: uint8(math.Round(float64(a.A) + (float64(b.A)-float64(a.A))*t)),
+	}
+}
+
+func (s *LightingSystem) resolveAmbientAndDaylight(w *teishoku.World, _ *ActiveCamera) (color.RGBA, float64) {
 	ambient := s.ambientColor
 	ambient.A = 255
-	daylight := 1.0
-
-	if s.syncDayNight {
-		dn := s.dayNightHandle.Get()
-		if dn == nil && w != nil {
-			if res, _ := teishoku.GetResource[ActiveDayNight](w.Resources()); res != nil {
-				s.dayNightHandle = teishoku.UseResource[ActiveDayNight](w.Resources())
-				dn = res
-			}
-		}
-		if dn != nil && dn.Active {
-			daylight = Clamp(dn.DaylightFactor, 0.0, 1.0)
-			if dn.SyncLighting {
-				ambient = dn.AmbientColor
-				ambient.A = 255
-			}
-		} else {
-			// Estimate daylight from manual ambient luminance when no DayNightSystem is active.
-			lum := (0.299*float64(ambient.R) + 0.587*float64(ambient.G) + 0.114*float64(ambient.B)) / 255.0
-			daylight = Clamp((lum-0.30)/0.65, 0.0, 1.0)
-		}
+	var daylight float64
+	if s.hasDaylightFactor {
+		daylight = s.daylightFactor
 	} else {
 		lum := (0.299*float64(ambient.R) + 0.587*float64(ambient.G) + 0.114*float64(ambient.B)) / 255.0
 		daylight = Clamp((lum-0.30)/0.65, 0.0, 1.0)
 	}
 
-	if s.syncLightning && s.weatherFilter != nil {
-		var camPos Vector
-		hasCam := cam != nil && cam.HasCamera
-		if hasCam {
-			camPos = cam.Position
+	flashBoost := s.ambientFlashBoost
+	flashColor := s.ambientFlashColor
+	if flashColor.A == 0 {
+		flashColor = color.RGBA{R: 215, G: 230, B: 255, A: 255}
+	}
+
+	if s.syncAmbient {
+		al := s.ambientHandle.Get()
+		if al == nil && w != nil {
+			if res, _ := teishoku.GetResource[AmbientLight](w.Resources()); res != nil {
+				s.ambientHandle = teishoku.UseResource[AmbientLight](w.Resources())
+				al = res
+			}
 		}
-		maxFlash := 0.0
-		s.weatherFilter.EachChunk(func(weathers []WeatherComponent) {
-			for i := range weathers {
-				wc := &weathers[i]
-				if !wc.Visible || wc.LightningAlpha <= 0.005 {
-					continue
-				}
-				wgt := 1.0
-				if wc.ZoneFilter != nil {
-					wgt = 0.0
-					if hasCam {
-						wgt = Clamp(wc.ZoneFilter(camPos.X, camPos.Y), 0.0, 1.0)
-					}
-					if wc.hasStrikeBolt {
-						strikeW := Clamp(wc.ZoneFilter(wc.strikeX, wc.strikeY), 0.0, 1.0) * 0.85
-						if strikeW > wgt {
-							wgt = strikeW
-						}
-					}
-				}
-				flash := wc.LightningAlpha * wgt
-				if flash > maxFlash {
-					maxFlash = flash
+		if al != nil && al.Active {
+			ambient = al.Color
+			ambient.A = 255
+			daylight = Clamp(al.DaylightFactor, 0.0, 1.0)
+			if al.FlashBoost > flashBoost {
+				flashBoost = Clamp(al.FlashBoost, 0.0, 1.0)
+				if al.FlashColor.A > 0 {
+					flashColor = al.FlashColor
+					flashColor.A = 255
 				}
 			}
-		})
-		if maxFlash > 0.005 {
-			t := Clamp(maxFlash*0.72, 0.0, 0.85)
-			ambient = lerpRGBASmooth(ambient, color.RGBA{R: 215, G: 230, B: 255, A: 255}, t)
-			ambient.A = 255
 		}
+	}
+
+	if flashBoost > 0.005 {
+		t := Clamp(flashBoost*0.72, 0.0, 0.85)
+		ambient = lerpAmbientRGBA(ambient, flashColor, t)
+		ambient.A = 255
 	}
 
 	return ambient, daylight

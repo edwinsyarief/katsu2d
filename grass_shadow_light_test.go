@@ -129,25 +129,18 @@ func TestGrassLightReactionRespondsToSpotAndPointLights(t *testing.T) {
 			spSpotOff.Color, lumSpotOff, spUnlitAfter.Color, lumUnlitAfter)
 	}
 
-	// Verify sunset golden-hour vs midnight ambient reaction via ActiveDayNight.
-	dn := GetActiveDayNight(w)
-	if dn == nil {
-		// Resource exists with Active=false until enabled.
-		res, _ := teishoku.GetResource[ActiveDayNight](w.Resources())
-		dn = res
-	}
-	dn.Active = true
-	dn.TimeOfDay = 17.8
-	dn.DaylightFactor = 0.65
-	dn.AmbientColor = color.RGBA{R: 255, G: 162, B: 112, A: 255}
-	dn.ShadowOpacity = 0.25
+	// Verify sunset golden-hour vs midnight ambient reaction via generic AmbientLight.
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.DaylightFactor = 0.65
+	amb.Color = color.RGBA{R: 255, G: 162, B: 112, A: 255}
+	amb.ShadowOpacity = 0.25
 	grassSys.Update(w, 1.0/60.0)
 	sunsetCol := teishoku.GetComponent[SpriteComponent](w, bladeUnlit).Color
 
-	dn.TimeOfDay = 0.0
-	dn.DaylightFactor = 0.0
-	dn.AmbientColor = color.RGBA{R: 34, G: 50, B: 92, A: 255}
-	dn.ShadowOpacity = 0.14
+	amb.DaylightFactor = 0.0
+	amb.Color = color.RGBA{R: 34, G: 50, B: 92, A: 255}
+	amb.ShadowOpacity = 0.14
 	grassSys.Update(w, 1.0/60.0)
 	nightCol := teishoku.GetComponent[SpriteComponent](w, bladeUnlit).Color
 
@@ -221,20 +214,18 @@ func TestGrassShadowDrawEmitsSingleBatchAndRespectsLOD(t *testing.T) {
 			onScreenCount, onScreenCount*4, onScreenCount*6, len(rdr.vertices), len(rdr.indices))
 	}
 
-	// Record midday alpha & position under ActiveDayNight.
-	dn, _ := teishoku.GetResource[ActiveDayNight](w.Resources())
-	dn.Active = true
-	dn.TimeOfDay = 12.0
-	dn.DaylightFactor = 1.0
-	dn.ShadowOpacity = 0.40
+	// Record midday alpha & position under generic AmbientLight resource.
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.DaylightFactor = 1.0
+	amb.ShadowOpacity = 0.40
 	rdr.Begin(screen)
 	grassSys.Update(w, 1.0/60.0)
 	grassSys.Draw(w, rdr)
 	dayAlpha := rdr.vertices[0].ColorA
 
-	dn.TimeOfDay = 0.0
-	dn.DaylightFactor = 0.0
-	dn.ShadowOpacity = 0.14
+	amb.DaylightFactor = 0.0
+	amb.ShadowOpacity = 0.14
 	rdr.Begin(screen)
 	grassSys.Update(w, 1.0/60.0)
 	grassSys.Draw(w, rdr)
@@ -376,12 +367,11 @@ func BenchmarkGrassUpdateWithLights(b *testing.B) {
 	cam.Position = V(640, 360)
 	cam.ViewBounds = Rectangle{Min: V(0, 0), Max: V(1280, 720)}
 
-	dn, _ := teishoku.GetResource[ActiveDayNight](w.Resources())
-	dn.Active = true
-	dn.TimeOfDay = 18.2
-	dn.DaylightFactor = 0.55
-	dn.AmbientColor = color.RGBA{R: 255, G: 162, B: 112, A: 255}
-	dn.ShadowOpacity = 0.28
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.DaylightFactor = 0.55
+	amb.Color = color.RGBA{R: 255, G: 162, B: 112, A: 255}
+	amb.ShadowOpacity = 0.28
 
 	const dt = 1.0 / 60.0
 	// Warm up internal buffers before timing.

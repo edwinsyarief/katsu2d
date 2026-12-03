@@ -38,7 +38,7 @@ type OrderedSpriteSystem struct {
 	filter           *teishoku.Filter3[TransformComponent, SpriteComponent, OrderableComponent]
 	lineFilter       *teishoku.Filter2[LineComponent, OrderableComponent]
 	ribbonFilter     *teishoku.Filter2[RibbonComponent, OrderableComponent]
-	weatherFilter    *teishoku.Filter[WeatherComponent]
+	customDrawFilter *teishoku.Filter2[CustomDrawComponent, OrderableComponent]
 	transformBuilder *teishoku.Builder[TransformComponent]
 	tsBuilder        *teishoku.Builder2[TransformComponent, SpriteComponent]
 	meshBuilder      *teishoku.Builder[MeshComponent]
@@ -46,7 +46,7 @@ type OrderedSpriteSystem struct {
 	grassBuilder     *teishoku.Builder[GrassComponent]
 	lineBuilder      *teishoku.Builder[LineComponent]
 	ribbonBuilder    *teishoku.Builder[RibbonComponent]
-	weatherBuilder   *teishoku.Builder[WeatherComponent]
+	customDrawBldr   *teishoku.Builder[CustomDrawComponent]
 	tmHandle         teishoku.ResourceHandle[TextureManager]
 	camHandle        teishoku.ResourceHandle[ActiveCamera]
 	frustumMargin    float64
@@ -78,7 +78,7 @@ func (s *OrderedSpriteSystem) Initialize(w *teishoku.World) {
 	s.filter = teishoku.NewFilter3[TransformComponent, SpriteComponent, OrderableComponent](w)
 	s.lineFilter = teishoku.NewFilter2[LineComponent, OrderableComponent](w)
 	s.ribbonFilter = teishoku.NewFilter2[RibbonComponent, OrderableComponent](w)
-	s.weatherFilter = teishoku.NewFilter[WeatherComponent](w)
+	s.customDrawFilter = teishoku.NewFilter2[CustomDrawComponent, OrderableComponent](w)
 	s.transformBuilder = teishoku.NewBuilder[TransformComponent](w)
 	s.tsBuilder = teishoku.NewBuilder2[TransformComponent, SpriteComponent](w)
 	s.meshBuilder = teishoku.NewBuilder[MeshComponent](w)
@@ -86,7 +86,7 @@ func (s *OrderedSpriteSystem) Initialize(w *teishoku.World) {
 	s.grassBuilder = teishoku.NewBuilder[GrassComponent](w)
 	s.lineBuilder = teishoku.NewBuilder[LineComponent](w)
 	s.ribbonBuilder = teishoku.NewBuilder[RibbonComponent](w)
-	s.weatherBuilder = teishoku.NewBuilder[WeatherComponent](w)
+	s.customDrawBldr = teishoku.NewBuilder[CustomDrawComponent](w)
 	s.tmHandle = teishoku.UseResource[TextureManager](w.Resources())
 	s.camHandle = teishoku.UseResource[ActiveCamera](w.Resources())
 	s.initialized = true
@@ -279,26 +279,42 @@ func (s *OrderedSpriteSystem) Update(w *teishoku.World, dt float64) {
 		}
 	}
 
-	// 4. Collect Y-sorted weather lightning bolts when OrderableLightning is enabled.
-	if s.weatherFilter != nil {
-		wChunks := s.weatherFilter.Chunks()
-		for wChunks.Next() {
-			entities := wChunks.Entities()
-			weathers := wChunks.Get()
+	// 4. Collect orderable custom-draw entities (e.g. game-specific weather bolts, spells, splashes).
+	if s.customDrawFilter != nil {
+		cdChunks := s.customDrawFilter.Chunks()
+		for cdChunks.Next() {
+			entities := cdChunks.Entities()
+			draws, orderables := cdChunks.Get()
 			for i := range entities {
-				wc := &weathers[i]
-				if !wc.OrderableLightning || !wc.Visible || !wc.initialized || !wc.hasStrikeBolt || !wc.LightningBoltsEnabled {
+				cd := &draws[i]
+				if !cd.Visible || cd.Draw == nil {
 					continue
 				}
-				if len(wc.lightningSegs) == 0 {
-					continue
+				o := &orderables[i]
+				z := cd.Z
+				if o.AutoSortY && s.transformBuilder != nil {
+					if tr := s.transformBuilder.Get(entities[i]); tr != nil {
+						o.Index = tr.Position.Y + o.YOffset
+						if z == 0 {
+							z = tr.Z
+						}
+					}
+				}
+				if useCull && (cd.Bounds.Max.X > cd.Bounds.Min.X && cd.Bounds.Max.Y > cd.Bounds.Min.Y) {
+					cullRect := Rectangle{
+						Min: Vector{X: cd.Bounds.Min.X - s.frustumMargin, Y: cd.Bounds.Min.Y - s.frustumMargin},
+						Max: Vector{X: cd.Bounds.Max.X + s.frustumMargin, Y: cd.Bounds.Max.Y + s.frustumMargin},
+					}
+					if !cam.IsVisible(cullRect) {
+						continue
+					}
 				}
 				s.entries = append(s.entries, orderEntry{
 					entity: entities[i],
 					segIdx: -1,
-					z:      wc.LightningZ,
-					order:  wc.strikeY,
-					kind:   orderKindLightningBolt,
+					z:      z,
+					order:  o.Index,
+					kind:   orderKindCustomDraw,
 				})
 			}
 		}
@@ -443,15 +459,15 @@ func (s *OrderedSpriteSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 			if rc.OnAfterDraw != nil {
 				rc.OnAfterDraw(w, entry.entity, rc, rdr)
 			}
-		case orderKindLightningBolt:
-			if s.weatherBuilder == nil {
+		case orderKindCustomDraw:
+			if s.customDrawBldr == nil {
 				continue
 			}
-			wc := s.weatherBuilder.Get(entry.entity)
-			if wc == nil || !wc.OrderableLightning || !wc.Visible || !wc.hasStrikeBolt || len(wc.lightningSegs) == 0 {
+			cd := s.customDrawBldr.Get(entry.entity)
+			if cd == nil || !cd.Visible || cd.Draw == nil {
 				continue
 			}
-			drawWeatherLightningBolt(wc, tm, defaultWhiteImage(), rdr)
+			cd.Draw(w, entry.entity, rdr)
 		}
 	}
 }

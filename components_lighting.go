@@ -397,3 +397,52 @@ func WithOccluderEnabled(enabled bool) OccluderOption {
 		o.Enabled = enabled
 	}
 }
+
+// AmbientLight is a generic world-level resource (stored in teishoku.World.Resources)
+// allowing any game (day/night cycle, cave/indoor transition, alarm strobe, storm flash)
+// to drive scene-wide ambient color, daylight factor, directional shadow opacity, and
+// transient ambient flashes across LightingSystem and GrassControllerSystem without
+// coupling Katsu2D to any game-specific time-of-day or weather model.
+type AmbientLight struct {
+	// Active enables reading this resource in LightingSystem and GrassControllerSystem.
+	Active bool
+	// Color is the scene-wide ambient light color (A is treated as 255).
+	Color color.RGBA
+	// DaylightFactor is the normalized ambient brightness in [0..1] (0 = dark night/indoors, 1 = bright daylight).
+	DaylightFactor float64
+	// ShadowOpacity is the optional directional shadow opacity in [0..1] used by GrassControllerSystem.
+	ShadowOpacity float64
+	// FlashBoost blends Color toward FlashColor by Clamp(FlashBoost, 0, 1) for transient sky/explosion flashes.
+	FlashBoost float64
+	// FlashColor is the tint blended in when FlashBoost > 0 (defaults to icy white {215, 230, 255, 255} when A == 0).
+	FlashColor color.RGBA
+}
+
+// GetAmbientLight returns the world's AmbientLight resource, or nil if absent or inactive.
+func GetAmbientLight(w *teishoku.World) *AmbientLight {
+	if w == nil {
+		return nil
+	}
+	res, _ := teishoku.GetResource[AmbientLight](w.Resources())
+	if res == nil || !res.Active {
+		return nil
+	}
+	return res
+}
+
+// EnsureAmbientLight returns the world's AmbientLight resource, creating and registering one if absent.
+func EnsureAmbientLight(w *teishoku.World) *AmbientLight {
+	if w == nil {
+		return nil
+	}
+	res := w.Resources()
+	if existing, _ := teishoku.GetResource[AmbientLight](res); existing != nil {
+		return existing
+	}
+	al := &AmbientLight{
+		Color:          color.RGBA{R: 255, G: 255, B: 255, A: 255},
+		DaylightFactor: 1.0,
+	}
+	teishoku.AddResource(res, al)
+	return al
+}

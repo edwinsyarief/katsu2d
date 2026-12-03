@@ -97,7 +97,7 @@ type GrassControllerSystem struct {
 	occluderFilter     *teishoku.Filter2[TransformComponent, LightOccluderComponent]
 	shadowLightFilter  *teishoku.Filter[ShadowLightComponent]
 	camHandle          teishoku.ResourceHandle[ActiveCamera]
-	dayNightHandle     teishoku.ResourceHandle[ActiveDayNight]
+	ambientHandle      teishoku.ResourceHandle[AmbientLight]
 	tmHandle           teishoku.ResourceHandle[TextureManager]
 	controllersBuf     []*GrassControllerComponent
 	activeGustsBuf     []activeGustFrameData
@@ -128,11 +128,14 @@ func (s *GrassControllerSystem) Initialize(w *teishoku.World) {
 	if ok, _ := teishoku.HasResource[ActiveCamera](res); !ok {
 		teishoku.AddResource(res, &ActiveCamera{})
 	}
-	if ok, _ := teishoku.HasResource[ActiveDayNight](res); !ok {
-		teishoku.AddResource(res, &ActiveDayNight{})
+	if ok, _ := teishoku.HasResource[AmbientLight](res); !ok {
+		teishoku.AddResource(res, &AmbientLight{
+			Color:          color.RGBA{R: 255, G: 255, B: 255, A: 255},
+			DaylightFactor: 1.0,
+		})
 	}
 	s.camHandle = teishoku.UseResource[ActiveCamera](res)
-	s.dayNightHandle = teishoku.UseResource[ActiveDayNight](res)
+	s.ambientHandle = teishoku.UseResource[AmbientLight](res)
 	s.tmHandle = teishoku.UseResource[TextureManager](res)
 	s.ctrlFilter = teishoku.NewFilter[GrassControllerComponent](w)
 	s.grassFilter = teishoku.NewFilter3[TransformComponent, SpriteComponent, GrassComponent](w)
@@ -1054,42 +1057,15 @@ func (s *GrassControllerSystem) collectVisibleLights(hasCamCull bool, camCullRec
 
 func (s *GrassControllerSystem) resolveSunAndDayNight() grassDayNightFrameData {
 	var out grassDayNightFrameData
-	dn := s.dayNightHandle.Get()
-	if dn != nil && dn.Active {
+	al := s.ambientHandle.Get()
+	if al != nil && al.Active {
 		out.active = true
-		out.daylight = Clamp(dn.DaylightFactor, 0.0, 1.0)
-		h := wrapHours(dn.TimeOfDay)
-		out.timeOfDay = h
-		out.shadowOpacity = Clamp(dn.ShadowOpacity, 0.0, 1.0)
-
-		const (
-			sunriseH  = 5.5
-			sunsetH   = 19.0
-			daySpan   = sunsetH - sunriseH
-			nightSpan = 24.0 - daySpan
-		)
-		if h >= sunriseH && h < sunsetH {
-			u := (h - sunriseH) / daySpan
-			sunElev := math.Sin(u * math.Pi)
-			out.sunAngle = -math.Cos(u*math.Pi) * 0.90
-			out.sunLength = 0.36 + (1.0-sunElev)*0.42
-		} else {
-			var nh float64
-			if h >= sunsetH {
-				nh = h - sunsetH
-			} else {
-				nh = h + (24.0 - sunsetH)
-			}
-			u := Clamp(nh/nightSpan, 0.0, 1.0)
-			moonElev := math.Sin(u * math.Pi)
-			out.sunAngle = -math.Cos(u*math.Pi) * 0.65
-			out.sunLength = 0.42 + (1.0-moonElev)*0.28
-		}
-		out.hasSunShadow = true
+		out.daylight = Clamp(al.DaylightFactor, 0.0, 1.0)
+		out.shadowOpacity = Clamp(al.ShadowOpacity, 0.0, 1.0)
 
 		const inv255 = 1.0 / 255.0
-		ambR := float64(dn.AmbientColor.R) * inv255
-		ambB := float64(dn.AmbientColor.B) * inv255
+		ambR := float64(al.Color.R) * inv255
+		ambB := float64(al.Color.B) * inv255
 		out.warmth = Clamp((ambR-ambB)*1.35, 0.0, 1.0) * (0.35 + 0.65*out.daylight)
 		out.coolness = Clamp(1.0-out.daylight, 0.0, 1.0)
 	}
@@ -1105,7 +1081,7 @@ func (s *GrassControllerSystem) resolveSunAndDayNight() grassDayNightFrameData {
 				}
 				out.sunAngle = l.Angle
 				out.sunLength = l.Length
-				if !out.active {
+				if !out.active || out.shadowOpacity <= 0 {
 					out.shadowOpacity = Clamp(l.Opacity, 0.0, 1.0)
 				}
 				out.hasSunShadow = true
