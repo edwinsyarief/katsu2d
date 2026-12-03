@@ -127,12 +127,15 @@ func (s *WindSystem) Update(w *teishoku.World, dt float64) {
 		}
 	})
 
-	clothForce := strength * 680.0
-	clothSpeed := math.Max(0.2, speed*(2.2+strength*1.8))
-	clothTurb := (60.0 + turb*240.0) * math.Max(0.25, strength)
+	clothForce := strength * 300.0
+	clothSpeed := math.Max(0.45, speed*(2.0+strength*1.15))
+	clothTurb := (175.0 + turb*310.0) * math.Max(0.50, strength)
 	s.clothFilter.EachChunk(func(cloths []ClothComponent) {
 		for i := range cloths {
 			cc := &cloths[i]
+			if cc.IgnoreGlobalWind {
+				continue
+			}
 			cc.WindDirection = dir
 			cc.WindForce = clothForce
 			cc.WindSpeed = clothSpeed

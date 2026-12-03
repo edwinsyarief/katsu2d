@@ -119,6 +119,15 @@ func WithShadowGlobalOpacity(opacity float64) ShadowOption {
 	}
 }
 
+// WithShadowContactMinOpacity sets a minimum ambient-occlusion opacity floor for ShadowTypeContact
+// ground shadows so stones, bushes, and low objects stay visibly grounded even at night when
+// global sunlight shadow opacity drops low (default 0 uses globalOpacity).
+func WithShadowContactMinOpacity(minOpacity float64) ShadowOption {
+	return func(s *ShadowRenderSystem) {
+		s.contactMinOpacity = Clamp(minOpacity, 0.0, 1.0)
+	}
+}
+
 // WithShadowGlobalColor sets an optional tint multiplier applied when compositing
 // the offscreen shadow mask onto the screen.
 func WithShadowGlobalColor(col color.RGBA) ShadowOption {
@@ -158,9 +167,10 @@ type ShadowRenderSystem struct {
 
 	composited     bool
 	blurRadius     float64
-	blurDownsample float64
-	globalOpacity  float64
-	globalColor    color.RGBA
+	blurDownsample    float64
+	globalOpacity     float64
+	contactMinOpacity float64
+	globalColor       color.RGBA
 	hasGlobalColor bool
 	globalOffset   Vector
 	frustumMargin  float64
@@ -519,8 +529,14 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 
 			t := &transforms[i]
 			if useCull {
+				if sh.Type == ShadowTypeContact && cam.Zoom > 0 && cam.Zoom < 0.60 {
+					maxR := math.Max(sh.RadiusX, sh.RadiusY)
+					if maxR > 0 && maxR*2.0*cam.Zoom < 4.0 {
+						continue
+					}
+				}
 				scaleMax := math.Max(1.0, math.Max(math.Abs(t.Scale.X), math.Abs(t.Scale.Y)))
-				ext := math.Max(256.0, math.Max(math.Abs(length), math.Abs(angle))*256.0) * scaleMax
+				ext := math.Max(110.0, math.Max(math.Abs(length), math.Abs(angle))*140.0) * scaleMax
 				coarseMargin := s.frustumMargin + ext +
 					math.Abs(sh.Offset.X+extraOffset.X) + math.Abs(sh.Offset.Y+extraOffset.Y) + math.Abs(sh.Elevation) +
 					math.Abs(t.Origin.X) + math.Abs(t.Origin.Y)
@@ -530,6 +546,12 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 			}
 
 			toMask := useComposited && !sh.PreserveColor
+			// Keep grounded ambient-occlusion contact shadows visibly dark even when nighttime sun
+			// shadow opacity drops low (e.g. rocks & pebbles illuminated by a flashlight beam).
+			if sh.Type == ShadowTypeContact && toMask && s.contactMinOpacity > s.globalOpacity {
+				toMask = false
+				opacity = math.Max(opacity, s.contactMinOpacity)
+			}
 			drawOpacity := opacity
 			drawCol := col
 			if toMask {

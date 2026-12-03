@@ -86,6 +86,14 @@ func (s *LineSystem) Update(w *teishoku.World, dt float64) {
 		s.tmHandle = teishoku.UseResource[TextureManager](w.Resources())
 	}
 	tm := s.tmHandle.Get()
+	cam := s.camHandle.Get()
+	if cam == nil {
+		if c := GetActiveCamera(w); c != nil {
+			s.camHandle = teishoku.UseResource[ActiveCamera](w.Resources())
+			cam = c
+		}
+	}
+	useCull := cam != nil && cam.HasCamera
 
 	chunks := s.allFilter.Chunks()
 	for chunks.Next() {
@@ -109,6 +117,21 @@ func (s *LineSystem) Update(w *teishoku.World, dt float64) {
 			}
 			if s.onUpdate != nil {
 				s.onUpdate(w, entities[i], comp, dt)
+			}
+			if !comp.Visible {
+				continue
+			}
+			if useCull && comp.CustomDraw == nil && s.customDraw == nil {
+				if b := comp.Line.GetBounds(); !b.Empty() {
+					const cullPad = 160.0
+					rect := Rectangle{
+						Min: Vector{X: float64(b.Min.X) - cullPad, Y: float64(b.Min.Y) - cullPad},
+						Max: Vector{X: float64(b.Max.X) + cullPad, Y: float64(b.Max.Y) + cullPad},
+					}
+					if !cam.IsVisible(rect) {
+						continue
+					}
+				}
 			}
 			comp.Line.BuildMesh()
 		}

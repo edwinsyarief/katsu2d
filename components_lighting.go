@@ -46,6 +46,7 @@ type Light2DComponent struct {
 	DaylightShadowStrength float64         // [0..1], directional shadow strength cast in daylight
 	IgnoreEntity           teishoku.Entity // Optional occluder entity ignored by this light (e.g. flashlight owner)
 	HasIgnoreEntity        bool            // Enables IgnoreEntity filtering when true
+	YSorted                bool            // When true in split-layer lighting, occludes light behind foreground sprites (Order > light.Position.Y)
 	Enabled                bool
 }
 
@@ -180,6 +181,15 @@ func WithLightIgnoreEntity(ent teishoku.Entity) Light2DOption {
 	}
 }
 
+// WithLightYSorted enables canopy-aware depth occlusion for this light (e.g. a player's
+// flashlight) in split-layer lighting so overhanging tree/pillar canopies that physically cover
+// the light emitter (baseY > light.Position.Y) occlude the beam instead of lighting up on top.
+func WithLightYSorted(enabled bool) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.YSorted = enabled
+	}
+}
+
 // WithLightEnabled sets whether the light is initially active.
 func WithLightEnabled(enabled bool) Light2DOption {
 	return func(l *Light2DComponent) {
@@ -214,6 +224,7 @@ type LightOccluderComponent struct {
 	SelfShadowPadding float64
 	ShadowLength      float64 // world px; <= 0 = infinite/full light radius, > 0 = finite smooth-fading shadow length
 	ShadowSoftness    float64 // penumbra softness multiplier; <= 0 defaults to 1.0 (e.g. 2.2 = ~8.8 deg feathered edge)
+	CanopyOccluder    bool    // tall overhanging sprite (tree/pillar) whose silhouette occludes YSorted lights hidden behind it
 	Enabled           bool
 }
 
@@ -388,6 +399,15 @@ func WithOccluderShadowSoftness(softness float64) OccluderOption {
 			return
 		}
 		o.ShadowSoftness = Clamp(softness, 0.25, 4.0)
+	}
+}
+
+// WithOccluderCanopy marks this occluder as a tall overhanging canopy/structure (such as a tree
+// or ruin pillar) whose sprite silhouette should occlude YSorted lights (like a player flashlight)
+// on the object lightmap whenever the light emitter is standing behind it (baseY > light.Position.Y).
+func WithOccluderCanopy(enabled bool) OccluderOption {
+	return func(o *LightOccluderComponent) {
+		o.CanopyOccluder = enabled
 	}
 }
 

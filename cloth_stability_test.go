@@ -497,3 +497,114 @@ func TestClothFoldDepthSortingAndZeroAlloc(t *testing.T) {
 		t.Fatal("expected drooping/folded flag to produce both back-facing and front-facing quads for depth-sort verification")
 	}
 }
+
+func TestClothFlagAndGarmentBillowNaturally(t *testing.T) {
+	const dt = 1.0 / 60.0
+
+	w := teishoku.NewWorld(16)
+	teishoku.NewBuilder[WindControllerComponent](w).NewEntityWith(
+		NewWindControllerComponent(
+			WithWindDirection(1.0, 0.18),
+			WithWindStrength(0.55),
+			WithWindSpeed(1.0),
+			WithWindTurbulence(0.32),
+			WithWindAutoSync(true),
+		),
+	)
+
+	clothSys := NewClothSystem()
+	clothSys.Initialize(w)
+	windSys := NewWindSystem(WithWindClothSystem(clothSys))
+	windSys.Initialize(w)
+
+	clothBuilder := teishoku.NewBuilder4[TransformComponent, SpriteComponent, MeshComponent, ClothComponent](w)
+
+	flagTr := NewTransformComponent()
+	flagTr.Position = Point{X: 100, Y: 100}
+	flagEnt := clothBuilder.NewEntityWith(
+		flagTr,
+		SpriteComponent{Width: 56, Height: 28, Color: color.RGBA{R: 255, G: 255, B: 255, A: 255}, Opacity: 1.0},
+		NewGridMeshComponent(8, 14),
+		NewClothComponent(
+			14, 8,
+			WithClothPinMode(ClothPinLeftEdge),
+			WithClothWind(V(1, -0.04), 220, 2.4, 340),
+			WithClothGravity(0, 110),
+			WithClothStiffness(0.44, 3),
+			WithClothDamping(0.966),
+			WithClothShading(0.56),
+		),
+	)
+
+	dressTr := NewTransformComponent()
+	dressTr.Position = Point{X: 300, Y: 100}
+	dressEnt := clothBuilder.NewEntityWith(
+		dressTr,
+		SpriteComponent{Width: 60, Height: 40, Color: color.RGBA{R: 255, G: 255, B: 255, A: 255}, Opacity: 1.0},
+		NewGridMeshComponent(8, 12),
+		NewClothComponent(
+			12, 8,
+			WithClothPinMode(ClothPinRightEdge),
+			WithClothWind(V(-1, 0.04), 165, 2.7, 185),
+			WithClothGravity(0, 130),
+			WithClothStiffness(0.42, 3),
+			WithClothDamping(0.962),
+			WithClothShading(0.55),
+			WithClothIgnoreGlobalWind(true),
+		),
+	)
+
+	flagMesh := teishoku.GetComponent[MeshComponent](w, flagEnt)
+	dressMesh := teishoku.GetComponent[MeshComponent](w, dressEnt)
+
+	flagTipMinY, flagTipMaxY := math.Inf(1), math.Inf(-1)
+	dressHemMinY, dressHemMaxY := math.Inf(1), math.Inf(-1)
+	flagCurvatureMax := 0.0
+	dressCurvatureMax := 0.0
+
+	for frame := range 180 {
+		windSys.Update(w, dt)
+		clothSys.Update(w, dt)
+		if frame < 30 {
+			continue
+		}
+		// Measure flag top edge wave curvature and free-tip oscillation.
+		tipY := float64(flagMesh.Vertices[14].DstY)
+		midY := float64(flagMesh.Vertices[7].DstY)
+		rootY := float64(flagMesh.Vertices[0].DstY)
+		if tipY < flagTipMinY {
+			flagTipMinY = tipY
+		}
+		if tipY > flagTipMaxY {
+			flagTipMaxY = tipY
+		}
+		if bend := math.Abs(midY - 0.5*(rootY+tipY)); bend > flagCurvatureMax {
+			flagCurvatureMax = bend
+		}
+
+		// Measure dress top edge wave curvature and free-hem oscillation (pinned at col 12, free at col 0).
+		dHemY := float64(dressMesh.Vertices[0].DstY)
+		dMidY := float64(dressMesh.Vertices[6].DstY)
+		dRootY := float64(dressMesh.Vertices[12].DstY)
+		if dHemY < dressHemMinY {
+			dressHemMinY = dHemY
+		}
+		if dHemY > dressHemMaxY {
+			dressHemMaxY = dHemY
+		}
+		if bend := math.Abs(dMidY - 0.5*(dRootY+dHemY)); bend > dressCurvatureMax {
+			dressCurvatureMax = bend
+		}
+	}
+
+	flagSpan := flagTipMaxY - flagTipMinY
+	dressSpan := dressHemMaxY - dressHemMinY
+	t.Logf("flag: tipY span=%.2fpx maxBend=%.2fpx | dress: hemY span=%.2fpx maxBend=%.2fpx",
+		flagSpan, flagCurvatureMax, dressSpan, dressCurvatureMax)
+	if flagSpan < 8.0 || flagSpan > 22.0 || flagCurvatureMax < 2.5 || flagCurvatureMax > 10.0 {
+		t.Fatalf("flag cloth wave outside natural range: tipSpan=%.2fpx (want 8..22) maxBend=%.2fpx (want 2.5..10)", flagSpan, flagCurvatureMax)
+	}
+	if dressSpan < 10.0 || dressSpan > 26.0 || dressCurvatureMax < 3.0 || dressCurvatureMax > 12.0 {
+		t.Fatalf("dress cloth wave outside natural range: hemSpan=%.2fpx (want 10..26) maxBend=%.2fpx (want 3..12)", dressSpan, dressCurvatureMax)
+	}
+}

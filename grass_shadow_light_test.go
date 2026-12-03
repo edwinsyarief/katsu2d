@@ -437,3 +437,109 @@ func BenchmarkGrassShadowDraw(b *testing.B) {
 		grassSys.Draw(w, rdr)
 	}
 }
+
+func TestGrassForceSourceCullingAndTouchedReset(t *testing.T) {
+	w := teishoku.NewWorld(256)
+	ctrlInit := NewGrassControllerComponent(
+		w, nil, 4096, 4096, 0, 0,
+		WithEmptyGrassArea(),
+		WithGrassForceBaseAcceleration(12000),
+	)
+	ctrlEnt := teishoku.NewBuilder[GrassControllerComponent](w).NewEntityWith(*ctrlInit)
+	ctrl := teishoku.GetComponent[GrassControllerComponent](w, ctrlEnt)
+
+	visibleBlade := spawnTestGrassBlade(w, ctrl, 220, 220, 0.5)
+	offscreenBlade := spawnTestGrassBlade(w, ctrl, 3400, 3400, 0.5)
+
+	grassSys := NewGrassControllerSystem()
+	grassSys.Initialize(w)
+
+	cam, _ := teishoku.GetResource[ActiveCamera](w.Resources())
+	cam.HasCamera = true
+	cam.Zoom = 1.0
+	cam.Position = V(250, 250)
+	cam.ViewBounds = Rectangle{Min: V(0, 0), Max: V(500, 500)}
+
+	ctrl.ExternalForceSources = []ForceSource{
+		{Position: V(215, 220), Radius: 36, Strength: 5.0},
+		{Position: V(3395, 3400), Radius: 36, Strength: 5.0},
+	}
+	grassSys.Update(w, 1.0/60.0)
+
+	gVis := teishoku.GetComponent[GrassComponent](w, visibleBlade)
+	gOff := teishoku.GetComponent[GrassComponent](w, offscreenBlade)
+	if gVis.AccumulatedForce == 0 {
+		t.Fatal("expected visible blade inside force source to receive non-zero AccumulatedForce")
+	}
+	if gOff.AccumulatedForce != 0 {
+		t.Fatalf("expected off-screen force source to be camera-culled, got AccumulatedForce=%v", gOff.AccumulatedForce)
+	}
+
+	// Clearing force sources must reset previously touched blade's AccumulatedForce back to 0 on next frame.
+	ctrl.ExternalForceSources = ctrl.ExternalForceSources[:0]
+	grassSys.Update(w, 1.0/60.0)
+	if gVis.AccumulatedForce != 0 {
+		t.Fatalf("expected touched blade AccumulatedForce to reset to 0 after sources removed, got %v", gVis.AccumulatedForce)
+	}
+}
+
+func BenchmarkGrassControllerCrowdedCreatures(b *testing.B) {
+	w := teishoku.NewWorld(8192)
+	ctrlInit := NewGrassControllerComponent(
+		w, nil, 7168, 7168, 0, 0,
+		WithEmptyGrassArea(),
+		WithGrassForceBaseAcceleration(12000),
+		WithGrassLightReaction(0.8),
+		WithGrassLightTranslucency(0.85),
+	)
+	ctrlEnt := teishoku.NewBuilder[GrassControllerComponent](w).NewEntityWith(*ctrlInit)
+	ctrl := teishoku.GetComponent[GrassControllerComponent](w, ctrlEnt)
+
+	// 4,000 grass blades spread across the map with ~1,000 dense blades inside the active camera viewport.
+	for i := 0; i < 1000; i++ {
+		x := 1100.0 + float64(i%40)*20.0
+		y := 1080.0 + float64(i/40)*20.0
+		spawnTestGrassBlade(w, ctrl, x, y, float64(i)*0.19)
+	}
+	for i := 0; i < 3000; i++ {
+		x := 3000.0 + float64(i%60)*60.0
+		y := 3000.0 + float64(i/60)*60.0
+		spawnTestGrassBlade(w, ctrl, x, y, float64(i)*0.23)
+	}
+
+	// Simulate 68 creature ForceSources (8 overlapping right inside the dense grass field + 60 off-screen).
+	sources := make([]ForceSource, 0, 68)
+	for i := 0; i < 8; i++ {
+		sources = append(sources, ForceSource{
+			Position: V(1380+float64(i%4)*32, 1260+float64(i/4)*28),
+			Radius:   34,
+			Strength: 4.8,
+		})
+	}
+	for i := 0; i < 60; i++ {
+		sources = append(sources, ForceSource{
+			Position: V(3200+float64(i%10)*320, 3200+float64(i/10)*320),
+			Radius:   30,
+			Strength: 4.0,
+		})
+	}
+	ctrl.ExternalForceSources = sources
+
+	grassSys := NewGrassControllerSystem()
+	grassSys.Initialize(w)
+
+	cam, _ := teishoku.GetResource[ActiveCamera](w.Resources())
+	cam.HasCamera = true
+	cam.Zoom = 1.0
+	cam.Position = V(1480, 1300)
+	cam.ViewBounds = Rectangle{Min: V(1000, 1000), Max: V(1960, 1600)}
+
+	// Warm up internal scratch slices.
+	grassSys.Update(w, 1.0/60.0)
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		grassSys.Update(w, 1.0/60.0)
+	}
+}

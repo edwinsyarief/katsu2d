@@ -368,3 +368,48 @@ func TestGrassPerlinWindProducesLivelyRollingMotion(t *testing.T) {
 		t.Fatalf("expected storm zone foliage bush displacement (%v) to exceed calm bush (%v)", stormBushMaxDisp, calmBushMaxDisp)
 	}
 }
+
+func TestWindSystemRespectsClothIgnoreGlobalWind(t *testing.T) {
+	w := teishoku.NewWorld(32)
+	teishoku.NewBuilder[WindControllerComponent](w).NewEntityWith(
+		NewWindControllerComponent(
+			WithWindDirection(1.0, 0.0),
+			WithWindStrength(0.8),
+			WithWindSpeed(1.2),
+			WithWindTurbulence(0.35),
+		),
+	)
+
+	clothBuilder := teishoku.NewBuilder4[TransformComponent, SpriteComponent, MeshComponent, ClothComponent](w)
+	flagEnt := clothBuilder.NewEntityWith(
+		TransformComponent{Position: Point{X: 100, Y: 100}, Scale: Point{X: 1, Y: 1}},
+		NewSpriteComponent(0, 32, 24),
+		MeshComponent{MeshType: MeshTypeGrid, Cols: 4, Rows: 3, IsDirty: true},
+		NewClothComponent(4, 3),
+	)
+	garmentEnt := clothBuilder.NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 100}, Scale: Point{X: 1, Y: 1}},
+		NewSpriteComponent(0, 32, 24),
+		MeshComponent{MeshType: MeshTypeGrid, Cols: 4, Rows: 3, IsDirty: true},
+		NewClothComponent(
+			4, 3,
+			WithClothWind(V(-1.0, 0.0), 180, 2.5, 210),
+			WithClothIgnoreGlobalWind(true),
+		),
+	)
+
+	windSys := NewWindSystem()
+	windSys.Initialize(w)
+	windSys.Update(w, 0.016)
+
+	flagCC := teishoku.GetComponent[ClothComponent](w, flagEnt)
+	garmentCC := teishoku.GetComponent[ClothComponent](w, garmentEnt)
+
+	if flagCC.WindDirection.X <= 0.9 {
+		t.Fatalf("expected standard flag cloth to receive global +X wind, got %+v", flagCC.WindDirection)
+	}
+	if garmentCC.WindDirection.X != -1.0 || garmentCC.WindForce != 180 {
+		t.Fatalf("expected IgnoreGlobalWind cloth to preserve custom local wind (-1,0,180), got dir=%+v force=%v",
+			garmentCC.WindDirection, garmentCC.WindForce)
+	}
+}

@@ -154,8 +154,20 @@ func (s *OrderedSpriteSystem) Update(w *teishoku.World, dt float64) {
 			if !lc.Visible || lc.Line == nil {
 				continue
 			}
-			lc.Line.BuildMesh()
 			o := &orderables[i]
+
+			if useCull && lc.CustomDraw == nil {
+				if b := lc.Line.GetBounds(); !b.Empty() {
+					lineRect := Rectangle{
+						Min: Vector{X: float64(b.Min.X) - s.frustumMargin, Y: float64(b.Min.Y) - s.frustumMargin},
+						Max: Vector{X: float64(b.Max.X) + s.frustumMargin, Y: float64(b.Max.Y) + s.frustumMargin},
+					}
+					if !cam.IsVisible(lineRect) {
+						continue
+					}
+				}
+			}
+			lc.Line.BuildMesh()
 
 			var z float64
 			var tr *TransformComponent
@@ -171,35 +183,58 @@ func (s *OrderedSpriteSystem) Update(w *teishoku.World, dt float64) {
 				if len(segs) == 0 {
 					continue
 				}
-				if useCull {
-					if b := lc.Line.GetBounds(); !b.Empty() {
-						lineRect := Rectangle{
-							Min: Vector{X: float64(b.Min.X) - s.frustumMargin, Y: float64(b.Min.Y) - s.frustumMargin},
-							Max: Vector{X: float64(b.Max.X) + s.frustumMargin, Y: float64(b.Max.Y) + s.frustumMargin},
-						}
-						if !cam.IsVisible(lineRect) {
-							continue
-						}
-					}
-				}
 				verts, _ := lc.Line.GetMesh()
 				yOff := o.YOffset + lc.YOffset
-				for segIdx := range segs {
-					seg := segs[segIdx]
-					if seg.VertCount <= 0 || seg.IndCount <= 0 {
-						continue
+				groupSize := lc.SegmentSortGroup
+				if groupSize <= 1 {
+					for segIdx := range segs {
+						seg := segs[segIdx]
+						if seg.VertCount <= 0 || seg.IndCount <= 0 {
+							continue
+						}
+						if useCull && !segmentVisible(cam, verts, seg, s.frustumMargin) {
+							continue
+						}
+						hasPerSegLine = true
+						s.entries = append(s.entries, orderEntry{
+							entity: entities[i],
+							segIdx: segIdx,
+							segEnd: segIdx + 1,
+							z:      z,
+							order:  seg.SortY + yOff,
+							kind:   orderKindLineSegment,
+						})
 					}
-					if useCull && !segmentVisible(cam, verts, seg, s.frustumMargin) {
-						continue
+				} else {
+					for segStart := 0; segStart < len(segs); segStart += groupSize {
+						segEnd := min(segStart+groupSize, len(segs))
+						var sortSum float64
+						validCount := 0
+						anyVisible := !useCull
+						for k := segStart; k < segEnd; k++ {
+							seg := segs[k]
+							if seg.VertCount <= 0 || seg.IndCount <= 0 {
+								continue
+							}
+							sortSum += seg.SortY
+							validCount++
+							if !anyVisible && segmentVisible(cam, verts, seg, s.frustumMargin) {
+								anyVisible = true
+							}
+						}
+						if validCount == 0 || !anyVisible {
+							continue
+						}
+						hasPerSegLine = true
+						s.entries = append(s.entries, orderEntry{
+							entity: entities[i],
+							segIdx: segStart,
+							segEnd: segEnd,
+							z:      z,
+							order:  sortSum/float64(validCount) + yOff,
+							kind:   orderKindLineSegment,
+						})
 					}
-					hasPerSegLine = true
-					s.entries = append(s.entries, orderEntry{
-						entity: entities[i],
-						segIdx: segIdx,
-						z:      z,
-						order:  seg.SortY + yOff,
-						kind:   orderKindLineSegment,
-					})
 				}
 			} else {
 				if o.AutoSortY {
@@ -207,17 +242,6 @@ func (s *OrderedSpriteSystem) Update(w *teishoku.World, dt float64) {
 						o.Index = tr.Position.Y + o.YOffset + lc.YOffset
 					} else if b := lc.Line.GetBounds(); !b.Empty() {
 						o.Index = 0.5*float64(b.Min.Y+b.Max.Y) + o.YOffset + lc.YOffset
-					}
-				}
-				if useCull && lc.CustomDraw == nil {
-					if b := lc.Line.GetBounds(); !b.Empty() {
-						lineRect := Rectangle{
-							Min: Vector{X: float64(b.Min.X) - s.frustumMargin, Y: float64(b.Min.Y) - s.frustumMargin},
-							Max: Vector{X: float64(b.Max.X) + s.frustumMargin, Y: float64(b.Max.Y) + s.frustumMargin},
-						}
-						if !cam.IsVisible(lineRect) {
-							continue
-						}
 					}
 				}
 				s.entries = append(s.entries, orderEntry{
@@ -436,10 +460,21 @@ func (s *OrderedSpriteSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 			if entry.segIdx < 0 || entry.segIdx >= len(segs) {
 				continue
 			}
+			end := entry.segEnd
+			if end <= entry.segIdx {
+				end = entry.segIdx + 1
+			}
+			if end > len(segs) {
+				end = len(segs)
+			}
 			if entry.isFirst && lc.OnBeforeDraw != nil {
 				lc.OnBeforeDraw(w, entry.entity, lc, rdr)
 			}
-			drawLineComponentSegment(lc, segs[entry.segIdx], rdr)
+			for k := entry.segIdx; k < end; k++ {
+				if segs[k].VertCount > 0 && segs[k].IndCount > 0 {
+					drawLineComponentSegment(lc, segs[k], rdr)
+				}
+			}
 			if entry.isLast && lc.OnAfterDraw != nil {
 				lc.OnAfterDraw(w, entry.entity, lc, rdr)
 			}

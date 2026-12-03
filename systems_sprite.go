@@ -38,6 +38,7 @@ const (
 type spriteRenderEntry struct {
 	entity  teishoku.Entity
 	segIdx  int
+	segEnd  int
 	z       float64
 	order   float64
 	kind    orderEntryKind

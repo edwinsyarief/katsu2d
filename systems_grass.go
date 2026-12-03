@@ -26,9 +26,11 @@ func grassLODStride(cam *ActiveCamera) uint32 {
 	}
 	z := cam.Zoom
 	switch {
-	case z < 0.48:
+	case z < 0.42:
+		return 5
+	case z < 0.50:
 		return 4
-	case z < 0.58:
+	case z < 0.60:
 		return 3
 	case z < 0.75:
 		return 2
@@ -104,6 +106,7 @@ type GrassControllerSystem struct {
 	lightsBuf          []grassLightFrameData
 	grassOccBuf        []grassOccluderFrameData
 	affectedBuf        []teishoku.Entity
+	touchedGrassBuf    []teishoku.Entity
 	elapsed            float64
 	lastGrassCount     int
 	lightsCollected    bool
@@ -179,14 +182,15 @@ func (s *GrassControllerSystem) Update(w *teishoku.World, dt float64) {
 	autoPrune := currentGrassCount < s.lastGrassCount
 	s.lastGrassCount = currentGrassCount
 
-	// Reset accumulated forces once before collecting all controllers' interactions.
-	resetChunks := s.grassFilter.Chunks()
-	for resetChunks.Next() {
-		_, _, grasses := resetChunks.Get()
-		for i := range grasses {
-			grasses[i].AccumulatedForce = 0.0
+	// Reset accumulated forces only on blades touched during the previous frame (O(touched) instead of full world).
+	for _, ent := range s.touchedGrassBuf {
+		if w.IsValid(ent) {
+			if _, g := s.grassBuilder.Get(ent); g != nil {
+				g.AccumulatedForce = 0.0
+			}
 		}
 	}
+	s.touchedGrassBuf = s.touchedGrassBuf[:0]
 
 	cam := s.camHandle.Get()
 	hasCamCull := cam != nil && cam.HasCamera
@@ -203,7 +207,7 @@ func (s *GrassControllerSystem) Update(w *teishoku.World, dt float64) {
 	}
 
 	s.collectVisibleLights(hasCamCull, camCullRect, camCenter)
-	if len(s.lightsBuf) > 0 {
+	if len(s.lightsBuf) > 0 && (!hasCamCull || cam.Zoom >= 0.52) {
 		s.collectVisibleCircleOccluders(hasCamCull, camCullRect)
 	} else {
 		s.grassOccBuf = s.grassOccBuf[:0]
@@ -226,6 +230,9 @@ func (s *GrassControllerSystem) Update(w *teishoku.World, dt float64) {
 
 		s.collectActiveGusts(controller, dt)
 
+		hasRenderArea := !controller.RenderArea.IsEmpty()
+		renderArea := controller.RenderArea
+
 		if controller.Quadtree != nil && controller.Quadtree.root != nil {
 			if autoPrune {
 				if controller.skipNextAutoPrune {
@@ -236,8 +243,8 @@ func (s *GrassControllerSystem) Update(w *teishoku.World, dt float64) {
 			} else if controller.skipNextAutoPrune {
 				controller.skipNextAutoPrune = false
 			}
-			needsPrune := s.applyExternalForceSources(w, controller)
-			if s.applyStrongWindGusts(w, controller) {
+			needsPrune := s.applyExternalForceSources(w, controller, hasCamCull, camCullRect, hasRenderArea, renderArea, lodStride)
+			if s.applyStrongWindGusts(w, controller, hasCamCull, camCullRect, hasRenderArea, renderArea, lodStride) {
 				needsPrune = true
 			}
 			if needsPrune {
@@ -255,8 +262,6 @@ func (s *GrassControllerSystem) Update(w *teishoku.World, dt float64) {
 		shadingStrength := Clamp(controller.WindShadingStrength, 0.0, 1.0)
 		lightReaction := Clamp(controller.LightReactionStrength, 0.0, 2.0)
 		lightTranslucency := Clamp(controller.LightTranslucency, 0.0, 2.0)
-		hasRenderArea := !controller.RenderArea.IsEmpty()
-		renderArea := controller.RenderArea
 
 		if !multiCtrl {
 			chunks := s.grassFilter.Chunks()
@@ -753,10 +758,11 @@ func grassLightVisibility(bx, by float64, lt *grassLightFrameData, occs []grassO
 	}
 	ldx := bx - lt.posX
 	ldy := by - lt.posY
-	bladeDist := math.Hypot(ldx, ldy)
-	if bladeDist <= 1e-4 {
+	bladeDistSq := ldx*ldx + ldy*ldy
+	if bladeDistSq <= 1e-8 {
 		return 1.0
 	}
+	bladeDist := math.Sqrt(bladeDistSq)
 	invBladeDist := 1.0 / bladeDist
 	ux := ldx * invBladeDist
 	uy := ldy * invBladeDist
@@ -806,9 +812,12 @@ func grassLightVisibility(bx, by float64, lt *grassLightFrameData, occs []grassO
 
 		// Soft dappled swaying tip shimmer peeking through the outer half of a caster's shadow
 		// (dist > effR * 2.5) so tall wheat tips feel 3D instead of flatly pasted under shadow.
-		occToBladeDist := math.Hypot(bx-occ.cx, by-occ.cy)
+		obx := bx - occ.cx
+		oby := by - occ.cy
 		innerClear := effR * 2.5
-		if occToBladeDist > innerClear {
+		obDistSq := obx*obx + oby*oby
+		if obDistSq > innerClear*innerClear {
+			occToBladeDist := math.Sqrt(obDistSq)
 			outerT := Clamp((occToBladeDist-innerClear)/math.Max(16.0, innerClear), 0.0, 1.0)
 			dappleWave := 0.5 + 0.5*math.Sin(swayPhase)
 			dappleFloor := outerT * (0.12 + 0.14*dappleWave)
@@ -1263,8 +1272,10 @@ func updateGrassBlade(
 	const maxSway = math.Pi / 2.2
 	const invMaxSway = 1.0 / maxSway
 
+	accumForce := g.AccumulatedForce
+
 	springForce := -g.InteractionSway * springStrength
-	totalForce := g.AccumulatedForce + springForce
+	totalForce := accumForce + springForce
 
 	g.SwayVelocity += totalForce * dt
 	g.SwayVelocity *= swayDamping
@@ -1276,7 +1287,7 @@ func updateGrassBlade(
 		g.SwayVelocity = 0.0
 	}
 
-	ambientWeight := Clamp(1.0-math.Abs(g.AccumulatedForce)*0.02, 0.15, 1.0)
+	ambientWeight := Clamp(1.0-math.Abs(accumForce)*0.02, 0.15, 1.0)
 	px, py := tr.Position.X, tr.Position.Y
 	n1 := controller.getWindForceAt(px, py)
 	n2 := controller.getWindForceAt(px*2.15+137.0, py*2.15+89.0)
@@ -1361,16 +1372,8 @@ func updateGrassBlade(
 				var addR, addG, addB float64
 				var maxGlow float64
 				var occDarken float64
-				shimmer := 0.65 + 0.35*swayNorm
-				microShimmer := 1.0 + 0.06*math.Sin(windPhase*2.4+g.SwaySeed*3.1)*swayNorm
-				seedJitter := 0.85 + 0.30*math.Sin(g.SwaySeed*3.1+g.CurrentSway*2.0)
-				swayPhase := windPhase*1.7 + g.SwaySeed*2.9
-
-				scaleY := math.Abs(tr.Scale.Y)
-				if scaleY == 0 {
-					scaleY = 1.0
-				}
-				sampleY := py - float64(sp.Height)*0.28*scaleY
+				var shimmer, microShimmer, seedJitter, swayPhase, sampleY float64
+				lightVarsReady := false
 
 				for li := range lights {
 					lt := &lights[li]
@@ -1396,6 +1399,19 @@ func updateGrassBlade(
 							t := Clamp((cosTheta-lt.cosOuter)*lt.invConeSpan, 0.0, 1.0)
 							coneW = t * t * (3.0 - 2.0*t)
 						}
+					}
+
+					if !lightVarsReady {
+						shimmer = 0.65 + 0.35*swayNorm
+						microShimmer = 1.0 + 0.06*math.Sin(windPhase*2.4+g.SwaySeed*3.1)*swayNorm
+						seedJitter = 0.85 + 0.30*math.Sin(g.SwaySeed*3.1+g.CurrentSway*2.0)
+						swayPhase = windPhase*1.7 + g.SwaySeed*2.9
+						scaleY := math.Abs(tr.Scale.Y)
+						if scaleY == 0 {
+							scaleY = 1.0
+						}
+						sampleY = py - float64(sp.Height)*0.28*scaleY
+						lightVarsReady = true
 					}
 
 					vis := 1.0
@@ -1474,7 +1490,15 @@ func tangentialPushDirection(dx, dy, swaySeed float64) float64 {
 	return dx*(1.0-blend) + tangential*blend
 }
 
-func (s *GrassControllerSystem) applyExternalForceSources(w *teishoku.World, controller *GrassControllerComponent) bool {
+func (s *GrassControllerSystem) applyExternalForceSources(
+	w *teishoku.World,
+	controller *GrassControllerComponent,
+	hasCamCull bool,
+	camCullRect Rectangle,
+	hasRenderArea bool,
+	renderArea Rectangle,
+	lodStride uint32,
+) bool {
 	baseForceScale := controller.ForceBaseAcceleration * 2.5
 	deadFound := false
 	for i := range controller.ExternalForceSources {
@@ -1482,11 +1506,24 @@ func (s *GrassControllerSystem) applyExternalForceSources(w *teishoku.World, con
 		if fs.Radius <= 0 {
 			continue
 		}
+		if hasCamCull && (fs.Position.X+fs.Radius < camCullRect.Min.X || fs.Position.X-fs.Radius > camCullRect.Max.X ||
+			fs.Position.Y+fs.Radius < camCullRect.Min.Y || fs.Position.Y-fs.Radius > camCullRect.Max.Y) {
+			continue
+		}
+		if hasRenderArea && (fs.Position.X+fs.Radius < renderArea.Min.X || fs.Position.X-fs.Radius > renderArea.Max.X ||
+			fs.Position.Y+fs.Radius < renderArea.Min.Y || fs.Position.Y-fs.Radius > renderArea.Max.Y) {
+			continue
+		}
 
 		radiusSq := fs.Radius * fs.Radius
+		invRadius := 1.0 / fs.Radius
+		forceScale := fs.Strength * baseForceScale
 		s.affectedBuf = controller.Quadtree.QueryCircleInto(fs.Position, fs.Radius, s.affectedBuf)
 
 		for _, entity := range s.affectedBuf {
+			if lodStride > 1 && entity.ID%lodStride != 0 {
+				continue
+			}
 			if !w.IsValid(entity) {
 				deadFound = true
 				continue
@@ -1495,14 +1532,21 @@ func (s *GrassControllerSystem) applyExternalForceSources(w *teishoku.World, con
 			if transform == nil || grass == nil {
 				continue
 			}
+			px, py := transform.Position.X, transform.Position.Y
+			if hasCamCull && (px < camCullRect.Min.X || px > camCullRect.Max.X || py < camCullRect.Min.Y || py > camCullRect.Max.Y) {
+				continue
+			}
+			if hasRenderArea && (px < renderArea.Min.X || px >= renderArea.Max.X || py < renderArea.Min.Y || py >= renderArea.Max.Y) {
+				continue
+			}
 
-			dx := transform.Position.X - fs.Position.X
-			dy := transform.Position.Y - fs.Position.Y
+			dx := px - fs.Position.X
+			dy := py - fs.Position.Y
 			distSq := dx*dx + dy*dy
 
 			if distSq < radiusSq {
 				dist := math.Sqrt(distSq)
-				smoothFalloff := 1.0 - dist/fs.Radius
+				smoothFalloff := 1.0 - dist*invRadius
 				falloff := smoothFalloff * smoothFalloff * smoothFalloff
 
 				var dirX, dirY float64
@@ -1513,14 +1557,28 @@ func (s *GrassControllerSystem) applyExternalForceSources(w *teishoku.World, con
 				}
 
 				direction := tangentialPushDirection(dirX, dirY, grass.SwaySeed)
-				grass.AccumulatedForce += direction * fs.Strength * falloff * baseForceScale
+				delta := direction * falloff * forceScale
+				if delta != 0 {
+					if grass.AccumulatedForce == 0 {
+						s.touchedGrassBuf = append(s.touchedGrassBuf, entity)
+					}
+					grass.AccumulatedForce += delta
+				}
 			}
 		}
 	}
 	return deadFound
 }
 
-func (s *GrassControllerSystem) applyStrongWindGusts(w *teishoku.World, controller *GrassControllerComponent) bool {
+func (s *GrassControllerSystem) applyStrongWindGusts(
+	w *teishoku.World,
+	controller *GrassControllerComponent,
+	hasCamCull bool,
+	camCullRect Rectangle,
+	hasRenderArea bool,
+	renderArea Rectangle,
+	lodStride uint32,
+) bool {
 	baseForceScale := controller.ForceBaseAcceleration * 2.5
 	deadFound := false
 	for i := range s.activeGustsBuf {
@@ -1552,11 +1610,20 @@ func (s *GrassControllerSystem) applyStrongWindGusts(w *teishoku.World, controll
 				Y: max(c1.Y, c2.Y, c3.Y, c4.Y),
 			},
 		}
+		if hasCamCull && !gustRect.Intersects(camCullRect) {
+			continue
+		}
+		if hasRenderArea && !gustRect.Intersects(renderArea) {
+			continue
+		}
 
 		gustForceBase := gust.Strength * gustData.strengthMultiplier * baseForceScale
 		s.affectedBuf = controller.Quadtree.QueryInto(gustRect, s.affectedBuf)
 
 		for _, entity := range s.affectedBuf {
+			if lodStride > 1 && entity.ID%lodStride != 0 {
+				continue
+			}
 			if !w.IsValid(entity) {
 				deadFound = true
 				continue
@@ -1565,8 +1632,15 @@ func (s *GrassControllerSystem) applyStrongWindGusts(w *teishoku.World, controll
 			if transform == nil || grass == nil {
 				continue
 			}
+			px, py := transform.Position.X, transform.Position.Y
+			if hasCamCull && (px < camCullRect.Min.X || px > camCullRect.Max.X || py < camCullRect.Min.Y || py > camCullRect.Max.Y) {
+				continue
+			}
+			if hasRenderArea && (px < renderArea.Min.X || px >= renderArea.Max.X || py < renderArea.Min.Y || py >= renderArea.Max.Y) {
+				continue
+			}
 
-			grassToGust := Vector(transform.Position).Sub(currentGustPos)
+			grassToGust := Vector{X: px - currentGustPos.X, Y: py - currentGustPos.Y}
 			signedAlong := grassToGust.Dot(gust.Direction)
 			distAlong := math.Abs(signedAlong)
 			perpDist := math.Abs(grassToGust.X*gust.Direction.Y - grassToGust.Y*gust.Direction.X)
@@ -1589,7 +1663,13 @@ func (s *GrassControllerSystem) applyStrongWindGusts(w *teishoku.World, controll
 			combinedFalloff := (widthSmooth * widthSmooth) * lengthSmooth
 			if combinedFalloff > 0 {
 				pushDir := tangentialPushDirection(gust.Direction.X, gust.Direction.Y, grass.SwaySeed)
-				grass.AccumulatedForce += pushDir * gustForceBase * combinedFalloff
+				delta := pushDir * gustForceBase * combinedFalloff
+				if delta != 0 {
+					if grass.AccumulatedForce == 0 {
+						s.touchedGrassBuf = append(s.touchedGrassBuf, entity)
+					}
+					grass.AccumulatedForce += delta
+				}
 			}
 		}
 	}

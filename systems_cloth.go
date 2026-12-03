@@ -19,8 +19,8 @@ const (
 	clothHorizCompressScale       = 0.15
 	clothVertMinRatio             = 0.65
 	clothVertCompressScale        = 0.25
-	clothShearStiffnessScale      = 0.65
-	clothBendStiffnessScale       = 0.30
+	clothShearStiffnessScale      = 0.45
+	clothBendStiffnessScale       = 0.18
 )
 
 type clothActiveGust struct {
@@ -316,6 +316,10 @@ func (s *ClothSystem) prepareLocalInteractions(tr *TransformComponent, clothBoun
 		if fs.Radius <= 0 {
 			continue
 		}
+		if fs.Position.X+fs.Radius < clothBounds.Min.X || fs.Position.X-fs.Radius > clothBounds.Max.X ||
+			fs.Position.Y+fs.Radius < clothBounds.Min.Y || fs.Position.Y-fs.Radius > clothBounds.Max.Y {
+			continue
+		}
 		if simpleTransform {
 			fs.Position.X -= tr.Position.X
 			fs.Position.Y -= tr.Position.Y
@@ -584,8 +588,8 @@ func stepClothVerlet(
 	invCols := 1.0 / float64(cols)
 	invRows := 1.0 / float64(rows)
 	stride := cols + 1
-	t1 := c.simTime * c.WindSpeed * 4.0
-	t2 := c.simTime * c.WindSpeed * 7.3
+	t1 := c.simTime * c.WindSpeed * 2.85
+	t2 := c.simTime * c.WindSpeed * 5.15
 	phase := c.WindPhase
 
 	cellW := float64(c.cachedW) * invCols
@@ -617,10 +621,14 @@ func stepClothVerlet(
 			accX, accY := c.Gravity.X, c.Gravity.Y
 			if hasAmbientWind {
 				u := float64(col) * invCols
+				travelU := u
+				if c.PinMode == ClothPinRightEdge || (c.PinMode != ClothPinLeftEdge && windDir.X < 0) {
+					travelU = 1.0 - u
+				}
 				w := pinWeight[idx]
-				wave := math.Sin(t1-u*6.5+phase) + 0.5*math.Sin(t2-u*11.0+v*3.5)
-				windMag := c.WindForce * clothWindForceScale * (0.85 + 0.15*wave)
-				turbMag := c.WindTurbulence * wave * w
+				wave := math.Sin(t1-travelU*6.4+phase) + 0.45*math.Sin(t2-travelU*11.0+v*3.2)
+				windMag := c.WindForce * clothWindForceScale * (0.76 + 0.24*wave)
+				turbMag := c.WindTurbulence * wave * (0.32 + 0.68*w)
 				accX += windDir.X*windMag + perpX*turbMag
 				accY += windDir.Y*windMag + perpY*turbMag
 
@@ -934,8 +942,8 @@ func sortClothQuadsBackToFront(c *ClothComponent, mesh *MeshComponent, cols, row
 	clear(c.backFaceAccum)
 
 	hasWave := c.WindForce != 0 && !c.WindDirection.IsZero()
-	t1 := c.simTime * c.WindSpeed * 4.0
-	t2 := c.simTime * c.WindSpeed * 7.3
+	t1 := c.simTime * c.WindSpeed * 2.85
+	t2 := c.simTime * c.WindSpeed * 5.15
 	phase := c.WindPhase
 	invCols := 1.0 / float64(cols)
 	invRows := 1.0 / float64(rows)
@@ -973,7 +981,11 @@ func sortClothQuadsBackToFront(c *ClothComponent, mesh *MeshComponent, cols, row
 				var waveZ float32
 				if hasWave {
 					u := (float64(col) + 0.5) * invCols
-					waveZ = float32(math.Sin(t1-u*6.5+phase) + 0.5*math.Sin(t2-u*11.0+v*3.5))
+					travelU := u
+					if c.PinMode == ClothPinRightEdge || (c.PinMode != ClothPinLeftEdge && c.WindDirection.X < 0) {
+						travelU = 1.0 - u
+					}
+					waveZ = float32(math.Sin(t1-travelU*6.4+phase) + 0.45*math.Sin(t2-travelU*11.0+v*3.2))
 				}
 				switch c.PinMode {
 				case ClothPinLeftEdge:

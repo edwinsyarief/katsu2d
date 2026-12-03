@@ -474,3 +474,47 @@ func BenchmarkLineCylindricalBuild(b *testing.B) {
 		l.BuildMesh()
 	}
 }
+
+func TestLineSegmentSortGroupReducesEntries(t *testing.T) {
+	w := teishoku.NewWorld(32)
+	line := NewLine()
+	line.SetWidth(16)
+	line.SetJointMode(LineJointRound)
+	for i := 0; i < 13; i++ {
+		line.AddPoint(V(float64(i)*10, 100+float64(i)*6))
+	}
+
+	b := teishoku.NewBuilder3[TransformComponent, LineComponent, OrderableComponent](w)
+	ent := b.NewEntityWith(
+		TransformComponent{Position: Point{X: 0, Y: 100}, Z: 1},
+		NewLineComponent(
+			line,
+			WithLinePerSegmentDepthSort(true),
+			WithLineSegmentSortGroup(4),
+		),
+		NewOrderableComponent(100),
+	)
+
+	ordSys := NewOrderedSpriteSystem()
+	ordSys.Initialize(w)
+	ordSys.Update(w, 1.0/60.0)
+
+	segs := line.GetSegments()
+	if len(segs) != 12 {
+		t.Fatalf("expected 12 line segments, got %d", len(segs))
+	}
+	if len(ordSys.entries) != 3 {
+		t.Fatalf("expected SegmentSortGroup(4) to collapse 12 segments into 3 ordered entries, got %d", len(ordSys.entries))
+	}
+	for i, e := range ordSys.entries {
+		if e.entity != ent || e.kind != orderKindLineSegment {
+			t.Fatalf("entry %d unexpected entity/kind: %+v", i, e)
+		}
+		if e.segIdx != i*4 || e.segEnd != (i+1)*4 {
+			t.Fatalf("entry %d expected seg range [%d,%d), got [%d,%d)", i, i*4, (i+1)*4, e.segIdx, e.segEnd)
+		}
+	}
+	if !ordSys.entries[0].isFirst || !ordSys.entries[2].isLast {
+		t.Fatalf("expected isFirst on entry 0 and isLast on entry 2: %+v", ordSys.entries)
+	}
+}

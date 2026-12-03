@@ -15,6 +15,7 @@ type LineComponent struct {
 	AntiAlias           bool
 	Visible             bool
 	PerSegmentDepthSort bool
+	SegmentSortGroup    int
 	YOffset             float64
 
 	OnUpdate     func(w *teishoku.World, entity teishoku.Entity, comp *LineComponent, dt float64)
@@ -72,6 +73,15 @@ func WithLineVisible(visible bool) LineComponentOption {
 func WithLinePerSegmentDepthSort(enabled bool) LineComponentOption {
 	return func(c *LineComponent) {
 		c.PerSegmentDepthSort = enabled
+	}
+}
+
+// WithLineSegmentSortGroup sets how many consecutive polyline segments are grouped into a single
+// Y-sorted batch entry when PerSegmentDepthSort is enabled (default <= 1 sorts every segment individually).
+// Values like 3 or 4 dramatically reduce GPU batch flushes when long multi-segment lines weave through dense grass.
+func WithLineSegmentSortGroup(groupSize int) LineComponentOption {
+	return func(c *LineComponent) {
+		c.SegmentSortGroup = groupSize
 	}
 }
 

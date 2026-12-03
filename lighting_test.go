@@ -142,33 +142,50 @@ func TestLightingOccluderTangentAndPolygonShadows(t *testing.T) {
 	)
 	ls.buildLightShadows(V(100, 100), &pointLight, V(1, 0), math.Pi, &lm, true, 1.0)
 
-	if len(ls.shadowVerts) != 6 || len(ls.shadowInds) != 12 {
-		t.Fatalf("expected 6 verts & 12 indices for 1 circle occluder, got %d verts / %d inds",
+	// Infinite circle shadow: 5 soft root verts F[0..4] (A=0), 5 curved umbra verts U[5..9] (A=op),
+	// 5 extruded tip verts E[10..14] (A=op), 2 outer penumbra tips P1/P2 [15..16] (A=0) = 17 verts, 60 inds.
+	if len(ls.shadowVerts) != 17 || len(ls.shadowInds) != 60 {
+		t.Fatalf("expected 17 verts & 60 indices for 1 rounded circle occluder, got %d verts / %d inds",
 			len(ls.shadowVerts), len(ls.shadowInds))
 	}
-	// Rim points (v0, v1) must lie strictly behind the occluder center (X > 200 due to SelfShadowPadding 0.45*20 = 9).
-	if ls.shadowVerts[0].DstX <= 200.0 || ls.shadowVerts[1].DstX <= 200.0 {
-		t.Fatalf("expected circle shadow rim behind front face (X > 200), got v0.X=%v v1.X=%v",
-			ls.shadowVerts[0].DstX, ls.shadowVerts[1].DstX)
+	// Soft outer root arc F[0..4] must fade smoothly from alpha 0 and curve CONVEXLY around the base
+	// (apex F[2].X < side F[0].X) without carving a bright notch behind the caster, while staying well
+	// ahead of the light source (X > 100).
+	for k := 0; k < 5; k++ {
+		if ls.shadowVerts[k].ColorA != 0 {
+			t.Fatalf("expected soft root arc F[%d] alpha 0, got %v", k, ls.shadowVerts[k].ColorA)
+		}
+		if ls.shadowVerts[k].DstX <= 150.0 {
+			t.Fatalf("expected circle shadow root well ahead of light (X > 150), got F[%d].X=%v", k, ls.shadowVerts[k].DstX)
+		}
 	}
-	// Extruded points (v2, v3) must be strictly farther away from light (X > 400).
-	if ls.shadowVerts[2].DstX <= 400.0 || ls.shadowVerts[3].DstX <= 400.0 {
-		t.Fatalf("expected extruded circle shadow tips far behind occluder (X > 400), got v2.X=%v v3.X=%v",
-			ls.shadowVerts[2].DstX, ls.shadowVerts[3].DstX)
+	if ls.shadowVerts[2].DstX >= ls.shadowVerts[0].DstX-5.0 {
+		t.Fatalf("expected convex rounded shadow root cap (apex F[2].X=%v < side F[0].X=%v)",
+			ls.shadowVerts[2].DstX, ls.shadowVerts[0].DstX)
 	}
-	// Penumbra outer tips (v4, v5) must have ColorA == 0.
-	if ls.shadowVerts[4].ColorA != 0 || ls.shadowVerts[5].ColorA != 0 {
+	// Full-umbra convex arc U[5..9] must sit behind the blurred outer halo F[0..4] with full opacity.
+	if ls.shadowVerts[5].ColorA <= 0.9 || ls.shadowVerts[7].DstX <= ls.shadowVerts[2].DstX {
+		t.Fatalf("expected feathered inner umbra arc behind soft root, got U[5].A=%v U[7].X=%v",
+			ls.shadowVerts[5].ColorA, ls.shadowVerts[7].DstX)
+	}
+	// Extruded points (E[10..14]) must be strictly farther away from light (X > 400).
+	if ls.shadowVerts[10].DstX <= 400.0 || ls.shadowVerts[14].DstX <= 400.0 {
+		t.Fatalf("expected extruded circle shadow tips far behind occluder (X > 400), got E0.X=%v E4.X=%v",
+			ls.shadowVerts[10].DstX, ls.shadowVerts[14].DstX)
+	}
+	// Penumbra outer tips (v15, v16) must have ColorA == 0.
+	if ls.shadowVerts[15].ColorA != 0 || ls.shadowVerts[16].ColorA != 0 {
 		t.Fatalf("expected penumbra outer vertices to fade to alpha 0, got %v / %v",
-			ls.shadowVerts[4].ColorA, ls.shadowVerts[5].ColorA)
+			ls.shadowVerts[15].ColorA, ls.shadowVerts[16].ColorA)
 	}
-	// Daylight shadow quad should also be emitted and fade to alpha 0 at tip.
-	if len(ls.dayShadowVerts) != 4 || len(ls.dayShadowInds) != 6 {
-		t.Fatalf("expected 4 daylight shadow verts & 6 indices, got %d / %d",
+	// Rounded daylight shadow should also be emitted with soft root (A=0) -> umbra (A>0) -> tip (A=0).
+	if len(ls.dayShadowVerts) != 24 || len(ls.dayShadowInds) != 96 {
+		t.Fatalf("expected 24 rounded daylight shadow verts & 96 indices, got %d / %d",
 			len(ls.dayShadowVerts), len(ls.dayShadowInds))
 	}
-	if ls.dayShadowVerts[0].ColorA <= 0 || ls.dayShadowVerts[2].ColorA != 0 {
-		t.Fatalf("expected daylight shadow to fade from >0 to 0, got start=%v end=%v",
-			ls.dayShadowVerts[0].ColorA, ls.dayShadowVerts[2].ColorA)
+	if ls.dayShadowVerts[0].ColorA != 0 || ls.dayShadowVerts[5].ColorA <= 0 || ls.dayShadowVerts[15].ColorA != 0 {
+		t.Fatalf("expected daylight shadow to ramp 0 -> >0 -> 0, got root=%v umbra=%v tip=%v",
+			ls.dayShadowVerts[0].ColorA, ls.dayShadowVerts[5].ColorA, ls.dayShadowVerts[15].ColorA)
 	}
 
 	// 2. Spotlight cone culling: aim spotlight to the LEFT (-X), occluder is to the RIGHT (+X) -> 0 shadows!
@@ -259,8 +276,8 @@ func TestLightingIgnoreEntity(t *testing.T) {
 	}
 
 	ls.buildLightShadows(V(100, 100), &flashlight, V(1, 0), math.Pi/6, &lm, true, 1.0)
-	if len(ls.shadowVerts) != 6 || len(ls.dayShadowVerts) != 4 {
-		t.Fatalf("expected only treeEnt to cast shadows (6 shadow / 4 day verts), got %d / %d",
+	if len(ls.shadowVerts) != 17 || len(ls.dayShadowVerts) != 24 {
+		t.Fatalf("expected only treeEnt to cast shadows (17 shadow / 24 day verts), got %d / %d",
 			len(ls.shadowVerts), len(ls.dayShadowVerts))
 	}
 	// Verify all emitted shadow rim verts come from treeEnt (X > 220), NOT playerEnt (X ~ 125).
@@ -284,8 +301,8 @@ func TestLightingIgnoreEntity(t *testing.T) {
 	// 3. Regular campfire light WITHOUT IgnoreEntity still receives shadows from playerEnt!
 	campfire := NewPointLight2D(260, color.RGBA{R: 255, G: 180, B: 90, A: 255})
 	ls.buildLightShadows(V(60, 100), &campfire, V(1, 0), math.Pi, &lm, false, 0.0)
-	if len(ls.shadowVerts) != 6 || len(ls.shadowInds) != 12 {
-		t.Fatalf("expected campfire to receive shadows from playerEnt (6 verts / 12 inds), got %d / %d",
+	if len(ls.shadowVerts) != 17 || len(ls.shadowInds) != 60 {
+		t.Fatalf("expected campfire to receive shadows from playerEnt (17 verts / 60 inds), got %d / %d",
 			len(ls.shadowVerts), len(ls.shadowInds))
 	}
 
@@ -363,50 +380,59 @@ func TestLightingOccluderChainContinuousShadows(t *testing.T) {
 	ls.buildLightShadows(V(260, 290), &flashlight, V(0, -1), math.Pi/4.0, &lm, true, 1.0)
 
 	numSegs := len(snakePts) - 1
-	minSegVerts := numSegs * 4
-	if len(ls.shadowVerts) < minSegVerts+12 { // spine quads + at least head & tail caps (6 verts each)
-		t.Fatalf("expected at least %d chain shadow verts (spine + caps), got %d", minSegVerts+12, len(ls.shadowVerts))
+	const segVerts = 6 // 2 soft root + 2 umbra + 2 extruded tip verts per infinite spine segment
+	minSegVerts := numSegs * segVerts
+	if len(ls.shadowVerts) < minSegVerts+34 { // spine quads + at least head & tail rounded caps (17 verts each)
+		t.Fatalf("expected at least %d chain shadow verts (spine + rounded caps), got %d", minSegVerts+34, len(ls.shadowVerts))
 	}
 
 	// Verify ZERO-GAP continuity between every consecutive spine segment quad:
-	// quad k's end edge (v1, v2) must match quad k+1's start edge (v0, v3) exactly!
+	// quad k's end edge (v1=bSoft, v2=bUmbra, v4=eB) must match quad k+1's start edge (v0=aSoft, v3=aUmbra, v5=eA) exactly!
 	for k := 0; k < numSegs-1; k++ {
-		qA := ls.shadowVerts[k*4 : k*4+4]
-		qB := ls.shadowVerts[(k+1)*4 : (k+1)*4+4]
+		qA := ls.shadowVerts[k*segVerts : (k+1)*segVerts]
+		qB := ls.shadowVerts[(k+1)*segVerts : (k+2)*segVerts]
 		if qA[1].DstX != qB[0].DstX || qA[1].DstY != qB[0].DstY {
-			t.Fatalf("gap at chain joint %d near edge: seg%d.v1=(%v,%v) != seg%d.v0=(%v,%v)",
+			t.Fatalf("gap at chain joint %d soft root edge: seg%d.v1=(%v,%v) != seg%d.v0=(%v,%v)",
 				k+1, k, qA[1].DstX, qA[1].DstY, k+1, qB[0].DstX, qB[0].DstY)
 		}
 		if qA[2].DstX != qB[3].DstX || qA[2].DstY != qB[3].DstY {
-			t.Fatalf("gap at chain joint %d far edge: seg%d.v2=(%v,%v) != seg%d.v3=(%v,%v)",
+			t.Fatalf("gap at chain joint %d umbra edge: seg%d.v2=(%v,%v) != seg%d.v3=(%v,%v)",
 				k+1, k, qA[2].DstX, qA[2].DstY, k+1, qB[3].DstX, qB[3].DstY)
 		}
-		// Start rim must be pushed behind the lit front ridge (Y < snakePts[k].Y since light is below at Y=290).
+		if qA[4].DstX != qB[5].DstX || qA[4].DstY != qB[5].DstY {
+			t.Fatalf("gap at chain joint %d far edge: seg%d.v4=(%v,%v) != seg%d.v5=(%v,%v)",
+				k+1, k, qA[4].DstX, qA[4].DstY, k+1, qB[5].DstX, qB[5].DstY)
+		}
+		// Soft root edge must fade from alpha 0 into full umbra behind the lit front ridge (Y < snakePts[k].Y).
+		if qA[0].ColorA != 0 || qA[3].ColorA <= 0.9 {
+			t.Fatalf("expected feathered chain root ramp 0 -> op at node %d, got soft=%v umbra=%v",
+				k, qA[0].ColorA, qA[3].ColorA)
+		}
 		if float64(qA[0].DstY) >= snakePts[k].Y {
 			t.Fatalf("expected self-shadow padding behind front ridge at node %d (Y < %v), got %v",
 				k, snakePts[k].Y, qA[0].DstY)
 		}
 	}
 
-	// Verify penumbra vertices (ColorA == 0) exist on the emitted head/tail caps.
+	// Verify penumbra & soft root vertices (ColorA == 0) exist on the emitted head/tail rounded caps.
 	zeroAlphaCount := 0
 	for _, v := range ls.shadowVerts[minSegVerts:] {
 		if v.ColorA == 0 {
 			zeroAlphaCount++
 		}
 	}
-	if zeroAlphaCount < 4 {
-		t.Fatalf("expected at least 4 soft penumbra tip vertices (head+tail), got %d", zeroAlphaCount)
+	if zeroAlphaCount < 14 {
+		t.Fatalf("expected at least 14 soft root & penumbra vertices (head+tail caps), got %d", zeroAlphaCount)
 	}
 
-	// Verify daylight directional shadow strip was emitted and fades smoothly to alpha 0.
-	if len(ls.dayShadowVerts) < numSegs*4 || len(ls.dayShadowInds) < numSegs*6 {
-		t.Fatalf("expected continuous daylight shadow strip (>=%d verts), got %d verts / %d inds",
-			numSegs*4, len(ls.dayShadowVerts), len(ls.dayShadowInds))
+	// Verify daylight directional shadow strip was emitted with soft root (0 -> >0 -> 0).
+	if len(ls.dayShadowVerts) < numSegs*8 || len(ls.dayShadowInds) < numSegs*18 {
+		t.Fatalf("expected continuous feathered daylight shadow strip (>=%d verts), got %d verts / %d inds",
+			numSegs*8, len(ls.dayShadowVerts), len(ls.dayShadowInds))
 	}
-	if ls.dayShadowVerts[0].ColorA <= 0 || ls.dayShadowVerts[2].ColorA != 0 {
-		t.Fatalf("expected daylight chain shadow fade from >0 to 0, got start=%v end=%v",
-			ls.dayShadowVerts[0].ColorA, ls.dayShadowVerts[2].ColorA)
+	if ls.dayShadowVerts[0].ColorA != 0 || ls.dayShadowVerts[3].ColorA <= 0 || ls.dayShadowVerts[6].ColorA != 0 {
+		t.Fatalf("expected daylight chain shadow ramp 0 -> >0 -> 0, got root=%v umbra=%v end=%v",
+			ls.dayShadowVerts[0].ColorA, ls.dayShadowVerts[3].ColorA, ls.dayShadowVerts[6].ColorA)
 	}
 
 	// 2. Verify local-space OccluderChain (ChainWorldSpace=false) applies TransformComponent.Position + Offset.
@@ -631,5 +657,166 @@ func BenchmarkLightingChainShadowBuild(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		ls.buildLightShadows(lightPos, &light, spotDir, math.Pi, &lm, true, 0.8)
+	}
+}
+
+func TestLightingPerCanopySilhouetteOcclusion(t *testing.T) {
+	w := teishoku.NewWorld(32)
+	tm := NewTextureManager()
+	texID := tm.Add(ebiten.NewImage(80, 100))
+	teishoku.AddResource(w.Resources(), tm)
+
+	ls := NewLightingSystem()
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	occBuilder := teishoku.NewBuilder3[TransformComponent, SpriteComponent, LightOccluderComponent](w)
+
+	// 1. Oak tree whose canopy covers the player when player stands at (200, 200) (oak baseY=240 > 200).
+	oakT := NewTransformComponent()
+	oakT.Position = Point{X: 200, Y: 240}
+	oakT.Offset = Point{X: 40, Y: 96}
+	oakEnt := occBuilder.NewEntityWith(
+		oakT,
+		NewSpriteComponent(texID, 80, 100),
+		NewCircleOccluder(9.0, WithOccluderCanopy(true)),
+	)
+
+	// 2. Palm tree 120px off to the side in open air (baseY=240 > 200, NOT covering player -> must stay lit!).
+	palmT := NewTransformComponent()
+	palmT.Position = Point{X: 340, Y: 240}
+	palmT.Offset = Point{X: 40, Y: 96}
+	occBuilder.NewEntityWith(
+		palmT,
+		NewSpriteComponent(texID, 80, 100),
+		NewCircleOccluder(9.0, WithOccluderCanopy(true)),
+	)
+
+	// 3. Low boulder right in front of the player (CanopyOccluder=false -> must NEVER carve!).
+	rockT := NewTransformComponent()
+	rockT.Position = Point{X: 200, Y: 220}
+	rockT.Offset = Point{X: 20, Y: 28}
+	occBuilder.NewEntityWith(
+		rockT,
+		NewSpriteComponent(texID, 40, 32),
+		NewCircleOccluder(10.0),
+	)
+
+	ls.collectOccluders(nil)
+
+	// Case A: Player behind oak tree (200, 200) -> ONLY oak tree is carved at full alpha 1.0.
+	if !ls.collectHidingCanopies(V(200, 200), V(200, 195)) {
+		t.Fatal("expected oak canopy covering player at (200,200) to be detected")
+	}
+	if len(ls.hidingCanopies) != 1 || ls.hidingCanopies[0].entity != oakEnt || ls.hidingCanopies[0].alpha < 0.99 {
+		t.Fatalf("expected only oakEnt with alpha=1.0, got %+v", ls.hidingCanopies)
+	}
+
+	// Case B: Player steps south in front of oak tree (200, 250) -> baseY(240) <= 250 -> ZERO carving.
+	if ls.collectHidingCanopies(V(200, 250), V(200, 245)) {
+		t.Fatalf("expected no hiding canopies when player is south of oak tree, got %+v", ls.hidingCanopies)
+	}
+
+	// Case C: Player in open air aiming at distant palm (200, 200 -> moved west to 120, 200) -> ZERO carving.
+	if ls.collectHidingCanopies(V(120, 200), V(130, 195)) {
+		t.Fatalf("expected open-air trees not covering player to remain fully lit, got %+v", ls.hidingCanopies)
+	}
+
+	// Case D: Player stepping out across the 18px border (oak right edge is x=240; player at x=249) -> smooth partial fade.
+	if !ls.collectHidingCanopies(V(249, 200), V(249, 195)) {
+		t.Fatal("expected smooth partial carve within 18px fade margin of oak canopy")
+	}
+	if a := ls.hidingCanopies[0].alpha; a <= 0.1 || a >= 0.9 {
+		t.Fatalf("expected intermediate smoothstep alpha at 9px outside edge, got %.3f", a)
+	}
+}
+
+func sampleMeshAlphaAt(verts []ebiten.Vertex, inds []uint16, px, py float64) float64 {
+	// Evaluates exact barycentric Gouraud-interpolated alpha at (px, py) across non-overlapping shadow triangles.
+	best := 0.0
+	for i := 0; i+2 < len(inds); i += 3 {
+		v0, v1, v2 := verts[inds[i]], verts[inds[i+1]], verts[inds[i+2]]
+		x0, y0 := float64(v0.DstX), float64(v0.DstY)
+		x1, y1 := float64(v1.DstX), float64(v1.DstY)
+		x2, y2 := float64(v2.DstX), float64(v2.DstY)
+		denom := (y1-y2)*(x0-x2) + (x2-x1)*(y0-y2)
+		if math.Abs(denom) < 1e-9 {
+			continue
+		}
+		w0 := ((y1-y2)*(px-x2) + (x2-x1)*(py-y2)) / denom
+		w1 := ((y2-y0)*(px-x2) + (x0-x2)*(py-y2)) / denom
+		w2 := 1.0 - w0 - w1
+		if w0 >= -1e-6 && w1 >= -1e-6 && w2 >= -1e-6 {
+			a := w0*float64(v0.ColorA) + w1*float64(v1.ColorA) + w2*float64(v2.ColorA)
+			if a > best {
+				best = a
+			}
+		}
+	}
+	return best
+}
+
+func TestLightingCircleShadowExactSymmetry(t *testing.T) {
+	lm := lightmapTransform{
+		va: 1, vd: 1,
+		scaleX: 1, scaleY: 1,
+		radiusScale: 1,
+		lw:          640,
+		lh:          360,
+	}
+
+	light := NewPointLight2D(360, color.RGBA{R: 255, G: 220, B: 160, A: 255},
+		WithLightDaylightVisible(0.7),
+		WithLightDaylightShadowStrength(0.5),
+	)
+	lightPos := V(100, 180)
+	spotDir := V(1, 0)
+
+	cases := []struct {
+		name      string
+		shadowLen float64
+	}{
+		{name: "FiniteShadow", shadowLen: 140},
+		{name: "InfiniteShadow", shadowLen: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ls := NewLightingSystem()
+			tr := TransformComponent{Position: Point{X: 200, Y: 180}, Scale: Point{X: 1, Y: 1}}
+			occ := NewCircleOccluder(12.0,
+				WithOccluderOpacity(0.90),
+				WithOccluderSelfShadowPadding(0.14),
+				WithOccluderShadowLength(tc.shadowLen),
+				WithOccluderShadowSoftness(2.0),
+			)
+			ls.occludersBuf = ls.occludersBuf[:0]
+			ls.appendCollectedOccluder(teishoku.Entity{}, &tr, &occ)
+			ls.buildLightShadows(lightPos, &light, spotDir, math.Pi, &lm, true, 0.8)
+
+			nonZeroPenumbra := 0
+			for _, x := range []float64{192, 200, 215, 240, 275, 310} {
+				for _, dy := range []float64{4, 10, 16, 22, 30, 40} {
+					aPos := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, x, 180+dy)
+					aNeg := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, x, 180-dy)
+					if math.Abs(aPos-aNeg) > 1e-4 {
+						t.Fatalf("shadow asymmetric at x=%.0f dy=%.0f: +dy=%.5f vs -dy=%.5f", x, dy, aPos, aNeg)
+					}
+					if x >= 275 && dy >= 22 && aPos > 0.02 {
+						nonZeroPenumbra++
+					}
+					if len(ls.dayShadowInds) > 0 {
+						dPos := sampleMeshAlphaAt(ls.dayShadowVerts, ls.dayShadowInds, x, 180+dy)
+						dNeg := sampleMeshAlphaAt(ls.dayShadowVerts, ls.dayShadowInds, x, 180-dy)
+						if math.Abs(dPos-dNeg) > 1e-4 {
+							t.Fatalf("daylight shadow asymmetric at x=%.0f dy=%.0f: +dy=%.5f vs -dy=%.5f", x, dy, dPos, dNeg)
+						}
+					}
+				}
+			}
+			if nonZeroPenumbra == 0 {
+				t.Fatalf("expected non-zero outer penumbra samples on both wings")
+			}
+		})
 	}
 }

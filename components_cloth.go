@@ -79,6 +79,9 @@ type ClothComponent struct {
 	ShadeStrength float64
 	// WindPhase offsets the traveling wave phase so multiple cloths do not wave identically.
 	WindPhase float64
+	// IgnoreGlobalWind prevents WindSystem AutoSync from overwriting this cloth's local wind vector
+	// (useful for character-attached garments whose wind is transformed into rotated local space).
+	IgnoreGlobalWind bool
 	// ExternalForces holds optional per-cloth radial force sources in local sprite coordinates.
 	ExternalForces []ForceSource
 
@@ -171,6 +174,13 @@ func WithClothShading(strength float64) ClothOption {
 func WithClothPhase(phase float64) ClothOption {
 	return func(c *ClothComponent) {
 		c.WindPhase = phase
+	}
+}
+
+// WithClothIgnoreGlobalWind opts this cloth out of WindSystem AutoSync wind overrides.
+func WithClothIgnoreGlobalWind(ignore bool) ClothOption {
+	return func(c *ClothComponent) {
+		c.IgnoreGlobalWind = ignore
 	}
 }
 
