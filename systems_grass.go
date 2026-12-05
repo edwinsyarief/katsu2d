@@ -16,9 +16,11 @@ var (
 
 const (
 	maxGrassVisibleLights    = 16
-	maxGrassVisibleOccluders = 64
+	maxGrassVisibleOccluders = 96
 	grassTipGlowFraction     = 0.52
 )
+
+var grassShadowQuadIndices = [6]uint16{0, 1, 2, 0, 2, 3}
 
 func grassLODStride(cam *ActiveCamera) uint32 {
 	if cam == nil || !cam.HasCamera || cam.Zoom <= 0 {
@@ -70,9 +72,12 @@ type grassLightFrameData struct {
 type grassOccluderFrameData struct {
 	entity       teishoku.Entity
 	cx, cy       float64
+	x2, y2       float64
 	radius       float64
+	r2           float64
 	opacity      float64
 	shadowLength float64
+	isSegment    bool
 }
 
 type grassDayNightFrameData struct {
@@ -107,11 +112,21 @@ type GrassControllerSystem struct {
 	grassOccBuf        []grassOccluderFrameData
 	affectedBuf        []teishoku.Entity
 	touchedGrassBuf    []teishoku.Entity
+	shadowVerts        [4]ebiten.Vertex
 	elapsed            float64
 	lastGrassCount     int
 	lightsCollected    bool
 	tipLightsCollected bool
+	lodDisabled        bool
 	initialized        bool
+}
+
+// SetLODEnabled enables or disables zoom-based grass stride culling (default true).
+// Passing false keeps 100% of visible grass blades, shadows, and occluders rendered at every zoom level.
+func (s *GrassControllerSystem) SetLODEnabled(enabled bool) {
+	if s != nil {
+		s.lodDisabled = !enabled
+	}
 }
 
 // NewGrassControllerSystem creates a new GrassControllerSystem.
@@ -194,7 +209,10 @@ func (s *GrassControllerSystem) Update(w *teishoku.World, dt float64) {
 
 	cam := s.camHandle.Get()
 	hasCamCull := cam != nil && cam.HasCamera
-	lodStride := grassLODStride(cam)
+	lodStride := uint32(1)
+	if !s.lodDisabled {
+		lodStride = grassLODStride(cam)
+	}
 	var camCullRect Rectangle
 	var camCenter Vector
 	if hasCamCull {
@@ -207,8 +225,8 @@ func (s *GrassControllerSystem) Update(w *teishoku.World, dt float64) {
 	}
 
 	s.collectVisibleLights(hasCamCull, camCullRect, camCenter)
-	if len(s.lightsBuf) > 0 && (!hasCamCull || cam.Zoom >= 0.52) {
-		s.collectVisibleCircleOccluders(hasCamCull, camCullRect)
+	if len(s.lightsBuf) > 0 && (s.lodDisabled || !hasCamCull || cam.Zoom >= 0.52) {
+		s.collectVisibleOccluders(hasCamCull, camCullRect)
 	} else {
 		s.grassOccBuf = s.grassOccBuf[:0]
 	}
@@ -357,22 +375,25 @@ func (s *GrassControllerSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 		return
 	}
 
-	tex := contactShadowTexture()
-	if tex == nil {
+	fallbackTex := contactShadowTexture()
+	if fallbackTex == nil {
 		clear(s.controllersBuf)
 		s.controllersBuf = s.controllersBuf[:0]
 		s.lightsCollected = false
 		return
 	}
-	tb := tex.Bounds()
-	srcMinX := float32(tb.Min.X)
-	srcMinY := float32(tb.Min.Y)
-	srcMaxX := float32(tb.Max.X)
-	srcMaxY := float32(tb.Max.Y)
+	tb := fallbackTex.Bounds()
+	fbSrcMinX := float32(tb.Min.X)
+	fbSrcMinY := float32(tb.Min.Y)
+	fbSrcMaxX := float32(tb.Max.X)
+	fbSrcMaxY := float32(tb.Max.Y)
 
 	cam := s.camHandle.Get()
 	hasCamCull := cam != nil && cam.HasCamera
-	lodStride := grassLODStride(cam)
+	lodStride := uint32(1)
+	if !s.lodDisabled {
+		lodStride = grassLODStride(cam)
+	}
 	var camCullRect Rectangle
 	var camCenter Vector
 	if hasCamCull {
@@ -436,6 +457,22 @@ func (s *GrassControllerSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 		hasRenderArea := !controller.RenderArea.IsEmpty()
 		renderArea := controller.RenderArea
 
+		tm := controller.Tm
+		if tm == nil {
+			tm = s.tmHandle.Get()
+			if tm == nil {
+				if res, _ := teishoku.GetResource[TextureManager](w.Resources()); res != nil {
+					s.tmHandle = teishoku.UseResource[TextureManager](w.Resources())
+					tm = res
+				}
+			}
+		}
+
+		daylightFactor := 0.0
+		if dn.active {
+			daylightFactor = dn.daylight
+		}
+
 		if !multiCtrl {
 			chunks := s.grassFilter.Chunks()
 			for chunks.Next() {
@@ -454,9 +491,10 @@ func (s *GrassControllerSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 						continue
 					}
 					drawGrassBladeShadow(
-						rdr, tex, srcMinX, srcMinY, srcMaxX, srcMaxY,
+						rdr, tm, &s.shadowVerts,
+						fallbackTex, fbSrcMinX, fbSrcMinY, fbSrcMaxX, fbSrcMaxY,
 						tr, &sprites[i], &grasses[i],
-						scaleX, scaleY, ctrlOpacity, baseAlpha,
+						scaleX, scaleY, ctrlOpacity, baseAlpha, daylightFactor,
 						baseTintR, baseTintG, baseTintB, baseCol,
 						sunAngle, sunLen, s.lightsBuf,
 					)
@@ -484,9 +522,10 @@ func (s *GrassControllerSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 						continue
 					}
 					drawGrassBladeShadow(
-						rdr, tex, srcMinX, srcMinY, srcMaxX, srcMaxY,
+						rdr, tm, &s.shadowVerts,
+						fallbackTex, fbSrcMinX, fbSrcMinY, fbSrcMaxX, fbSrcMaxY,
 						tr, sp, g,
-						scaleX, scaleY, ctrlOpacity, baseAlpha,
+						scaleX, scaleY, ctrlOpacity, baseAlpha, daylightFactor,
 						baseTintR, baseTintG, baseTintB, baseCol,
 						sunAngle, sunLen, s.lightsBuf,
 					)
@@ -558,7 +597,10 @@ func (s *GrassControllerSystem) DrawTipGlow(w *teishoku.World, rdr *BatchRendere
 
 	cam := s.camHandle.Get()
 	hasCamCull := cam != nil && cam.HasCamera
-	lodStride := grassLODStride(cam)
+	lodStride := uint32(1)
+	if !s.lodDisabled {
+		lodStride = grassLODStride(cam)
+	}
 	var camCullRect Rectangle
 	var camCenter Vector
 	if hasCamCull {
@@ -582,7 +624,7 @@ func (s *GrassControllerSystem) DrawTipGlow(w *teishoku.World, rdr *BatchRendere
 		return
 	}
 
-	s.collectVisibleCircleOccluders(hasCamCull, camCullRect)
+	s.collectVisibleOccluders(hasCamCull, camCullRect)
 	dn := s.resolveSunAndDayNight()
 
 	multiCtrl := len(s.controllersBuf) > 1
@@ -669,7 +711,7 @@ func (s *GrassControllerSystem) DrawTipGlow(w *teishoku.World, rdr *BatchRendere
 	s.controllersBuf = s.controllersBuf[:0]
 }
 
-func (s *GrassControllerSystem) collectVisibleCircleOccluders(hasCamCull bool, camCullRect Rectangle) {
+func (s *GrassControllerSystem) collectVisibleOccluders(hasCamCull bool, camCullRect Rectangle) {
 	s.grassOccBuf = s.grassOccBuf[:0]
 	if s.occluderFilter == nil || len(s.lightsBuf) == 0 {
 		return
@@ -700,6 +742,7 @@ func (s *GrassControllerSystem) collectVisibleCircleOccluders(hasCamCull bool, c
 		return
 	}
 
+	const occPad = 256.0
 	chunks := s.occluderFilter.Chunks()
 	for chunks.Next() {
 		entities := chunks.Entities()
@@ -709,7 +752,7 @@ func (s *GrassControllerSystem) collectVisibleCircleOccluders(hasCamCull bool, c
 				return
 			}
 			occ := &occluders[i]
-			if !occ.Enabled || occ.Opacity <= 0.005 || occ.Shape != OccluderCircle {
+			if !occ.Enabled || occ.Opacity <= 0.005 {
 				continue
 			}
 			tr := &transforms[i]
@@ -724,32 +767,216 @@ func (s *GrassControllerSystem) collectVisibleCircleOccluders(hasCamCull bool, c
 					sy = 1
 				}
 			}
-			effR := occ.Radius * math.Max(math.Abs(sx), math.Abs(sy))
-			if effR <= 0.5 {
-				continue
-			}
-			cx := tr.Position.X + occ.Offset.X
-			cy := tr.Position.Y + occ.Offset.Y
-			if cx+effR < lMinX || cx-effR > lMaxX || cy+effR < lMinY || cy-effR > lMaxY {
-				continue
-			}
-			if hasCamCull {
-				const occPad = 256.0
-				if cx+effR+occPad < camCullRect.Min.X || cx-effR-occPad > camCullRect.Max.X ||
-					cy+effR+occPad < camCullRect.Min.Y || cy-effR-occPad > camCullRect.Max.Y {
+			opacity := Clamp(occ.Opacity, 0.0, 1.0)
+			shadowLen := math.Max(0.0, occ.ShadowLength)
+
+			switch occ.Shape {
+			case OccluderCircle:
+				effR := occ.Radius * math.Max(math.Abs(sx), math.Abs(sy))
+				if effR <= 0.5 {
 					continue
 				}
+				cx := tr.Position.X + occ.Offset.X
+				cy := tr.Position.Y + occ.Offset.Y
+				if cx+effR < lMinX || cx-effR > lMaxX || cy+effR < lMinY || cy-effR > lMaxY {
+					continue
+				}
+				if hasCamCull {
+					if cx+effR+occPad < camCullRect.Min.X || cx-effR-occPad > camCullRect.Max.X ||
+						cy+effR+occPad < camCullRect.Min.Y || cy-effR-occPad > camCullRect.Max.Y {
+						continue
+					}
+				}
+				s.grassOccBuf = append(s.grassOccBuf, grassOccluderFrameData{
+					entity:       entities[i],
+					cx:           cx,
+					cy:           cy,
+					radius:       effR,
+					opacity:      opacity,
+					shadowLength: shadowLen,
+				})
+
+			case OccluderPolygon:
+				n := len(occ.Vertices)
+				if n < 2 {
+					continue
+				}
+				baseX := tr.Position.X + occ.Offset.X
+				baseY := tr.Position.Y + occ.Offset.Y
+				var sinR, cosR float64
+				hasRot := tr.Rotation != 0
+				if hasRot {
+					sinR, cosR = math.Sincos(tr.Rotation)
+				}
+				var sumX, sumY float64
+				for j := 0; j < n; j++ {
+					lx := occ.Vertices[j].X * sx
+					ly := occ.Vertices[j].Y * sy
+					if hasRot {
+						sumX += baseX + lx*cosR - ly*sinR
+						sumY += baseY + lx*sinR + ly*cosR
+					} else {
+						sumX += baseX + lx
+						sumY += baseY + ly
+					}
+				}
+				invN := 1.0 / float64(n)
+				cx := sumX * invN
+				cy := sumY * invN
+				maxDistSq := 0.0
+				for j := 0; j < n; j++ {
+					lx := occ.Vertices[j].X * sx
+					ly := occ.Vertices[j].Y * sy
+					var wx, wy float64
+					if hasRot {
+						wx = baseX + lx*cosR - ly*sinR
+						wy = baseY + lx*sinR + ly*cosR
+					} else {
+						wx = baseX + lx
+						wy = baseY + ly
+					}
+					dx := wx - cx
+					dy := wy - cy
+					if d2 := dx*dx + dy*dy; d2 > maxDistSq {
+						maxDistSq = d2
+					}
+				}
+				effR := math.Sqrt(maxDistSq)
+				if effR <= 0.5 {
+					continue
+				}
+				if cx+effR < lMinX || cx-effR > lMaxX || cy+effR < lMinY || cy-effR > lMaxY {
+					continue
+				}
+				if hasCamCull {
+					if cx+effR+occPad < camCullRect.Min.X || cx-effR-occPad > camCullRect.Max.X ||
+						cy+effR+occPad < camCullRect.Min.Y || cy-effR-occPad > camCullRect.Max.Y {
+						continue
+					}
+				}
+				s.grassOccBuf = append(s.grassOccBuf, grassOccluderFrameData{
+					entity:       entities[i],
+					cx:           cx,
+					cy:           cy,
+					radius:       effR,
+					opacity:      opacity,
+					shadowLength: shadowLen,
+				})
+
+			case OccluderChain:
+				n := len(occ.ChainPoints)
+				if n == 0 {
+					continue
+				}
+				rScale := 1.0
+				if !occ.ChainWorldSpace {
+					rScale = math.Max(math.Abs(sx), math.Abs(sy))
+				}
+				var sinR, cosR float64
+				hasRot := !occ.ChainWorldSpace && tr.Rotation != 0
+				if hasRot {
+					sinR, cosR = math.Sincos(tr.Rotation)
+				}
+				baseX := occ.Offset.X
+				baseY := occ.Offset.Y
+				if !occ.ChainWorldSpace {
+					baseX += tr.Position.X
+					baseY += tr.Position.Y
+				}
+				defaultR := math.Max(0.0, occ.Radius)
+				radiiCount := len(occ.ChainRadii)
+
+				p0x, p0y, p0r := resolveGrassChainPoint(occ.ChainPoints[0], 0, occ.ChainRadii, radiiCount, defaultR, rScale, occ.ChainWorldSpace, baseX, baseY, sx, sy, hasRot, sinR, cosR)
+				if n == 1 {
+					if p0r <= 0.5 {
+						continue
+					}
+					if p0x+p0r < lMinX || p0x-p0r > lMaxX || p0y+p0r < lMinY || p0y-p0r > lMaxY {
+						continue
+					}
+					if hasCamCull {
+						if p0x+p0r+occPad < camCullRect.Min.X || p0x-p0r-occPad > camCullRect.Max.X ||
+							p0y+p0r+occPad < camCullRect.Min.Y || p0y-p0r-occPad > camCullRect.Max.Y {
+							continue
+						}
+					}
+					s.grassOccBuf = append(s.grassOccBuf, grassOccluderFrameData{
+						entity:       entities[i],
+						cx:           p0x,
+						cy:           p0y,
+						radius:       p0r,
+						opacity:      opacity,
+						shadowLength: shadowLen,
+					})
+					continue
+				}
+
+				for k := 0; k < n-1; k++ {
+					if len(s.grassOccBuf) >= maxGrassVisibleOccluders {
+						return
+					}
+					p1x, p1y, p1r := resolveGrassChainPoint(occ.ChainPoints[k+1], k+1, occ.ChainRadii, radiiCount, defaultR, rScale, occ.ChainWorldSpace, baseX, baseY, sx, sy, hasRot, sinR, cosR)
+					if p0r > 0.5 || p1r > 0.5 {
+						sMinX := math.Min(p0x-p0r, p1x-p1r)
+						sMaxX := math.Max(p0x+p0r, p1x+p1r)
+						sMinY := math.Min(p0y-p0r, p1y-p1r)
+						sMaxY := math.Max(p0y+p0r, p1y+p1r)
+						inLight := sMaxX >= lMinX && sMinX <= lMaxX && sMaxY >= lMinY && sMinY <= lMaxY
+						inCam := !hasCamCull || (sMaxX+occPad >= camCullRect.Min.X && sMinX-occPad <= camCullRect.Max.X &&
+							sMaxY+occPad >= camCullRect.Min.Y && sMinY-occPad <= camCullRect.Max.Y)
+						if inLight && inCam {
+							s.grassOccBuf = append(s.grassOccBuf, grassOccluderFrameData{
+								entity:       entities[i],
+								cx:           p0x,
+								cy:           p0y,
+								x2:           p1x,
+								y2:           p1y,
+								radius:       p0r,
+								r2:           p1r,
+								opacity:      opacity,
+								shadowLength: shadowLen,
+								isSegment:    true,
+							})
+						}
+					}
+					p0x, p0y, p0r = p1x, p1y, p1r
+				}
 			}
-			s.grassOccBuf = append(s.grassOccBuf, grassOccluderFrameData{
-				entity:       entities[i],
-				cx:           cx,
-				cy:           cy,
-				radius:       effR,
-				opacity:      Clamp(occ.Opacity, 0.0, 1.0),
-				shadowLength: math.Max(0.0, occ.ShadowLength),
-			})
 		}
 	}
+}
+
+func resolveGrassChainPoint(
+	pt Vector,
+	idx int,
+	radii []float64,
+	radiiCount int,
+	defaultR, rScale float64,
+	worldSpace bool,
+	baseX, baseY, sx, sy float64,
+	hasRot bool,
+	sinR, cosR float64,
+) (wx, wy, r float64) {
+	if worldSpace {
+		wx = pt.X + baseX
+		wy = pt.Y + baseY
+	} else {
+		lx := pt.X * sx
+		ly := pt.Y * sy
+		if hasRot {
+			wx = baseX + lx*cosR - ly*sinR
+			wy = baseY + lx*sinR + ly*cosR
+		} else {
+			wx = baseX + lx
+			wy = baseY + ly
+		}
+	}
+	r = defaultR
+	if idx < radiiCount && radii[idx] >= 0 {
+		r = radii[idx]
+	}
+	r *= rScale
+	return wx, wy, r
 }
 
 func grassLightVisibility(bx, by float64, lt *grassLightFrameData, occs []grassOccluderFrameData, swayPhase, edgeJitter float64) float64 {
@@ -773,18 +1000,95 @@ func grassLightVisibility(bx, by float64, lt *grassLightFrameData, occs []grassO
 		if lt.hasIgnoreEntity && occ.entity == lt.ignoreEntity {
 			continue
 		}
-		ox := occ.cx - lt.posX
-		oy := occ.cy - lt.posY
-		proj := ox*ux + oy*uy
-		if proj <= 0 || proj >= bladeDist {
-			continue
+
+		var ocx, ocy, occR, proj, behindDist, perp float64
+		if !occ.isSegment {
+			ox := occ.cx - lt.posX
+			oy := occ.cy - lt.posY
+			proj = ox*ux + oy*uy
+			if proj <= 0 || proj >= bladeDist {
+				continue
+			}
+			behindDist = bladeDist - proj
+			if occ.shadowLength > 0 && behindDist >= occ.shadowLength {
+				continue
+			}
+			perp = math.Abs(ox*uy - oy*ux)
+			ocx, ocy, occR = occ.cx, occ.cy, occ.radius
+		} else {
+			d0x := occ.cx - lt.posX
+			d0y := occ.cy - lt.posY
+			segX := occ.x2 - occ.cx
+			segY := occ.y2 - occ.cy
+
+			proj0 := d0x*ux + d0y*uy
+			segProj := segX*ux + segY*uy
+			sMin, sMax := 0.0, 1.0
+			if math.Abs(segProj) < 1e-9 {
+				if proj0 <= 0 || proj0 >= bladeDist {
+					continue
+				}
+			} else if segProj > 0 {
+				if proj0+segProj <= 0 || proj0 >= bladeDist {
+					continue
+				}
+				if sLow := -proj0 / segProj; sLow > sMin {
+					sMin = sLow
+				}
+				if sHigh := (bladeDist - proj0) / segProj; sHigh < sMax {
+					sMax = sHigh
+				}
+				if sMin >= sMax {
+					continue
+				}
+			} else {
+				if proj0 <= 0 || proj0+segProj >= bladeDist {
+					continue
+				}
+				if sLow := (bladeDist - proj0) / segProj; sLow > sMin {
+					sMin = sLow
+				}
+				if sHigh := -proj0 / segProj; sHigh < sMax {
+					sMax = sHigh
+				}
+				if sMin >= sMax {
+					continue
+				}
+			}
+
+			perp0 := d0x*uy - d0y*ux
+			segPerp := segX*uy - segY*ux
+			var sBest float64
+			if math.Abs(segPerp) > 1e-9 {
+				sBest = Clamp(-perp0/segPerp, sMin, sMax)
+			} else {
+				rMin := occ.radius + sMin*(occ.r2-occ.radius)
+				rMax := occ.radius + sMax*(occ.r2-occ.radius)
+				if rMin >= rMax {
+					sBest = sMin
+				} else {
+					sBest = sMax
+				}
+			}
+
+			proj = proj0 + sBest*segProj
+			if proj <= 0 || proj >= bladeDist {
+				continue
+			}
+			behindDist = bladeDist - proj
+			if occ.shadowLength > 0 && behindDist >= occ.shadowLength {
+				continue
+			}
+			ocx = occ.cx + sBest*segX
+			ocy = occ.cy + sBest*segY
+			occR = occ.radius + sBest*(occ.r2-occ.radius)
+			if occR <= 0.5 {
+				continue
+			}
+			perp = math.Abs(perp0 + sBest*segPerp)
 		}
-		behindDist := bladeDist - proj
-		if occ.shadowLength > 0 && behindDist >= occ.shadowLength {
-			continue
-		}
-		perp := math.Abs(ox*uy - oy*ux)
-		effR := occ.radius * 1.28
+
+		effR := occR * 1.28
 		penMargin := (effR*0.38 + behindDist*0.09) * edgeJitter
 		if perp >= effR+penMargin {
 			continue
@@ -812,8 +1116,8 @@ func grassLightVisibility(bx, by float64, lt *grassLightFrameData, occs []grassO
 
 		// Soft dappled swaying tip shimmer peeking through the outer half of a caster's shadow
 		// (dist > effR * 2.5) so tall wheat tips feel 3D instead of flatly pasted under shadow.
-		obx := bx - occ.cx
-		oby := by - occ.cy
+		obx := bx - ocx
+		oby := by - ocy
 		innerClear := effR * 2.5
 		obDistSq := obx*obx + oby*oby
 		if obDistSq > innerClear*innerClear {
@@ -1104,13 +1408,15 @@ func (s *GrassControllerSystem) resolveSunAndDayNight() grassDayNightFrameData {
 
 func drawGrassBladeShadow(
 	rdr *BatchRenderer,
-	tex *ebiten.Image,
-	srcMinX, srcMinY, srcMaxX, srcMaxY float32,
+	tm *TextureManager,
+	verts *[4]ebiten.Vertex,
+	fallbackTex *ebiten.Image,
+	fbSrcMinX, fbSrcMinY, fbSrcMaxX, fbSrcMaxY float32,
 	tr *TransformComponent,
 	sp *SpriteComponent,
 	g *GrassComponent,
 	scaleX, scaleY float64,
-	ctrlOpacity, baseAlpha float64,
+	ctrlOpacity, baseAlpha, daylightFactor float64,
 	baseTintR, baseTintG, baseTintB float64,
 	baseCol color.RGBA,
 	sunAngle, sunLen float64,
@@ -1120,37 +1426,134 @@ func drawGrassBladeShadow(
 		return
 	}
 
-	sx := math.Abs(tr.Scale.X)
-	if sx == 0 {
-		sx = 1.0
+	rawSX := tr.Scale.X
+	if rawSX == 0 {
+		rawSX = 1.0
 	}
-	sy := math.Abs(tr.Scale.Y)
-	if sy == 0 {
-		sy = 1.0
+	rawSY := tr.Scale.Y
+	if rawSY == 0 {
+		rawSY = 1.0
 	}
-	bladeW := float64(sp.Width) * sx
-	if bladeW <= 0 {
-		bladeW = 12.0 * sx
+	sx := math.Abs(rawSX)
+	sy := math.Abs(rawSY)
+
+	dstW := float64(sp.Width)
+	if dstW <= 0 {
+		dstW = 12.0
 	}
-	bladeH := float64(sp.Height) * sy
-	if bladeH <= 0 {
-		bladeH = bladeW * 1.5
+	dstH := float64(sp.Height)
+	if dstH <= 0 {
+		dstH = 18.0
 	}
+	bladeW := dstW * sx
+	bladeH := dstH * sy
 
 	px, py := tr.Position.X, tr.Position.Y
+	rootCX := px - tr.Origin.X + (dstW*0.5-tr.Offset.X)*rawSX
+	rootCY := py - tr.Origin.Y + (dstH-tr.Offset.Y)*rawSY
 	sway := g.CurrentSway
 	absSway := math.Abs(sway)
 
-	shadowOffX := sunAngle*bladeH*0.18*math.Abs(sunLen) + sway*bladeW*0.16
-	shadowOffY := bladeW*0.06 + sunLen*bladeH*0.04
+	var bladeImg *ebiten.Image
+	if tm != nil && sp.TextureID > 0 {
+		bladeImg = tm.Get(sp.TextureID)
+	}
+
+	if bladeImg == nil {
+		// Fallback when no grass atlas sprite texture is bound: root contact ellipse.
+		shadowOffX := sunAngle*bladeH*0.18*math.Abs(sunLen) + sway*bladeW*0.16
+		shadowOffY := bladeW*0.06 + sunLen*bladeH*0.04
+		alpha := baseAlpha
+		alphaChanged := false
+
+		if len(lights) > 0 {
+			for li := range lights {
+				lt := &lights[li]
+				dx := px - lt.posX
+				dy := py - lt.posY
+				distSq := dx*dx + dy*dy
+				if distSq >= lt.radiusSq {
+					continue
+				}
+				dist := math.Sqrt(distSq)
+				u := 1.0 - dist*lt.invRadius
+				smoothAtt := u * u * (3.0 - 2.0*u)
+
+				coneW := 1.0
+				if lt.isSpot && dist > 1e-4 {
+					invDist := 1.0 / dist
+					cosTheta := (dx*lt.spotDirX + dy*lt.spotDirY) * invDist
+					if cosTheta <= lt.cosOuter {
+						continue
+					}
+					t := Clamp((cosTheta-lt.cosOuter)*lt.invConeSpan, 0.0, 1.0)
+					coneW = t * t * (3.0 - 2.0*t)
+				}
+
+				wgt := smoothAtt * coneW * Clamp(lt.intensity, 0.0, 2.0) * 0.5
+				if wgt > 0.002 {
+					if dist > 1e-4 {
+						invDist := 1.0 / dist
+						push := bladeW * 0.28 * wgt
+						shadowOffX += dx * invDist * push
+						shadowOffY += dy * invDist * push * 0.45
+					}
+					alpha += ctrlOpacity * 0.45 * wgt
+					alphaChanged = true
+				}
+			}
+		}
+
+		if sp.Opacity < 0.999 {
+			alpha *= Clamp(sp.Opacity, 0.0, 1.0)
+			alphaChanged = true
+		}
+		if alpha <= 0.004 {
+			return
+		}
+
+		col := baseCol
+		if alphaChanged {
+			col = PremultiplyRGBA(baseTintR, baseTintG, baseTintB, Clamp(alpha, 0.0, 0.85))
+		}
+
+		w := bladeW * scaleX * (1.0 + absSway*0.35 + math.Abs(sunAngle)*0.18)
+		h := bladeW * scaleY
+
+		rdr.AddQuad(
+			Vector{X: px + shadowOffX, Y: py + shadowOffY},
+			Vector{X: w * 0.5, Y: h * 0.5},
+			Vector{},
+			Vector{X: 1, Y: 1},
+			0,
+			fallbackTex,
+			col,
+			fbSrcMinX, fbSrcMinY, fbSrcMaxX, fbSrcMaxY,
+			w, h,
+		)
+		return
+	}
+
+	swayX := math.Sin(sway) * bladeH * 0.65
+	swayForeshorten := 0.72 + 0.28*math.Cos(sway)
+	sunMag := bladeH * Lerp(0.28, 0.72, Clamp(math.Abs(sunLen)/0.85, 0.0, 1.0)) * swayForeshorten
+	sunProjY := sunMag
+	if sunLen < 0 {
+		sunProjY = -sunMag
+	}
+	sunProjX := sunAngle*sunMag*1.15 + swayX
+
+	projX := sunProjX
+	projY := sunProjY
 	alpha := baseAlpha
 	alphaChanged := false
 
 	if len(lights) > 0 {
+		var domWeight, domDirX, domDirY, totalLight float64
 		for li := range lights {
 			lt := &lights[li]
-			dx := px - lt.posX
-			dy := py - lt.posY
+			dx := rootCX - lt.posX
+			dy := rootCY - lt.posY
 			distSq := dx*dx + dy*dy
 			if distSq >= lt.radiusSq {
 				continue
@@ -1161,27 +1564,46 @@ func drawGrassBladeShadow(
 			smoothAtt := u * u * (3.0 - 2.0*u)
 
 			coneW := 1.0
-			if lt.isSpot {
-				if dist > 1e-4 {
-					invDist := 1.0 / dist
-					cosTheta := (dx*lt.spotDirX + dy*lt.spotDirY) * invDist
-					if cosTheta <= lt.cosOuter {
-						continue
-					}
-					t := Clamp((cosTheta-lt.cosOuter)*lt.invConeSpan, 0.0, 1.0)
-					coneW = t * t * (3.0 - 2.0*t)
+			if lt.isSpot && dist > 1e-4 {
+				invDist := 1.0 / dist
+				cosTheta := (dx*lt.spotDirX + dy*lt.spotDirY) * invDist
+				if cosTheta <= lt.cosOuter {
+					continue
 				}
+				t := Clamp((cosTheta-lt.cosOuter)*lt.invConeSpan, 0.0, 1.0)
+				coneW = t * t * (3.0 - 2.0*t)
 			}
 
-			wgt := smoothAtt * coneW * Clamp(lt.intensity, 0.0, 2.0) * 0.5
-			if wgt > 0.002 {
-				if dist > 1e-4 {
-					invDist := 1.0 / dist
-					push := bladeW * 0.28 * wgt
-					shadowOffX += dx * invDist * push
-					shadowOffY += dy * invDist * push * 0.45
+			effW := smoothAtt * coneW * Clamp(lt.intensity, 0.0, 2.2)
+			if effW > 0.002 {
+				totalLight += effW
+				if effW > domWeight {
+					domWeight = effW
+					if dist > 1e-4 {
+						invDist := 1.0 / dist
+						domDirX = dx * invDist
+						domDirY = dy * invDist
+					} else {
+						domDirX = 0
+						domDirY = 1
+					}
 				}
-				alpha += ctrlOpacity * 0.45 * wgt
+			}
+		}
+
+		if domWeight > 0.008 {
+			lightLen := bladeH * (0.55 + 0.35*Clamp(domWeight, 0.0, 1.0)) * swayForeshorten
+			lightProjX := domDirX*lightLen + swayX
+			lightProjY := domDirY * lightLen * 0.78
+			lightBlend := Clamp(domWeight*(1.0-daylightFactor*0.65), 0.0, 1.0)
+			projX = Lerp(sunProjX, lightProjX, lightBlend)
+			projY = Lerp(sunProjY, lightProjY, lightBlend)
+
+			beamBoost := Clamp(totalLight, 0.0, 1.25)
+			dayDamp := 1.0 - 0.55*daylightFactor
+			boosted := Clamp(alpha+beamBoost*0.42*dayDamp, alpha, 0.56)
+			if boosted > alpha {
+				alpha = boosted
 				alphaChanged = true
 			}
 		}
@@ -1200,20 +1622,68 @@ func drawGrassBladeShadow(
 		col = PremultiplyRGBA(baseTintR, baseTintG, baseTintB, Clamp(alpha, 0.0, 0.85))
 	}
 
-	w := bladeW * scaleX * (1.0 + absSway*0.35 + math.Abs(sunAngle)*0.18)
-	h := bladeW * scaleY
+	srcMinX, srcMinY, srcMaxX, srcMaxY := resolveSpriteSourceBounds(sp, bladeImg)
+	if rawSX < 0 {
+		srcMinX, srcMaxX = srcMaxX, srcMinX
+	}
 
-	rdr.AddQuad(
-		Vector{X: px + shadowOffX, Y: py + shadowOffY},
-		Vector{X: w * 0.5, Y: h * 0.5},
-		Vector{},
-		Vector{X: 1, Y: 1},
-		0,
-		tex,
-		col,
-		srcMinX, srcMinY, srcMaxX, srcMaxY,
-		w, h,
-	)
+	halfW := bladeW * 0.5
+	var perpX, perpY float64
+	projLen := math.Hypot(projX, projY)
+	if projLen > 1e-3 {
+		invProj := 1.0 / projLen
+		ux := projX * invProj
+		uy := projY * invProj
+		perpX = -uy * halfW
+		perpY = ux * halfW * 0.55
+	} else {
+		perpX = halfW
+		projY = bladeH * 0.28
+	}
+
+	bx0 := rootCX - perpX
+	by0 := rootCY - perpY
+	bx1 := rootCX + perpX
+	by1 := rootCY + perpY
+	tx0 := bx0 + projX
+	ty0 := by0 + projY
+	tx1 := bx1 + projX
+	ty1 := by1 + projY
+
+	const inv255 = float32(1.0 / 255.0)
+	baseR := float32(col.R) * inv255
+	baseG := float32(col.G) * inv255
+	baseB := float32(col.B) * inv255
+	baseA := float32(col.A) * inv255
+
+	const tipFade = float32(0.76)
+	tipR := baseR * tipFade
+	tipG := baseG * tipFade
+	tipB := baseB * tipFade
+	tipA := baseA * tipFade
+
+	verts[0] = ebiten.Vertex{
+		DstX: float32(bx0), DstY: float32(by0),
+		SrcX: srcMinX, SrcY: srcMaxY,
+		ColorR: baseR, ColorG: baseG, ColorB: baseB, ColorA: baseA,
+	}
+	verts[1] = ebiten.Vertex{
+		DstX: float32(bx1), DstY: float32(by1),
+		SrcX: srcMaxX, SrcY: srcMaxY,
+		ColorR: baseR, ColorG: baseG, ColorB: baseB, ColorA: baseA,
+	}
+	verts[2] = ebiten.Vertex{
+		DstX: float32(tx1), DstY: float32(ty1),
+		SrcX: srcMaxX, SrcY: srcMinY,
+		ColorR: tipR, ColorG: tipG, ColorB: tipB, ColorA: tipA,
+	}
+	verts[3] = ebiten.Vertex{
+		DstX: float32(tx0), DstY: float32(ty0),
+		SrcX: srcMinX, SrcY: srcMinY,
+		ColorR: tipR, ColorG: tipG, ColorB: tipB, ColorA: tipA,
+	}
+
+	rdr.AddCustomMeshes(verts[:], grassShadowQuadIndices[:], bladeImg)
 }
 
 func (s *GrassControllerSystem) collectActiveGusts(controller *GrassControllerComponent, dt float64) {

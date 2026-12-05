@@ -136,8 +136,12 @@ type AudioManager struct {
 
 // NewAudioManager initializes and returns a new AudioManager.
 func NewAudioManager(sampleRate int) *AudioManager {
+	ctx := audio.CurrentContext()
+	if ctx == nil {
+		ctx = audio.NewContext(sampleRate)
+	}
 	return &AudioManager{
-		audioContext:   audio.NewContext(sampleRate),
+		audioContext:   ctx,
 		trackList:      make(map[TrackID]TrackData),
 		players:        make(map[PlaybackID]*AudioSource),
 		nextPlaybackID: 0,

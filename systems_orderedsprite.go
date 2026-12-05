@@ -53,7 +53,16 @@ type OrderedSpriteSystem struct {
 	entries          []orderEntry
 	lineTrackers     []orderedLineTracker
 	worldVertices    []ebiten.Vertex
+	lodDisabled      bool
 	initialized      bool
+}
+
+// SetLODEnabled enables or disables zoom-based grass stride culling in Update (default true).
+// Passing false keeps 100% of visible orderable grass sprites rendered at every zoom level.
+func (s *OrderedSpriteSystem) SetLODEnabled(enabled bool) {
+	if s != nil {
+		s.lodDisabled = !enabled
+	}
 }
 
 // NewOrderedSpriteSystem creates a new OrderedSpriteSystem.
@@ -109,7 +118,10 @@ func (s *OrderedSpriteSystem) Update(w *teishoku.World, dt float64) {
 		}
 	}
 	useCull := cam != nil && cam.HasCamera
-	grassStride := grassLODStride(cam)
+	grassStride := uint32(1)
+	if !s.lodDisabled {
+		grassStride = grassLODStride(cam)
+	}
 
 	s.entries = s.entries[:0]
 

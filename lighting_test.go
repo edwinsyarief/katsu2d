@@ -1,6 +1,7 @@
 package katsu2d
 
 import (
+	"image"
 	"image/color"
 	"math"
 	"testing"
@@ -819,4 +820,134 @@ func TestLightingCircleShadowExactSymmetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLightingCanopyMaskDrawerAndObjectShadows(t *testing.T) {
+	// 1. Object-pass pushed shadows darken bushes/objects strictly behind an occluder's shadow cone
+	//    while leaving the casting occluder's own front face & base unshadowed.
+	lm := lightmapTransform{
+		va: 1, vd: 1,
+		scaleX: 1, scaleY: 1,
+		radiusScale: 1,
+		lw:          640,
+		lh:          360,
+	}
+	ls := NewLightingSystem()
+	defer ls.Dispose()
+
+	lightPos := V(100, 180)
+	treeX, treeY := 200.0, 180.0
+	treeRadius := 10.0
+	treeTr := TransformComponent{Position: Point{X: treeX, Y: treeY}, Scale: Point{X: 1, Y: 1}}
+	treeOcc := NewCircleOccluder(treeRadius, WithOccluderOpacity(0.90), WithOccluderShadowSoftness(1.5))
+
+	ls.occludersBuf = ls.occludersBuf[:0]
+	ls.appendCollectedOccluder(teishoku.Entity{}, &treeTr, &treeOcc)
+
+	light := NewPointLight2D(360, color.RGBA{R: 255, G: 220, B: 160, A: 255}, WithLightCastShadows(true))
+	ls.buildObjectShadows(lightPos, &light, V(1, 0), math.Pi, &lm)
+	if len(ls.objectShadowInds) == 0 {
+		t.Fatal("expected pushed object shadow geometry for circle occluder")
+	}
+
+	// Front face and trunk center of casting tree must remain completely unshadowed in objectLightmapBuf.
+	if a := sampleMeshAlphaAt(ls.objectShadowVerts, ls.objectShadowInds, treeX-treeRadius, treeY); a > 1e-4 {
+		t.Fatalf("casting occluder front face was self-shadowed: alpha=%.4f", a)
+	}
+	if a := sampleMeshAlphaAt(ls.objectShadowVerts, ls.objectShadowInds, treeX, treeY); a > 1e-4 {
+		t.Fatalf("casting occluder center was self-shadowed: alpha=%.4f", a)
+	}
+
+	// A bush standing 35px behind the tree center (past treeRadius*1.05 + 10 = 20.5) must receive full shadow.
+	bushAlpha := sampleMeshAlphaAt(ls.objectShadowVerts, ls.objectShadowInds, treeX+35, treeY)
+	if bushAlpha < 0.80 {
+		t.Fatalf("expected object behind tree shadow cone to darken in objectLightmapBuf, got alpha=%.4f", bushAlpha)
+	}
+
+	// Verify 0 heap allocations in buildObjectShadows after warmup.
+	allocs := testing.AllocsPerRun(20, func() {
+		ls.buildObjectShadows(lightPos, &light, V(1, 0), math.Pi, &lm)
+	})
+	if allocs > 0 {
+		t.Fatalf("expected 0 allocs in buildObjectShadows, got %.1f", allocs)
+	}
+
+	// 2. CanopyMaskDrawer runs for YSorted lights (even with 0 LightOccluderComponent entities),
+	//    skips non-YSorted lights, passes live TextureManager + ViewBounds + valid camGeoM, and clears cleanly.
+	w := teishoku.NewWorld(32)
+	tm := NewTextureManager()
+	teishoku.AddResource(w.Resources(), tm)
+	viewBounds := NewRectangle(40, 20, 520, 290)
+	teishoku.AddResource(w.Resources(), &ActiveCamera{
+		HasCamera:  true,
+		ViewBounds: viewBounds,
+	})
+
+	lsWorld := NewLightingSystem(WithLightingDownsample(0.5))
+	lsWorld.Initialize(w)
+	defer lsWorld.Dispose()
+
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	// Non-YSorted light (must NOT invoke canopy drawer)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 160, Y: 140}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(120, color.RGBA{R: 255, G: 200, B: 120, A: 255}, WithLightCastShadows(false)),
+	)
+	// YSorted light (MUST invoke canopy drawer even with zero occluders)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 280, Y: 160}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(140, color.RGBA{R: 255, G: 220, B: 160, A: 255},
+			WithLightCastShadows(false),
+			WithLightYSorted(true),
+		),
+	)
+
+	var calls int
+	var gotPos Vector
+	var gotRadius float64
+	var gotTM *TextureManager
+	var gotBounds Rectangle
+	var gotTarget *ebiten.Image
+	lsWorld.AddCanopyMaskDrawer(func(
+		_ *teishoku.World,
+		target *ebiten.Image,
+		camGeoM ebiten.GeoM,
+		gotMgr *TextureManager,
+		pos Vector,
+		rad float64,
+		vb Rectangle,
+	) bool {
+		calls++
+		gotTarget = target
+		gotTM = gotMgr
+		gotPos = pos
+		gotRadius = rad
+		gotBounds = vb
+		_ = camGeoM
+		return true
+	})
+
+	cam := GetActiveCamera(w)
+	var viewM Matrix
+	viewM.Translate(-40, -20)
+	lsWorld.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+
+	if calls != 1 {
+		t.Fatalf("expected CanopyMaskDrawer to be called once (only for YSorted light), got %d", calls)
+	}
+	if gotTarget == nil || gotTM != tm || gotPos != V(280, 160) || math.Abs(gotRadius-140) > 1e-6 || gotBounds != viewBounds {
+		t.Fatalf("unexpected CanopyMaskDrawer args: target=%v tmMatch=%v pos=%+v rad=%.1f vb=%+v",
+			gotTarget != nil, gotTM == tm, gotPos, gotRadius, gotBounds)
+	}
+
+	lsWorld.ClearCanopyMaskDrawers()
+	calls = 0
+	lsWorld.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if calls != 0 {
+		t.Fatalf("expected 0 CanopyMaskDrawer calls after ClearCanopyMaskDrawers, got %d", calls)
+	}
+}
+
+func screenRect480x270() image.Rectangle {
+	return image.Rect(0, 0, 480, 270)
 }

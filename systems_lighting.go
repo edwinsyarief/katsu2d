@@ -62,6 +62,20 @@ func getLight2DShader() *ebiten.Shader {
 // LightingOption configures a LightingSystem.
 type LightingOption func(*LightingSystem)
 
+// CanopyMaskDrawer carves dynamic foreground tree/foliage canopies (typically
+// using ebiten.BlendDestinationOut) directly out of target (the clipped
+// per-light buffer mapped from world space by camGeoM) for YSorted lights
+// before they accumulate into objectLightmapBuf. Returns true if any mask was drawn.
+type CanopyMaskDrawer func(
+	w *teishoku.World,
+	target *ebiten.Image,
+	camGeoM ebiten.GeoM,
+	tm *TextureManager,
+	lightPos Vector,
+	lightRadius float64,
+	viewBounds Rectangle,
+) bool
+
 // WithLightingAmbient sets the initial ambient light color (default full daylight white).
 func WithLightingAmbient(col color.RGBA) LightingOption {
 	return func(s *LightingSystem) {
@@ -168,17 +182,17 @@ type LightingSystem struct {
 	camHandle      teishoku.ResourceHandle[ActiveCamera]
 	ambientHandle  teishoku.ResourceHandle[AmbientLight]
 
-	ambientColor       color.RGBA
-	hasDaylightFactor  bool
-	daylightFactor     float64
-	ambientFlashBoost  float64
-	ambientFlashColor  color.RGBA
-	downsample         float64
-	syncAmbient        bool
-	bloomStrength      float64
-	maxVisibleLights   int
-	enabled            bool
-	elapsed            float64
+	ambientColor      color.RGBA
+	hasDaylightFactor bool
+	daylightFactor    float64
+	ambientFlashBoost float64
+	ambientFlashColor color.RGBA
+	downsample        float64
+	syncAmbient       bool
+	bloomStrength     float64
+	maxVisibleLights  int
+	enabled           bool
+	elapsed           float64
 
 	// Offscreen GPU buffers (downsampled to lw x lh, except objectBuf at sw x sh).
 	lightmapBuf       *ebiten.Image
@@ -201,11 +215,14 @@ type LightingSystem struct {
 	occludersBuf       []collectedOccluder
 	hasCanopyOccluders bool
 	hidingCanopies     []hidingCanopyEntry
+	canopyMaskDrawers  []CanopyMaskDrawer
 	polyVertsBuf       []Vector
 	chainVertsBuf      []Vector
 	chainRadiiBuf      []float64
 	shadowVerts        []ebiten.Vertex
 	shadowInds         []uint16
+	objectShadowVerts  []ebiten.Vertex
+	objectShadowInds   []uint16
 	dayShadowVerts     []ebiten.Vertex
 	dayShadowInds      []uint16
 
@@ -242,24 +259,26 @@ func NewLightingSystem(opts ...LightingOption) *LightingSystem {
 		bloomStrength:     defaultLightingBloomStrength,
 		maxVisibleLights:  defaultLightingMaxVisibleLights,
 		enabled:           true,
-		occludersBuf:     make([]collectedOccluder, 0, 128),
-		polyVertsBuf:     make([]Vector, 0, 512),
-		chainVertsBuf:    make([]Vector, 0, 256),
-		chainRadiiBuf:    make([]float64, 0, 256),
-		shadowVerts:      make([]ebiten.Vertex, 0, 1024),
-		shadowInds:       make([]uint16, 0, 1536),
-		dayShadowVerts:   make([]ebiten.Vertex, 0, 512),
-		dayShadowInds:    make([]uint16, 0, 768),
-		lightQuadInds:    [6]uint16{0, 1, 2, 0, 2, 3},
-		uLightPos:        make([]float32, 2),
-		uLightRadius:     make([]float32, 1),
-		uLightColor:      make([]float32, 3),
-		uIntensity:       make([]float32, 1),
-		uFalloff:         make([]float32, 1),
-		uIsSpot:          make([]float32, 1),
-		uSpotDir:         make([]float32, 2),
-		uCosHalfCone:     make([]float32, 1),
-		uCosInnerCone:    make([]float32, 1),
+		occludersBuf:      make([]collectedOccluder, 0, 128),
+		polyVertsBuf:      make([]Vector, 0, 512),
+		chainVertsBuf:     make([]Vector, 0, 256),
+		chainRadiiBuf:     make([]float64, 0, 256),
+		shadowVerts:       make([]ebiten.Vertex, 0, 1024),
+		shadowInds:        make([]uint16, 0, 1536),
+		objectShadowVerts: make([]ebiten.Vertex, 0, 512),
+		objectShadowInds:  make([]uint16, 0, 768),
+		dayShadowVerts:    make([]ebiten.Vertex, 0, 512),
+		dayShadowInds:     make([]uint16, 0, 768),
+		lightQuadInds:     [6]uint16{0, 1, 2, 0, 2, 3},
+		uLightPos:         make([]float32, 2),
+		uLightRadius:      make([]float32, 1),
+		uLightColor:       make([]float32, 3),
+		uIntensity:        make([]float32, 1),
+		uFalloff:          make([]float32, 1),
+		uIsSpot:           make([]float32, 1),
+		uSpotDir:          make([]float32, 2),
+		uCosHalfCone:      make([]float32, 1),
+		uCosInnerCone:     make([]float32, 1),
 	}
 
 	s.lightShaderOpts.Uniforms = map[string]any{
@@ -340,6 +359,24 @@ func (s *LightingSystem) ObjectPass() DrawSystem {
 	}
 	s.objectPass.sys = s
 	return &s.objectPass
+}
+
+// AddCanopyMaskDrawer registers a custom canopy occlusion drawer invoked on
+// YSorted lights during split-layer rendering so multi-part or procedural
+// canopies standing in front of a light can carve shadows out of objectLightmapBuf.
+func (s *LightingSystem) AddCanopyMaskDrawer(fn CanopyMaskDrawer) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.canopyMaskDrawers = append(s.canopyMaskDrawers, fn)
+}
+
+// ClearCanopyMaskDrawers removes all registered CanopyMaskDrawer callbacks.
+func (s *LightingSystem) ClearCanopyMaskDrawers() {
+	if s == nil {
+		return
+	}
+	s.canopyMaskDrawers = s.canopyMaskDrawers[:0]
 }
 
 // SetAmbientColor overrides the base ambient light color.
@@ -919,6 +956,279 @@ func (s *LightingSystem) buildLightShadows(
 			s.appendChainShadows(occ, lightPos, lightRadius, extrudeLen, lm, isSpot, spotDir, cosOuterCone, cosInnerCone, buildDaylight, dayBaseStrength)
 		}
 	}
+}
+
+// buildObjectShadows populates s.objectShadowVerts/s.objectShadowInds with shadow volumes
+// pushed strictly behind each occluder's back face (e.g. radius*1.05 + 10.0 along the light ray)
+// so casting trees/boulders stay warmly illuminated on their front faces while bushes, rocks,
+// and creatures behind them darken cleanly inside objectLightmapBuf. Zero heap allocations.
+func (s *LightingSystem) buildObjectShadows(
+	lightPos Vector,
+	light *Light2DComponent,
+	spotDir Vector,
+	halfCone float64,
+	lm *lightmapTransform,
+) {
+	s.objectShadowVerts = s.objectShadowVerts[:0]
+	s.objectShadowInds = s.objectShadowInds[:0]
+
+	lightRadius := light.Radius
+	if lightRadius <= 0.5 || len(s.occludersBuf) == 0 {
+		return
+	}
+
+	isSpot := light.Kind == Light2DSpot && halfCone < math.Pi-0.01
+	cosOuterCone := math.Cos(halfCone)
+	innerHalf := halfCone * (1.0 - Clamp(light.SoftEdge, 0.0, 0.98))
+	cosInnerCone := math.Cos(innerHalf)
+	if cosInnerCone < cosOuterCone+0.001 {
+		cosInnerCone = cosOuterCone + 0.001
+	}
+
+	for i := range s.occludersBuf {
+		if len(s.objectShadowVerts)+28 > maxLightingShadowVerts {
+			break
+		}
+		occ := &s.occludersBuf[i]
+		if light.HasIgnoreEntity && occ.entity == light.IgnoreEntity {
+			continue
+		}
+		dx := occ.cx - lightPos.X
+		dy := occ.cy - lightPos.Y
+		maxReach := lightRadius + occ.radius
+		if math.Abs(dx) >= maxReach || math.Abs(dy) >= maxReach {
+			continue
+		}
+		distSq := dx*dx + dy*dy
+		if distSq >= maxReach*maxReach {
+			continue
+		}
+		dist := math.Sqrt(distSq)
+
+		if isSpot && dist > occ.radius {
+			angR := math.Asin(Clamp(occ.radius/dist, 0.0, 1.0))
+			maxAng := halfCone + angR + 0.12
+			if maxAng < math.Pi {
+				cosCenter := (dx*spotDir.X + dy*spotDir.Y) / dist
+				if cosCenter < math.Cos(maxAng) {
+					continue
+				}
+			}
+		}
+
+		extrudeLen := math.Max(lightRadius*1.45, dist+occ.radius+lightRadius*0.5)
+		soft := resolveOccluderSoftness(occ.shadowSoftness)
+
+		switch occ.shape {
+		case OccluderCircle:
+			r := occ.radius
+			if r <= 0.5 || dist <= r*0.5 || dist <= 1e-4 {
+				continue
+			}
+			invDist := 1.0 / dist
+			ux, uy := dx*invDist, dy*invDist
+			px, py := -uy, ux
+			a := Vector{X: occ.cx + px*r, Y: occ.cy + py*r}
+			b := Vector{X: occ.cx - px*r, Y: occ.cy - py*r}
+			push := r*1.05 + 10.0
+			dPlane := dist + push
+			feather := Clamp(3.5*soft, 2.0, 7.5)
+			rAx, rAy := normalize2D(a.X-lightPos.X, a.Y-lightPos.Y)
+			rBx, rBy := normalize2D(b.X-lightPos.X, b.Y-lightPos.Y)
+			dotA := math.Max(0.25, rAx*ux+rAy*uy)
+			dotB := math.Max(0.25, rBx*ux+rBy*uy)
+			dPushA := dPlane / dotA
+			dPushB := dPlane / dotB
+			dA := math.Hypot(a.X-lightPos.X, a.Y-lightPos.Y)
+			dB := math.Hypot(b.X-lightPos.X, b.Y-lightPos.Y)
+			s.appendPushedObjectEdgeShadow(
+				a, b, rAx, rAy, rBx, rBy,
+				dPushA-dA, dPushB-dB, feather,
+				occ.opacity, occ.shadowLength, circlePenumbraRadians*soft,
+				extrudeLen, lm, isSpot, spotDir, cosOuterCone, cosInnerCone,
+			)
+
+		case OccluderPolygon:
+			n := occ.polyCount
+			if n < 2 {
+				continue
+			}
+			verts := s.polyVertsBuf[occ.polyStart : occ.polyStart+n]
+			feather := Clamp(2.2*soft, 1.5, 6.5)
+			const polyPush = 10.0
+			for j := 0; j < n; j++ {
+				if len(s.objectShadowVerts)+14 > maxLightingShadowVerts {
+					break
+				}
+				a := verts[j]
+				b := verts[(j+1)%n]
+				if !polygonEdgeBackFacing(a, b, occ.area2, lightPos) {
+					continue
+				}
+				rAx, rAy := normalize2D(a.X-lightPos.X, a.Y-lightPos.Y)
+				rBx, rBy := normalize2D(b.X-lightPos.X, b.Y-lightPos.Y)
+				s.appendPushedObjectEdgeShadow(
+					a, b, rAx, rAy, rBx, rBy,
+					polyPush, polyPush, feather,
+					occ.opacity, occ.shadowLength, polygonPenumbraRadians*soft,
+					extrudeLen, lm, isSpot, spotDir, cosOuterCone, cosInnerCone,
+				)
+			}
+
+		case OccluderChain:
+			n := occ.chainCount
+			if n < 2 {
+				continue
+			}
+			pts := s.chainVertsBuf[occ.chainStart : occ.chainStart+n]
+			radii := s.chainRadiiBuf[occ.chainStart : occ.chainStart+n]
+			feather := Clamp(3.0*soft, 2.0, 7.0)
+			for k := 0; k < n-1; k++ {
+				if len(s.objectShadowVerts)+14 > maxLightingShadowVerts {
+					break
+				}
+				a := pts[k]
+				b := pts[k+1]
+				dAx, dAy := a.X-lightPos.X, a.Y-lightPos.Y
+				dBx, dBy := b.X-lightPos.X, b.Y-lightPos.Y
+				distA := math.Hypot(dAx, dAy)
+				distB := math.Hypot(dBx, dBy)
+				if distA <= 1e-4 || distB <= 1e-4 {
+					continue
+				}
+				if distA > lightRadius+radii[k] && distB > lightRadius+radii[k+1] {
+					continue
+				}
+				rAx, rAy := dAx/distA, dAy/distA
+				rBx, rBy := dBx/distB, dBy/distB
+				s.appendPushedObjectEdgeShadow(
+					a, b, rAx, rAy, rBx, rBy,
+					radii[k]*1.05+10.0, radii[k+1]*1.05+10.0, feather,
+					occ.opacity, occ.shadowLength, chainPenumbraRadians*soft,
+					extrudeLen, lm, isSpot, spotDir, cosOuterCone, cosInnerCone,
+				)
+			}
+		}
+	}
+}
+
+func (s *LightingSystem) appendPushedObjectEdgeShadow(
+	a, b Vector,
+	rAx, rAy, rBx, rBy float64,
+	pushA, pushB, feather, opacity, shadowLength, penAng, extrudeLen float64,
+	lm *lightmapTransform,
+	isSpot bool,
+	spotDir Vector,
+	cosOuterCone, cosInnerCone float64,
+) {
+	if len(s.objectShadowVerts)+12 > maxLightingShadowVerts {
+		return
+	}
+	if pushA < 0 {
+		pushA = 0
+	}
+	if pushB < 0 {
+		pushB = 0
+	}
+	finiteShadow := shadowLength > 0
+	if finiteShadow && shadowLength <= math.Max(pushA, pushB)+feather+1.0 {
+		return
+	}
+
+	// Ensure spotlight clipping doesn't carve wildly outside spotlights.
+	if isSpot {
+		cosA := rAx*spotDir.X + rAy*spotDir.Y
+		cosB := rBx*spotDir.X + rBy*spotDir.Y
+		minCos := cosOuterCone - 0.15
+		if cosA < minCos && cosB < minCos {
+			return
+		}
+	}
+	_ = cosInnerCone
+
+	aSoftX := a.X + rAx*pushA
+	aSoftY := a.Y + rAy*pushA
+	bSoftX := b.X + rBx*pushB
+	bSoftY := b.Y + rBy*pushB
+
+	aInX := aSoftX + rAx*feather
+	aInY := aSoftY + rAy*feather
+	bInX := bSoftX + rBx*feather
+	bInY := bSoftY + rBy*feather
+
+	// Determine ray lengths relative to aSoft / bSoft.
+	lenA := extrudeLen
+	lenB := extrudeLen
+	if finiteShadow {
+		lenA = math.Min(extrudeLen, math.Max(2.0, shadowLength-pushA))
+		lenB = math.Min(extrudeLen, math.Max(2.0, shadowLength-pushB))
+	} else {
+		lenA = math.Max(feather+2.0, extrudeLen)
+		lenB = math.Max(feather+2.0, extrudeLen)
+	}
+	if lenA <= feather+1.0 {
+		lenA = feather + 1.0
+	}
+	if lenB <= feather+1.0 {
+		lenB = feather + 1.0
+	}
+
+	eAx := aSoftX + rAx*lenA
+	eAy := aSoftY + rAy*lenA
+	eBx := bSoftX + rBx*lenB
+	eBy := bSoftY + rBy*lenB
+
+	// Outward penumbra ray rotation: rotate rA away from edge midpoint and rB away from midpoint.
+	edgeCross := (b.X-a.X)*(rAy) - (b.Y-a.Y)*(rAx)
+	sinP, cosP := math.Sincos(penAng)
+	var pAxr, pAyr, pBxr, pByr float64
+	if edgeCross >= 0 {
+		pAxr, pAyr = rAx*cosP-rAy*sinP, rAx*sinP+rAy*cosP
+		pBxr, pByr = rBx*cosP+rBy*sinP, -rBx*sinP+rBy*cosP
+	} else {
+		pAxr, pAyr = rAx*cosP+rAy*sinP, -rAx*sinP+rAy*cosP
+		pBxr, pByr = rBx*cosP-rBy*sinP, rBx*sinP+rBy*cosP
+	}
+	pAx := aSoftX + pAxr*lenA
+	pAy := aSoftY + pAyr*lenA
+	pBx := bSoftX + pBxr*lenB
+	pBy := bSoftY + pByr*lenB
+
+	vasx, vasy := lm.worldToLightmap(aSoftX, aSoftY)
+	vbsx, vbsy := lm.worldToLightmap(bSoftX, bSoftY)
+	vax, vay := lm.worldToLightmap(aInX, aInY)
+	vbx, vby := lm.worldToLightmap(bInX, bInY)
+	vebx, veby := lm.worldToLightmap(eBx, eBy)
+	veax, veay := lm.worldToLightmap(eAx, eAy)
+	vpax, vpay := lm.worldToLightmap(pAx, pAy)
+	vpbx, vpby := lm.worldToLightmap(pBx, pBy)
+
+	op := float32(opacity)
+	opEnd := op
+	if finiteShadow {
+		opEnd = 0
+	}
+	base := uint16(len(s.objectShadowVerts))
+	s.objectShadowVerts = append(s.objectShadowVerts,
+		ebiten.Vertex{DstX: vasx, DstY: vasy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},     // 0: aSoft
+		ebiten.Vertex{DstX: vbsx, DstY: vbsy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},     // 1: bSoft
+		ebiten.Vertex{DstX: vbx, DstY: vby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},      // 2: bIn
+		ebiten.Vertex{DstX: vax, DstY: vay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},      // 3: aIn
+		ebiten.Vertex{DstX: vebx, DstY: veby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: opEnd}, // 4: eB
+		ebiten.Vertex{DstX: veax, DstY: veay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: opEnd}, // 5: eA
+		ebiten.Vertex{DstX: vpax, DstY: vpay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},     // 6: pA
+		ebiten.Vertex{DstX: vpbx, DstY: vpby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},     // 7: pB
+	)
+	s.objectShadowInds = append(s.objectShadowInds,
+		base, base+1, base+2,
+		base, base+2, base+3,
+		base+3, base+2, base+4,
+		base+3, base+4, base+5,
+		base, base+3, base+6,
+		base+3, base+5, base+6,
+		base+1, base+7, base+2,
+		base+2, base+7, base+4,
+	)
 }
 
 // appendCircleShadow emits a zero-allocation, non-overlapping rounded shadow volume for a circular
@@ -2096,9 +2406,14 @@ func (s *LightingSystem) renderLightmaps(
 			addWeight := float32(math.Max(nightBloom, dayBeam))
 
 			hasCarvedShadows := false
+			hasObjectShadows := false
 			if l.CastShadows && len(s.occludersBuf) > 0 && lmRadius >= 4.0 {
 				s.buildLightShadows(lightPos, l, spotDir, halfCone, &lm, wantDaylightShadow, daylightFactor)
 				hasCarvedShadows = len(s.shadowInds) > 0
+				if buildObjectLightmap {
+					s.buildObjectShadows(lightPos, l, spotDir, halfCone, &lm)
+					hasObjectShadows = len(s.objectShadowInds) > 0
+				}
 				if wantDaylightShadow && len(s.dayShadowInds) > 0 {
 					s.daylightShadowBuf = ensureOffscreenImage(s.daylightShadowBuf, lw, lh)
 					if !hasDaylightShadows {
@@ -2110,6 +2425,8 @@ func (s *LightingSystem) renderLightmaps(
 			}
 
 			hasHidingCanopy := buildObjectLightmap && l.YSorted && s.collectHidingCanopies(Vector(t.Position), lightPos)
+			hasCanopyDrawers := buildObjectLightmap && l.YSorted && len(s.canopyMaskDrawers) > 0
+			needCustomObjCarve := buildObjectLightmap && (hasHidingCanopy || hasCanopyDrawers || hasObjectShadows)
 
 			if !hasCarvedShadows {
 				// Zero-copy direct-draw fast path for unshadowed lights (fireflies, distant lights, open campfires):
@@ -2118,7 +2435,7 @@ func (s *LightingSystem) renderLightmaps(
 				s.lightShaderOpts.Blend = ebiten.BlendLighter
 				s.lightmapBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
 				if buildObjectLightmap {
-					if !hasHidingCanopy {
+					if !needCustomObjCarve {
 						s.objectLightmapBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
 					} else {
 						clipRect := image.Rect(int(rx0), int(ry0), int(rx1), int(ry1))
@@ -2126,7 +2443,15 @@ func (s *LightingSystem) renderLightmaps(
 						subLight.Clear()
 						s.lightShaderOpts.Blend = ebiten.BlendCopy
 						s.singleLightBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
-						s.carveHidingCanopies(&lm)
+						if hasObjectShadows {
+							s.singleLightBuf.DrawTriangles(s.objectShadowVerts, s.objectShadowInds, whiteDot, &s.shadowDrawOpts)
+						}
+						if hasHidingCanopy {
+							s.carveHidingCanopies(&lm)
+						}
+						if hasCanopyDrawers {
+							s.runCanopyMaskDrawers(w, subLight, &lm, cam, lightPos, l.Radius)
+						}
 						s.imgOpts.GeoM.Reset()
 						s.imgOpts.GeoM.Translate(float64(clipRect.Min.X), float64(clipRect.Min.Y))
 						s.imgOpts.ColorScale.Reset()
@@ -2158,11 +2483,9 @@ func (s *LightingSystem) renderLightmaps(
 			s.lightShaderOpts.Blend = ebiten.BlendCopy
 			s.singleLightBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
 
-			// 2. When running split-layer lighting, accumulate unshadowed light onto
-			// objectLightmapBuf BEFORE carving dynamic 2D shadows out of singleLightBuf
-			// (unless a foreground tree canopy is physically hiding this YSorted light,
-			// in which case we carve only those 1-2 hiding tree silhouettes below).
-			if buildObjectLightmap && !hasHidingCanopy {
+			// 2. When running split-layer lighting and no object shadows or foreground canopy masks apply,
+			// accumulate unshadowed light onto objectLightmapBuf BEFORE carving dynamic 2D ground shadows.
+			if buildObjectLightmap && !needCustomObjCarve {
 				s.imgOpts.GeoM.Reset()
 				s.imgOpts.GeoM.Translate(float64(clipRect.Min.X), float64(clipRect.Min.Y))
 				s.imgOpts.ColorScale.Reset()
@@ -2197,14 +2520,20 @@ func (s *LightingSystem) renderLightmaps(
 				s.additiveBuf.DrawImage(subLight, &s.imgOpts)
 			}
 
-			// 6. Per-canopy silhouette occlusion for YSorted lights: only runs when the light emitter
-			// is actually behind 1-2 foreground CanopyOccluder sprites (e.g. player behind an oak tree).
-			// Re-draws the tight clipped light quad, erases ONLY those hiding tree silhouettes, and adds
-			// to objectLightmapBuf — zero regressions on open-air trees, ground flora, or creatures!
-			if buildObjectLightmap && hasHidingCanopy {
+			// 6. Object-pass shadows (pushed behind each caster so occluders stay front-lit while
+			// bushes/objects behind them darken) and per-canopy silhouette occlusion for YSorted lights.
+			if needCustomObjCarve {
 				s.lightShaderOpts.Blend = ebiten.BlendCopy
 				s.singleLightBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
-				s.carveHidingCanopies(&lm)
+				if hasObjectShadows {
+					s.singleLightBuf.DrawTriangles(s.objectShadowVerts, s.objectShadowInds, whiteDot, &s.shadowDrawOpts)
+				}
+				if hasHidingCanopy {
+					s.carveHidingCanopies(&lm)
+				}
+				if hasCanopyDrawers {
+					s.runCanopyMaskDrawers(w, subLight, &lm, cam, lightPos, l.Radius)
+				}
 				s.imgOpts.GeoM.Reset()
 				s.imgOpts.GeoM.Translate(float64(clipRect.Min.X), float64(clipRect.Min.Y))
 				s.imgOpts.ColorScale.Reset()
@@ -2411,6 +2740,52 @@ func (s *LightingSystem) collectHidingCanopies(lightEntityPos, lightPos Vector) 
 	return len(s.hidingCanopies) > 0
 }
 
+func computeLightmapGeoM(lm *lightmapTransform) ebiten.GeoM {
+	var lmGeoM ebiten.GeoM
+	lmGeoM.SetElement(0, 0, lm.va*lm.scaleX)
+	lmGeoM.SetElement(0, 1, lm.vb*lm.scaleX)
+	lmGeoM.SetElement(0, 2, (lm.vtx-lm.minX)*lm.scaleX)
+	lmGeoM.SetElement(1, 0, lm.vc*lm.scaleY)
+	lmGeoM.SetElement(1, 1, lm.vd*lm.scaleY)
+	lmGeoM.SetElement(1, 2, (lm.vty-lm.minY)*lm.scaleY)
+	return lmGeoM
+}
+
+func (s *LightingSystem) runCanopyMaskDrawers(
+	w *teishoku.World,
+	target *ebiten.Image,
+	lm *lightmapTransform,
+	cam *ActiveCamera,
+	lightPos Vector,
+	lightRadius float64,
+) {
+	if len(s.canopyMaskDrawers) == 0 || target == nil {
+		return
+	}
+	var viewBounds Rectangle
+	if cam != nil && cam.HasCamera {
+		viewBounds = cam.ViewBounds
+	} else {
+		viewBounds = Rectangle{
+			Min: V(lightPos.X-lightRadius, lightPos.Y-lightRadius),
+			Max: V(lightPos.X+lightRadius, lightPos.Y+lightRadius),
+		}
+	}
+	tm := s.tmHandle.Get()
+	if tm == nil && w != nil {
+		if res, _ := teishoku.GetResource[TextureManager](w.Resources()); res != nil {
+			s.tmHandle = teishoku.UseResource[TextureManager](w.Resources())
+			tm = res
+		}
+	}
+	camGeoM := computeLightmapGeoM(lm)
+	for _, fn := range s.canopyMaskDrawers {
+		if fn != nil {
+			fn(w, target, camGeoM, tm, lightPos, lightRadius, viewBounds)
+		}
+	}
+}
+
 // carveHidingCanopies erases the exact sprite silhouettes of s.hidingCanopies from s.singleLightBuf
 // using BlendDestinationOut so canopies covering a YSorted light emitter stay cleanly unlit.
 func (s *LightingSystem) carveHidingCanopies(lm *lightmapTransform) {
@@ -2422,13 +2797,7 @@ func (s *LightingSystem) carveHidingCanopies(lm *lightmapTransform) {
 		return
 	}
 
-	var lmGeoM ebiten.GeoM
-	lmGeoM.SetElement(0, 0, lm.va*lm.scaleX)
-	lmGeoM.SetElement(0, 1, lm.vb*lm.scaleX)
-	lmGeoM.SetElement(0, 2, (lm.vtx-lm.minX)*lm.scaleX)
-	lmGeoM.SetElement(1, 0, lm.vc*lm.scaleY)
-	lmGeoM.SetElement(1, 1, lm.vd*lm.scaleY)
-	lmGeoM.SetElement(1, 2, (lm.vty-lm.minY)*lm.scaleY)
+	lmGeoM := computeLightmapGeoM(lm)
 
 	s.canopyCarveOpts.Blend = ebiten.BlendDestinationOut
 	s.canopyCarveOpts.Filter = ebiten.FilterLinear

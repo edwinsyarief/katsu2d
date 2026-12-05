@@ -32,6 +32,7 @@ type ShadowComponent struct {
 	Elevation      float64
 	Color          color.RGBA
 	Opacity        float64
+	BottomTrim     float64
 	FadeOut        bool
 	FadeAlpha      float64
 	PreserveColor  bool
@@ -39,10 +40,25 @@ type ShadowComponent struct {
 	Enabled        bool
 }
 
+// ShadowComponentOption configures a ShadowComponent during construction.
+type ShadowComponentOption func(*ShadowComponent)
+
+// WithShadowBottomTrim trims empty transparent bottom padding pixels from the base of a projected shadow
+// so the shadow base anchors tightly against the visible bottom pixels (e.g. boots or rock bases).
+func WithShadowBottomTrim(px float64) ShadowComponentOption {
+	return func(s *ShadowComponent) {
+		if px > 0 {
+			s.BottomTrim = px
+		} else {
+			s.BottomTrim = 0
+		}
+	}
+}
+
 // NewProjectedShadow creates a directional projected cast shadow with black tint,
 // opacity 0.4, tip fade-out enabled, and global light inheritance enabled.
-func NewProjectedShadow(angle, length float64) ShadowComponent {
-	return ShadowComponent{
+func NewProjectedShadow(angle, length float64, opts ...ShadowComponentOption) ShadowComponent {
+	s := ShadowComponent{
 		Type:           ShadowTypeProjected,
 		Angle:          angle,
 		Length:         length,
@@ -54,11 +70,17 @@ func NewProjectedShadow(angle, length float64) ShadowComponent {
 		UseGlobalLight: true,
 		Enabled:        true,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&s)
+		}
+	}
+	return s
 }
 
 // NewDropShadow creates an offset silhouette drop shadow with black tint and opacity 0.4.
-func NewDropShadow(offset Vector) ShadowComponent {
-	return ShadowComponent{
+func NewDropShadow(offset Vector, opts ...ShadowComponentOption) ShadowComponent {
+	s := ShadowComponent{
 		Type:    ShadowTypeDrop,
 		Offset:  offset,
 		Scale:   Vector{X: 1, Y: 1},
@@ -66,11 +88,17 @@ func NewDropShadow(offset Vector) ShadowComponent {
 		Opacity: 0.4,
 		Enabled: true,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&s)
+		}
+	}
+	return s
 }
 
 // NewContactShadow creates a soft elliptical contact shadow with black tint and opacity 0.45.
-func NewContactShadow(radiusX, radiusY float64) ShadowComponent {
-	return ShadowComponent{
+func NewContactShadow(radiusX, radiusY float64, opts ...ShadowComponentOption) ShadowComponent {
+	s := ShadowComponent{
 		Type:    ShadowTypeContact,
 		Scale:   Vector{X: 1, Y: 1},
 		RadiusX: radiusX,
@@ -79,11 +107,17 @@ func NewContactShadow(radiusX, radiusY float64) ShadowComponent {
 		Opacity: 0.45,
 		Enabled: true,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&s)
+		}
+	}
+	return s
 }
 
 // NewReflectionShadow creates a color-preserving vertical reflection anchored at the caster base.
-func NewReflectionShadow(length float64) ShadowComponent {
-	return ShadowComponent{
+func NewReflectionShadow(length float64, opts ...ShadowComponentOption) ShadowComponent {
+	s := ShadowComponent{
 		Type:          ShadowTypeProjected,
 		Angle:         0,
 		Length:        length,
@@ -95,6 +129,12 @@ func NewReflectionShadow(length float64) ShadowComponent {
 		PreserveColor: true,
 		Enabled:       true,
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&s)
+		}
+	}
+	return s
 }
 
 // ShadowLightComponent defines an optional global directional light source

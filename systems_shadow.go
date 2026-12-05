@@ -19,6 +19,32 @@ var (
 
 	contactShadowOnce sync.Once
 	contactShadowImg  *ebiten.Image
+
+	shadowMaskBlend = ebiten.Blend{
+		BlendFactorSourceRGB:        ebiten.BlendFactorOne,
+		BlendFactorDestinationRGB:   ebiten.BlendFactorOne,
+		BlendOperationRGB:           ebiten.BlendOperationMax,
+		BlendFactorSourceAlpha:      ebiten.BlendFactorOne,
+		BlendFactorDestinationAlpha: ebiten.BlendFactorOne,
+		BlendOperationAlpha:         ebiten.BlendOperationMax,
+	}
+)
+
+// ShadowMaskBlend returns the non-accumulating Max blend mode used inside ShadowRenderSystem's
+// composited offscreen shadow mask so overlapping shadows and fading tips never double-darken.
+func ShadowMaskBlend() ebiten.Blend {
+	return shadowMaskBlend
+}
+
+// ShadowMaskDrawer appends custom shadow mask geometry directly into ShadowRenderSystem's
+// composited offscreen mask BatchRenderer (with ActiveCamera ViewMatrix already active).
+type ShadowMaskDrawer func(
+	w *teishoku.World,
+	batch *BatchRenderer,
+	tm *TextureManager,
+	cam *ActiveCamera,
+	light ShadowLightComponent,
+	hasLight bool,
 )
 
 const (
@@ -198,7 +224,33 @@ type ShadowRenderSystem struct {
 	cachedRadius    float32
 	cachedRadiusAny any
 
+	maskDrawers []ShadowMaskDrawer
+	lodDisabled bool
 	initialized bool
+}
+
+// AddMaskDrawer registers a custom drawer invoked during ShadowRenderSystem's composited
+// shadow mask pass before Gaussian blur and final screen compositing.
+func (s *ShadowRenderSystem) AddMaskDrawer(fn ShadowMaskDrawer) {
+	if s != nil && fn != nil {
+		s.maskDrawers = append(s.maskDrawers, fn)
+	}
+}
+
+// ClearMaskDrawers removes all registered custom shadow mask drawers.
+func (s *ShadowRenderSystem) ClearMaskDrawers() {
+	if s != nil {
+		clear(s.maskDrawers)
+		s.maskDrawers = s.maskDrawers[:0]
+	}
+}
+
+// SetLODEnabled enables or disables zoom-based blur skipping and small contact-shadow culling (default true).
+// Passing false keeps shadow blur and all contact shadows active at every zoom level.
+func (s *ShadowRenderSystem) SetLODEnabled(enabled bool) {
+	if s != nil {
+		s.lodDisabled = !enabled
+	}
 }
 
 // NewShadowRenderSystem creates a new ShadowRenderSystem with pre-allocated rendering buffers.
@@ -493,7 +545,7 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 
 	useComposited := s.composited
 	useBlur := useComposited && s.blurRadius > 0
-	if useBlur && cam != nil && cam.HasCamera && cam.Zoom > 0 && cam.Zoom < 0.58 {
+	if useBlur && !s.lodDisabled && cam != nil && cam.HasCamera && cam.Zoom > 0 && cam.Zoom < 0.58 {
 		useBlur = false
 	}
 	maskBegun := false
@@ -529,7 +581,7 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 
 			t := &transforms[i]
 			if useCull {
-				if sh.Type == ShadowTypeContact && cam.Zoom > 0 && cam.Zoom < 0.60 {
+				if !s.lodDisabled && sh.Type == ShadowTypeContact && cam.Zoom > 0 && cam.Zoom < 0.60 {
 					maxR := math.Max(sh.RadiusX, sh.RadiusY)
 					if maxR > 0 && maxR*2.0*cam.Zoom < 4.0 {
 						continue
@@ -628,7 +680,7 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 							maskBegun = s.beginMask(rdr, screenW, screenH, useBlur)
 						}
 						if maskBegun {
-							s.shadowBatch.AddCustomMeshes(s.contactMaskVerts, s.contactMaskInds, tex)
+							s.shadowBatch.AddCustomMeshesWithBlend(s.contactMaskVerts, s.contactMaskInds, tex, shadowMaskBlend)
 						}
 						s.contactMaskVerts = s.contactMaskVerts[:0]
 						s.contactMaskInds = s.contactMaskInds[:0]
@@ -652,7 +704,7 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 						continue
 					}
 				}
-				s.shadowBatch.AddCustomMeshes(s.quadVerts[:], s.quadIndices[:], tex)
+				s.shadowBatch.AddCustomMeshesWithBlend(s.quadVerts[:], s.quadIndices[:], tex, shadowMaskBlend)
 			} else {
 				rdr.AddCustomMeshes(s.quadVerts[:], s.quadIndices[:], tex)
 			}
@@ -664,7 +716,7 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 			maskBegun = s.beginMask(rdr, screenW, screenH, useBlur)
 		}
 		if maskBegun {
-			s.shadowBatch.AddCustomMeshes(s.contactMaskVerts, s.contactMaskInds, contactShadowTexture())
+			s.shadowBatch.AddCustomMeshesWithBlend(s.contactMaskVerts, s.contactMaskInds, contactShadowTexture(), shadowMaskBlend)
 		}
 		s.contactMaskVerts = s.contactMaskVerts[:0]
 		s.contactMaskInds = s.contactMaskInds[:0]
@@ -673,6 +725,19 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 		rdr.AddCustomMeshes(s.contactDirectVerts, s.contactDirectInds, contactShadowTexture())
 		s.contactDirectVerts = s.contactDirectVerts[:0]
 		s.contactDirectInds = s.contactDirectInds[:0]
+	}
+
+	if useComposited && len(s.maskDrawers) > 0 {
+		if !maskBegun {
+			maskBegun = s.beginMask(rdr, screenW, screenH, useBlur)
+		}
+		if maskBegun {
+			for _, drawer := range s.maskDrawers {
+				if drawer != nil {
+					drawer(w, s.shadowBatch, tm, cam, light, hasLight)
+				}
+			}
+		}
 	}
 
 	if maskBegun {
@@ -862,9 +927,17 @@ func buildProjectedShadowVerticesOffset(
 	absESX := math.Abs(t.Scale.X)
 	absESY := math.Abs(t.Scale.Y)
 
+	effH := dstH
+	effSrcMaxY := srcMaxY
+	if sh.BottomTrim > 0 && sh.BottomTrim < dstH {
+		srcH := float64(srcMaxY - srcMinY)
+		effH = dstH - sh.BottomTrim
+		effSrcMaxY = srcMaxY - float32(sh.BottomTrim*srcH/dstH)
+	}
+
 	lx0 := -t.Offset.X * t.Scale.X
 	lx1 := (dstW - t.Offset.X) * t.Scale.X
-	ly := (dstH - t.Offset.Y) * t.Scale.Y
+	ly := (effH - t.Offset.Y) * t.Scale.Y
 
 	sMinX, sMaxX := srcMinX, srcMaxX
 	if lx0 > lx1 {
@@ -901,7 +974,7 @@ func buildProjectedShadowVerticesOffset(
 	by1 += ty
 
 	skewX := dstW * angle * absESX * shScaleX
-	projY := dstH * length * absESY * shScaleY
+	projY := effH * length * absESY * shScaleY
 	tx0 := bx0 + skewX
 	ty0 := by0 + projY
 	tx1 := bx1 + skewX
@@ -922,12 +995,12 @@ func buildProjectedShadowVerticesOffset(
 
 	dst[0] = ebiten.Vertex{
 		DstX: float32(bx0), DstY: float32(by0),
-		SrcX: sMinX, SrcY: srcMaxY,
+		SrcX: sMinX, SrcY: effSrcMaxY,
 		ColorR: baseR, ColorG: baseG, ColorB: baseB, ColorA: baseA,
 	}
 	dst[1] = ebiten.Vertex{
 		DstX: float32(bx1), DstY: float32(by1),
-		SrcX: sMaxX, SrcY: srcMaxY,
+		SrcX: sMaxX, SrcY: effSrcMaxY,
 		ColorR: baseR, ColorG: baseG, ColorB: baseB, ColorA: baseA,
 	}
 	dst[2] = ebiten.Vertex{
