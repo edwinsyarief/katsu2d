@@ -2,9 +2,11 @@ package katsu2d
 
 import (
 	"embed"
+	"errors"
 	"image/color"
 	"io/fs"
 	"math"
+	"sync/atomic"
 
 	_ "github.com/silbinarywolf/preferdiscretegpu"
 
@@ -53,6 +55,7 @@ type Engine struct {
 	// Lifecycle state
 	layoutHasChanged bool
 	running          bool
+	quitRequested    atomic.Bool
 }
 
 // Option is a functional option for configuring the Engine.
@@ -363,8 +366,18 @@ func (e *Engine) TimeScale() float64 {
 	return e.timeScale
 }
 
+// Quit requests a clean termination of the running game loop on the next Update tick.
+func (e *Engine) Quit() {
+	if e != nil {
+		e.quitRequested.Store(true)
+	}
+}
+
 // Update implements ebiten.Game.Update.
 func (e *Engine) Update() error {
+	if e.quitRequested.Load() {
+		return ebiten.Termination
+	}
 	const rawDt = 1.0 / 60.0
 	dt := rawDt * e.timeScale
 
@@ -396,6 +409,9 @@ func (e *Engine) Update() error {
 	}
 
 	e.am.Update(dt)
+	if e.quitRequested.Load() {
+		return ebiten.Termination
+	}
 	return nil
 }
 
@@ -551,6 +567,7 @@ func (e *Engine) InitializeSystems() {
 
 // Run configures the Ebitengine window, initializes all systems, and starts the game loop.
 func (e *Engine) Run() error {
+	e.quitRequested.Store(false)
 	ebiten.SetWindowSize(e.windowWidth, e.windowHeight)
 	ebiten.SetWindowTitle(e.windowTitle)
 	ebiten.SetWindowResizingMode(e.windowResizeMode)
@@ -563,5 +580,8 @@ func (e *Engine) Run() error {
 		ebiten.SetScreenClearedEveryFrame(e.clearScreenEachFrame)
 	}
 	e.InitializeSystems()
-	return ebiten.RunGame(e)
+	if err := ebiten.RunGame(e); err != nil && !errors.Is(err, ebiten.Termination) {
+		return err
+	}
+	return nil
 }

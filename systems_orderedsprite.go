@@ -49,12 +49,21 @@ type OrderedSpriteSystem struct {
 	customDrawBldr   *teishoku.Builder[CustomDrawComponent]
 	tmHandle         teishoku.ResourceHandle[TextureManager]
 	camHandle        teishoku.ResourceHandle[ActiveCamera]
+	lightingSys      *LightingSystem
 	frustumMargin    float64
 	entries          []orderEntry
 	lineTrackers     []orderedLineTracker
 	worldVertices    []ebiten.Vertex
 	lodDisabled      bool
 	initialized      bool
+}
+
+// SetLightingSystem binds the LightingSystem used for 2.5D ground-root flashlight shadowing
+// on ordered sprites (skipping grass blades and self-luminous particles).
+func (s *OrderedSpriteSystem) SetLightingSystem(ls *LightingSystem) {
+	if s != nil {
+		s.lightingSys = ls
+	}
 }
 
 // SetLODEnabled enables or disables zoom-based grass stride culling in Update (default true).
@@ -407,6 +416,10 @@ func compareOrderEntry(a, b orderEntry) int {
 	return cmp.Compare(a.segIdx, b.segIdx)
 }
 
+type colorRGBAHolder struct {
+	r, g, b, a uint8
+}
+
 func segmentVisible(cam *ActiveCamera, verts []ebiten.Vertex, seg LineSegmentSlice, margin float64) bool {
 	if seg.VertStart < 0 || seg.VertStart+seg.VertCount > len(verts) || seg.VertCount <= 0 {
 		return false
@@ -437,6 +450,26 @@ func (s *OrderedSpriteSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 		entry := s.entries[i]
 		switch entry.kind {
 		case orderKindSprite:
+			var shadowedSp *SpriteComponent
+			var origCol colorRGBAHolder
+			if s.lightingSys != nil &&
+				(s.grassBuilder == nil || !s.grassBuilder.Has(entry.entity)) &&
+				(s.particleBuilder == nil || !s.particleBuilder.Has(entry.entity)) {
+				if t, sp := s.tsBuilder.Get(entry.entity); t != nil && sp != nil {
+					if mul := s.lightingSys.PointLightShadowFactor(w, entry.entity, t.Position.X, t.Position.Y); mul < 0.999 {
+						origCol = colorRGBAHolder{
+							r: sp.Color.R,
+							g: sp.Color.G,
+							b: sp.Color.B,
+							a: sp.Color.A,
+						}
+						sp.Color.R = uint8(Clamp(float64(sp.Color.R)*mul, 0, 255))
+						sp.Color.G = uint8(Clamp(float64(sp.Color.G)*mul, 0, 255))
+						sp.Color.B = uint8(Clamp(float64(sp.Color.B)*mul, 0, 255))
+						shadowedSp = sp
+					}
+				}
+			}
 			s.worldVertices = drawSingleSpriteEntry(
 				entry.entity,
 				s.tsBuilder,
@@ -447,6 +480,12 @@ func (s *OrderedSpriteSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				s.worldVertices,
 				rdr,
 			)
+			if shadowedSp != nil {
+				shadowedSp.Color.R = origCol.r
+				shadowedSp.Color.G = origCol.g
+				shadowedSp.Color.B = origCol.b
+				shadowedSp.Color.A = origCol.a
+			}
 		case orderKindLineWhole:
 			lc := s.lineBuilder.Get(entry.entity)
 			if lc == nil || !lc.Visible || lc.Line == nil {

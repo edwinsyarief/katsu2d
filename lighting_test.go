@@ -1,6 +1,7 @@
 package katsu2d
 
 import (
+	"errors"
 	"image"
 	"image/color"
 	"math"
@@ -822,58 +823,13 @@ func TestLightingCircleShadowExactSymmetry(t *testing.T) {
 	}
 }
 
-func TestLightingCanopyMaskDrawerAndObjectShadows(t *testing.T) {
-	// 1. Object-pass pushed shadows darken bushes/objects strictly behind an occluder's shadow cone
-	//    while leaving the casting occluder's own front face & base unshadowed.
-	lm := lightmapTransform{
-		va: 1, vd: 1,
-		scaleX: 1, scaleY: 1,
-		radiusScale: 1,
-		lw:          640,
-		lh:          360,
-	}
-	ls := NewLightingSystem()
-	defer ls.Dispose()
-
-	lightPos := V(100, 180)
-	treeX, treeY := 200.0, 180.0
-	treeRadius := 10.0
-	treeTr := TransformComponent{Position: Point{X: treeX, Y: treeY}, Scale: Point{X: 1, Y: 1}}
-	treeOcc := NewCircleOccluder(treeRadius, WithOccluderOpacity(0.90), WithOccluderShadowSoftness(1.5))
-
-	ls.occludersBuf = ls.occludersBuf[:0]
-	ls.appendCollectedOccluder(teishoku.Entity{}, &treeTr, &treeOcc)
-
-	light := NewPointLight2D(360, color.RGBA{R: 255, G: 220, B: 160, A: 255}, WithLightCastShadows(true))
-	ls.buildObjectShadows(lightPos, &light, V(1, 0), math.Pi, &lm)
-	if len(ls.objectShadowInds) == 0 {
-		t.Fatal("expected pushed object shadow geometry for circle occluder")
-	}
-
-	// Front face and trunk center of casting tree must remain completely unshadowed in objectLightmapBuf.
-	if a := sampleMeshAlphaAt(ls.objectShadowVerts, ls.objectShadowInds, treeX-treeRadius, treeY); a > 1e-4 {
-		t.Fatalf("casting occluder front face was self-shadowed: alpha=%.4f", a)
-	}
-	if a := sampleMeshAlphaAt(ls.objectShadowVerts, ls.objectShadowInds, treeX, treeY); a > 1e-4 {
-		t.Fatalf("casting occluder center was self-shadowed: alpha=%.4f", a)
-	}
-
-	// A bush standing 35px behind the tree center (past treeRadius*1.05 + 10 = 20.5) must receive full shadow.
-	bushAlpha := sampleMeshAlphaAt(ls.objectShadowVerts, ls.objectShadowInds, treeX+35, treeY)
-	if bushAlpha < 0.80 {
-		t.Fatalf("expected object behind tree shadow cone to darken in objectLightmapBuf, got alpha=%.4f", bushAlpha)
-	}
-
-	// Verify 0 heap allocations in buildObjectShadows after warmup.
-	allocs := testing.AllocsPerRun(20, func() {
-		ls.buildObjectShadows(lightPos, &light, V(1, 0), math.Pi, &lm)
-	})
-	if allocs > 0 {
-		t.Fatalf("expected 0 allocs in buildObjectShadows, got %.1f", allocs)
-	}
-
-	// 2. CanopyMaskDrawer runs for YSorted lights (even with 0 LightOccluderComponent entities),
-	//    skips non-YSorted lights, passes live TextureManager + ViewBounds + valid camGeoM, and clears cleanly.
+func TestLightingCanopyMaskDrawerAndPointLightShadowFactor(t *testing.T) {
+	// 1. 2.5D Ground-Root PointLightShadowFactor:
+	//    - Foreground tree standing aside (Y_left > Y_right) stays 1.0 (zero diagonal screen-space shadow slice).
+	//    - Bush/tree whose ground root sits behind right tree's trunk darkens to ~ambLum/(ambLum+lit).
+	//    - Casting tree itself (ignoreEntity == rightTree) skips self -> 1.0.
+	//    - Light's IgnoreEntity (e.g. player carrying flashlight) skips self -> 1.0 behind player.
+	//    - Zero heap allocations after warmup.
 	w := teishoku.NewWorld(32)
 	tm := NewTextureManager()
 	teishoku.AddResource(w.Resources(), tm)
@@ -882,18 +838,44 @@ func TestLightingCanopyMaskDrawerAndObjectShadows(t *testing.T) {
 		HasCamera:  true,
 		ViewBounds: viewBounds,
 	})
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 15, G: 20, B: 32, A: 255}
+	amb.DaylightFactor = 0.0
 
-	lsWorld := NewLightingSystem(WithLightingDownsample(0.5))
+	lsWorld := NewLightingSystem(WithLightingDownsample(0.5), WithLightingSyncAmbient(true))
 	lsWorld.Initialize(w)
 	defer lsWorld.Dispose()
 
-	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
-	// Non-YSorted light (must NOT invoke canopy drawer)
-	lb.NewEntityWith(
-		TransformComponent{Position: Point{X: 160, Y: 140}, Scale: Point{X: 1, Y: 1}},
-		NewPointLight2D(120, color.RGBA{R: 255, G: 200, B: 120, A: 255}, WithLightCastShadows(false)),
+	tb := teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w)
+	playerEnt := tb.NewEntityWith(
+		TransformComponent{Position: Point{X: 112, Y: 180}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(8.0, WithOccluderOpacity(0.90)),
 	)
-	// YSorted light (MUST invoke canopy drawer even with zero occluders)
+	rightTreeEnt := tb.NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 180}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(10.0, WithOccluderOpacity(0.95)),
+	)
+	fgTreeEnt := tb.NewEntityWith(
+		TransformComponent{Position: Point{X: 150, Y: 220}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(10.0, WithOccluderOpacity(0.95)),
+	)
+	behindBushEnt := tb.NewEntityWith(
+		TransformComponent{Position: Point{X: 255, Y: 180}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(6.0, WithOccluderOpacity(0.85)),
+	)
+
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	// Non-YSorted shadow-casting flashlight at (100, 180) ignoring playerEnt.
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 100, Y: 180}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(260, color.RGBA{R: 255, G: 200, B: 120, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.2),
+			WithLightIgnoreEntity(playerEnt),
+		),
+	)
+	// YSorted light (MUST invoke canopy drawer even with zero CanopyOccluder components)
 	lb.NewEntityWith(
 		TransformComponent{Position: Point{X: 280, Y: 160}, Scale: Point{X: 1, Y: 1}},
 		NewPointLight2D(140, color.RGBA{R: 255, G: 220, B: 160, A: 255},
@@ -902,6 +884,31 @@ func TestLightingCanopyMaskDrawerAndObjectShadows(t *testing.T) {
 		),
 	)
 
+	// Standalone evaluation before DrawGround + after renderLightmaps:
+	if f := lsWorld.PointLightShadowFactor(w, fgTreeEnt, 150, 220); math.Abs(f-1.0) > 1e-6 {
+		t.Fatalf("foreground tree (ray misses right tree) expected 1.0, got %.4f", f)
+	}
+	if f := lsWorld.PointLightShadowFactor(w, rightTreeEnt, 200, 180); math.Abs(f-1.0) > 1e-6 {
+		t.Fatalf("casting tree itself (ignoreEntity == rightTree) expected 1.0, got %.4f", f)
+	}
+	if f := lsWorld.PointLightShadowFactor(w, behindBushEnt, 255, 180); f >= 0.30 {
+		t.Fatalf("bush ground root behind right tree expected deep shadow (< 0.30), got %.4f", f)
+	}
+	// Player entity is in light.IgnoreEntity, so ground behind player (at (130, 180), in front of rightTree) stays 1.0!
+	if f := lsWorld.PointLightShadowFactor(w, teishoku.Entity{}, 130, 180); math.Abs(f-1.0) > 1e-6 {
+		t.Fatalf("expected light.IgnoreEntity (player) not to shadow ground at (130,180), got %.4f", f)
+	}
+
+	// Verify 0 heap allocations in PointLightShadowFactor after frame cache warmup.
+	allocs := testing.AllocsPerRun(25, func() {
+		_ = lsWorld.PointLightShadowFactor(w, behindBushEnt, 255, 180)
+	})
+	if allocs > 0 {
+		t.Fatalf("expected 0 allocs in PointLightShadowFactor, got %.1f", allocs)
+	}
+
+	// 2. CanopyMaskDrawer runs ONLY for YSorted lights (even with 0 CanopyOccluder entities),
+	//    passes live TextureManager + ViewBounds + valid camGeoM, and clears cleanly.
 	var calls int
 	var gotPos Vector
 	var gotRadius float64
@@ -940,6 +947,14 @@ func TestLightingCanopyMaskDrawerAndObjectShadows(t *testing.T) {
 			gotTarget != nil, gotTM == tm, gotPos, gotRadius, gotBounds)
 	}
 
+	// Re-verify PointLightShadowFactor using frameShadowLights populated by renderLightmaps (zero allocs).
+	if f := lsWorld.PointLightShadowFactor(w, fgTreeEnt, 150, 220); math.Abs(f-1.0) > 1e-6 {
+		t.Fatalf("post-renderLightmaps foreground tree expected 1.0, got %.4f", f)
+	}
+	if f := lsWorld.PointLightShadowFactor(w, behindBushEnt, 255, 180); f >= 0.30 {
+		t.Fatalf("post-renderLightmaps behind bush expected deep shadow (< 0.30), got %.4f", f)
+	}
+
 	lsWorld.ClearCanopyMaskDrawers()
 	calls = 0
 	lsWorld.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
@@ -950,4 +965,123 @@ func TestLightingCanopyMaskDrawerAndObjectShadows(t *testing.T) {
 
 func screenRect480x270() image.Rectangle {
 	return image.Rect(0, 0, 480, 270)
+}
+
+func TestEngineQuitSignalsTermination(t *testing.T) {
+	e := NewEngine()
+	e.InitializeSystems()
+
+	if err := e.Update(); err != nil {
+		t.Fatalf("expected nil Update before Quit, got %v", err)
+	}
+
+	e.Quit()
+	if err := e.Update(); !errors.Is(err, ebiten.Termination) {
+		t.Fatalf("expected ebiten.Termination after Quit, got %v", err)
+	}
+
+	var nilEng *Engine
+	nilEng.Quit()
+}
+
+func TestOrderedSpriteSystemPointLightShadowFactor(t *testing.T) {
+	w := teishoku.NewWorld(32)
+	tm := NewTextureManager(WithAtlas(false))
+	img := ebiten.NewImage(16, 16)
+	defer img.Deallocate()
+	img.Fill(color.RGBA{R: 255, G: 255, B: 255, A: 255})
+	texID := tm.Add(img)
+	teishoku.AddResource(w.Resources(), tm)
+	teishoku.AddResource(w.Resources(), &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		ViewBounds: NewRectangle(0, 0, 480, 270),
+	})
+
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 15, G: 20, B: 32, A: 255}
+	amb.DaylightFactor = 0.0
+
+	teishoku.NewBuilder2[TransformComponent, Light2DComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 100, Y: 180}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(280, color.RGBA{R: 255, G: 220, B: 160, A: 255}, WithLightCastShadows(true), WithLightIntensity(1.2)),
+	)
+	// Pine occluder at (180, 180).
+	teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 180, Y: 180}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(10.0, WithOccluderOpacity(0.95)),
+	)
+
+	// Dead tree behind pine shadow cone at (240, 180).
+	sb := teishoku.NewBuilder3[TransformComponent, SpriteComponent, OrderableComponent](w)
+	behindTree := sb.NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 180}, Scale: Point{X: 1, Y: 1}, Z: 1},
+		NewSpriteComponent(texID, 16, 16),
+		NewOrderableComponent(180),
+	)
+	// Foreground dead tree at (150, 220) — ray from (100,180) misses pine.
+	fgTree := sb.NewEntityWith(
+		TransformComponent{Position: Point{X: 150, Y: 220}, Scale: Point{X: 1, Y: 1}, Z: 1},
+		NewSpriteComponent(texID, 16, 16),
+		NewOrderableComponent(220),
+	)
+	// Grass blade and particle at (240, 180) — skipped by OrderedSpriteSystem 2.5D sprite darkening.
+	teishoku.NewBuilder4[TransformComponent, SpriteComponent, GrassComponent, OrderableComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 180}, Scale: Point{X: 1, Y: 1}, Z: 1},
+		NewSpriteComponent(texID, 16, 16),
+		GrassComponent{},
+		NewOrderableComponent(181),
+	)
+	teishoku.NewBuilder4[TransformComponent, SpriteComponent, ParticleComponent, OrderableComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 180}, Scale: Point{X: 1, Y: 1}, Z: 1},
+		NewSpriteComponent(texID, 16, 16),
+		ParticleComponent{},
+		NewOrderableComponent(221),
+	)
+
+	ls := NewLightingSystem(WithLightingDownsample(0.5), WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	ordSys := NewOrderedSpriteSystem()
+	ordSys.SetLightingSystem(ls)
+	ordSys.Initialize(w)
+	ordSys.Update(w, 1.0/60.0)
+
+	screen := ebiten.NewImage(480, 270)
+	defer screen.Deallocate()
+	rdr := NewBatchRenderer()
+	rdr.Begin(screen)
+	ordSys.Draw(w, rdr)
+
+	// Inspect the 4 quads emitted in order:
+	// [0..3]=behindTree (order 180), [4..7]=grass (order 181), [8..11]=fgTree (order 220), [12..15]=particle (order 221).
+	if len(rdr.vertices) != 16 {
+		t.Fatalf("expected 16 vertices for 4 quads, got %d", len(rdr.vertices))
+	}
+	if rdr.vertices[0].ColorR >= 0.35 || rdr.vertices[0].ColorA < 0.99 {
+		t.Fatalf("expected behindTree darkened with alpha=1, got RGBA=(%.3f,%.3f,%.3f,%.3f)",
+			rdr.vertices[0].ColorR, rdr.vertices[0].ColorG, rdr.vertices[0].ColorB, rdr.vertices[0].ColorA)
+	}
+	if rdr.vertices[4].ColorR < 0.99 {
+		t.Fatalf("expected GrassComponent sprite skipped from OrderedSpriteSystem darkening, got ColorR=%.3f", rdr.vertices[4].ColorR)
+	}
+	if rdr.vertices[8].ColorR < 0.99 {
+		t.Fatalf("expected fgTree (outside shadow cone) unshadowed, got ColorR=%.3f", rdr.vertices[8].ColorR)
+	}
+	if rdr.vertices[12].ColorR < 0.99 {
+		t.Fatalf("expected ParticleComponent sprite skipped from darkening, got ColorR=%.3f", rdr.vertices[12].ColorR)
+	}
+	if spBehind := teishoku.GetComponent[SpriteComponent](w, behindTree); spBehind.Color.R != 255 {
+		t.Fatalf("expected behindTree SpriteComponent.Color.R restored to 255, got %d", spBehind.Color.R)
+	}
+	_ = fgTree
+
+	if allocs := testing.AllocsPerRun(25, func() {
+		rdr.Begin(screen)
+		ordSys.Draw(w, rdr)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocations in OrderedSpriteSystem.Draw with LightingSystem, got %.1f", allocs)
+	}
 }
