@@ -115,9 +115,24 @@ func NewSceneManager(e *Engine) *SceneManager {
 	}
 }
 
-// AddScene registers a scene by name.
+// AddScene registers a scene by name and immediately shares the engine's
+// global Texture/Font/Audio/Shader/Scene managers with the scene's World
+// so async pre-Enter systems always resolve valid asset resources.
 func (sm *SceneManager) AddScene(name string, scene *Scene) {
+	if sm == nil {
+		return
+	}
 	sm.scenes[name] = scene
+	if sm.engine != nil && scene != nil && scene.World() != nil {
+		initializeAssetManagers(
+			scene.World(),
+			sm.engine.TextureManager(),
+			sm.engine.FontManager(),
+			sm.engine.AudioManager(),
+			sm.engine.ShaderManager(),
+			sm,
+		)
+	}
 }
 
 // GetScene retrieves a registered scene by name.

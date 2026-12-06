@@ -378,6 +378,14 @@ func (s *LightingSystem) ObjectPass() DrawSystem {
 	return &s.objectPass
 }
 
+// ObjectBuffer returns the offscreen object-pass buffer used for composited entity rendering.
+func (s *LightingSystem) ObjectBuffer() *ebiten.Image {
+	if s == nil {
+		return nil
+	}
+	return s.objectBuf
+}
+
 // AddCanopyMaskDrawer registers a custom canopy occlusion drawer invoked on
 // YSorted lights during split-layer rendering so multi-part or procedural
 // canopies standing in front of a light can carve shadows out of objectLightmapBuf.

@@ -442,6 +442,30 @@ func TestTransitionTimeScalingAndChaining(t *testing.T) {
 	}
 }
 
+func TestAddSceneInjectsAssetManagersBeforeSwitch(t *testing.T) {
+	eng := newTestEngine()
+	defer eng.Dispose()
+
+	sc := NewScene()
+	eng.AddScene("gameplay", sc)
+
+	if GetTextureManager(sc.World()) != eng.TextureManager() {
+		t.Fatal("expected TextureManager shared with newly added scene before SwitchScene")
+	}
+	if GetFontManager(sc.World()) != eng.FontManager() {
+		t.Fatal("expected FontManager shared with newly added scene before SwitchScene")
+	}
+	if GetShaderManager(sc.World()) != eng.ShaderManager() {
+		t.Fatal("expected ShaderManager shared with newly added scene before SwitchScene")
+	}
+	if GetAudioManager(sc.World()) != eng.AudioManager() {
+		t.Fatal("expected AudioManager shared with newly added scene before SwitchScene")
+	}
+	if GetSceneManager(sc.World()) != eng.SceneManager() {
+		t.Fatal("expected SceneManager shared with newly added scene before SwitchScene")
+	}
+}
+
 func BenchmarkTransitionControllerUpdate(b *testing.B) {
 	eng := newTestEngine()
 	defer eng.Dispose()
