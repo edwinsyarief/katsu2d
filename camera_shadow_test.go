@@ -1164,3 +1164,299 @@ func BenchmarkBuildContactShadowVertices1K(b *testing.B) {
 		benchVertexSink = dst[0]
 	}
 }
+
+func TestComputeRadialShadowProjection(t *testing.T) {
+	light := RadialShadowLight{
+		Pos:      V(100, 100),
+		Radius:   200,
+		Strength: 0.8,
+	}
+
+	// Reject too-close and out-of-range objects.
+	if _, _, _, ok := ComputeRadialShadowProjection(V(101, 100), light, 0.8); ok {
+		t.Fatal("expected object within dist < 2.0 to be rejected")
+	}
+	if _, _, _, ok := ComputeRadialShadowProjection(V(300, 100), light, 0.8); ok {
+		t.Fatal("expected object at dist >= Radius to be rejected")
+	}
+	if _, _, _, ok := ComputeRadialShadowProjection(V(350, 100), light, 0.8); ok {
+		t.Fatal("expected object outside Radius to be rejected")
+	}
+
+	// Verify all 4 cardinal and 4 diagonal projection directions away from light.Pos.
+	dirs := []struct {
+		name        string
+		pos         Vector
+		expectAngle int // -1 (<0), 0 (~0), +1 (>0)
+		expectLen   int // -1 (<0), 0 (~0), +1 (>0)
+	}{
+		{"North", V(100, 40), 0, -1},
+		{"South", V(100, 160), 0, +1},
+		{"East", V(160, 100), +1, 0},
+		{"West", V(40, 100), -1, 0},
+		{"NorthEast", V(140, 60), +1, -1},
+		{"NorthWest", V(60, 60), -1, -1},
+		{"SouthEast", V(140, 140), +1, +1},
+		{"SouthWest", V(60, 140), -1, +1},
+	}
+	for _, tc := range dirs {
+		ang, length, str, ok := ComputeRadialShadowProjection(tc.pos, light, 0.8)
+		if !ok || str <= 0 {
+			t.Fatalf("%s: expected ok=true and strength>0, got ok=%v str=%f", tc.name, ok, str)
+		}
+		switch tc.expectAngle {
+		case 0:
+			if !approxEqual(ang, 0, 1e-6) {
+				t.Fatalf("%s: expected angle~0, got %f", tc.name, ang)
+			}
+		case 1:
+			if ang <= 0 {
+				t.Fatalf("%s: expected angle>0 (+X skew), got %f", tc.name, ang)
+			}
+		case -1:
+			if ang >= 0 {
+				t.Fatalf("%s: expected angle<0 (-X skew), got %f", tc.name, ang)
+			}
+		}
+		switch tc.expectLen {
+		case 0:
+			if !approxEqual(length, 0, 1e-6) {
+				t.Fatalf("%s: expected length~0, got %f", tc.name, length)
+			}
+		case 1:
+			if length <= 0 {
+				t.Fatalf("%s: expected length>0 (+Y downward), got %f", tc.name, length)
+			}
+		case -1:
+			if length >= 0 {
+				t.Fatalf("%s: expected length<0 (-Y upward), got %f", tc.name, length)
+			}
+		}
+	}
+
+	// Attenuates smoothly toward 0 near Radius.
+	_, _, nearStr, okNear := ComputeRadialShadowProjection(V(130, 100), light, 0.8)
+	_, _, edgeStr, okEdge := ComputeRadialShadowProjection(V(288, 100), light, 0.8)
+	if !okNear || !okEdge || edgeStr >= 0.01 || edgeStr >= nearStr {
+		t.Fatalf("expected smooth falloff toward 0 near Radius: near=(%v, %f) edge=(%v, %f)",
+			okNear, nearStr, okEdge, edgeStr)
+	}
+	if _, _, tipStr, okTip := ComputeRadialShadowProjection(V(299, 100), light, 0.8); okTip || tipStr != 0 {
+		t.Fatalf("expected cutoff at extreme radius edge to yield ok=false, str=0; got ok=%v str=%f", okTip, tipStr)
+	}
+
+	// Spotlight cone culling & soft cone-edge fade.
+	spot := RadialShadowLight{
+		Pos:         V(100, 100),
+		Radius:      200,
+		Strength:    0.8,
+		IsSpot:      true,
+		SpotDir:     V(1, 0),
+		CosHalfCone: math.Cos(math.Pi / 6.0), // 30° half-cone
+	}
+	_, _, centerStr, okCenter := ComputeRadialShadowProjection(V(180, 100), spot, 0.8)
+	if !okCenter || centerStr <= 0 {
+		t.Fatal("expected object along SpotDir to pass cone check")
+	}
+	if _, _, _, ok := ComputeRadialShadowProjection(V(20, 100), spot, 0.8); ok {
+		t.Fatal("expected object behind spotlight to be culled")
+	}
+	if _, _, _, ok := ComputeRadialShadowProjection(V(100, 180), spot, 0.8); ok {
+		t.Fatal("expected object outside 30deg half-cone to be culled")
+	}
+	edgeAng := 28.0 * math.Pi / 180.0
+	_, _, coneEdgeStr, okConeEdge := ComputeRadialShadowProjection(
+		V(100+80*math.Cos(edgeAng), 100+80*math.Sin(edgeAng)), spot, 0.8,
+	)
+	if !okConeEdge || coneEdgeStr >= centerStr {
+		t.Fatalf("expected soft cone-edge fade (< centerStr=%f), got ok=%v str=%f", centerStr, okConeEdge, coneEdgeStr)
+	}
+
+	// Radial vertex builder produces valid non-zero area quads in all 4 cardinal directions.
+	tr := TransformComponent{Position: Point{X: 100, Y: 100}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 16, Y: 32}}
+	sp := NewSpriteComponent(0, 32, 48)
+	sh := NewProjectedShadow(0, 0.8)
+	for _, tc := range dirs[:4] {
+		ang, length, str, _ := ComputeRadialShadowProjection(tc.pos, light, 0.8)
+		var v [4]ebiten.Vertex
+		buildRadialProjectedShadowVerticesOffset(&v, &tr, &sp, &sh, Vector{}, ang, length, 0, 0, 32, 48, color.RGBA{A: 255}, str)
+		area := math.Abs(float64((v[1].DstX-v[0].DstX)*(v[3].DstY-v[0].DstY) - (v[1].DstY-v[0].DstY)*(v[3].DstX-v[0].DstX)))
+		if area < 50.0 {
+			t.Fatalf("%s radial shadow quad collapsed (area=%.2f): %+v", tc.name, area, v)
+		}
+	}
+}
+
+func TestShadowRenderSystemRadialLightsAndDrawers(t *testing.T) {
+	w := teishoku.NewWorld(64)
+	tm := NewTextureManager(WithAtlas(false))
+	spriteImg := ebiten.NewImage(32, 48)
+	defer spriteImg.Deallocate()
+	spriteImg.Fill(color.RGBA{R: 255, G: 255, B: 255, A: 255})
+	texID := tm.Add(spriteImg)
+	teishoku.AddResource(w.Resources(), tm)
+
+	cam := &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		ViewBounds: NewRectangle(0, 0, 480, 270),
+	}
+	teishoku.AddResource(w.Resources(), cam)
+
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 12, G: 16, B: 28, A: 255}
+	amb.DaylightFactor = 0.0
+
+	ls := NewLightingSystem(WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	// Spawn 4 cardinal casters + 1 ignored entity around a night point light at (240, 135).
+	eb := teishoku.NewBuilder3[TransformComponent, SpriteComponent, ShadowComponent](w)
+	makeCaster := func(x, y float64) teishoku.Entity {
+		return eb.NewEntityWith(
+			TransformComponent{Position: Point{X: x, Y: y}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 16, Y: 44}},
+			NewSpriteComponent(texID, 32, 48),
+			NewProjectedShadow(0.55, -0.68, WithShadowBottomTrim(4)),
+		)
+	}
+	ignoredPlayer := makeCaster(255, 135)
+	cN := makeCaster(240, 80)  // North
+	cS := makeCaster(240, 190) // South
+	cE := makeCaster(300, 135) // East
+	cW := makeCaster(180, 135) // West
+
+	teishoku.NewBuilder2[TransformComponent, Light2DComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 135}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(220, color.RGBA{R: 255, G: 200, B: 120, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.3),
+			WithLightIgnoreEntity(ignoredPlayer),
+		),
+	)
+
+	// Nighttime: Sun globalOpacity is 0.0, yet radial lights + radial drawers must render cleanly.
+	shadowSys := NewShadowRenderSystem(
+		WithShadowComposited(true),
+		WithShadowGlobalOpacity(0.0),
+		WithShadowBlur(2.0),
+	)
+	shadowSys.SetLightingSystem(ls)
+	shadowSys.Initialize(w)
+	defer shadowSys.Dispose()
+
+	radialCalls := 0
+	var gotDst *ebiten.Image
+	var gotRL RadialShadowLight
+	shadowSys.AddRadialMaskDrawer(func(_ *teishoku.World, dst *ebiten.Image, _ ebiten.GeoM, light RadialShadowLight) {
+		radialCalls++
+		gotDst = dst
+		gotRL = light
+	})
+
+	screen := ebiten.NewImage(480, 270)
+	defer screen.Deallocate()
+	rdr := NewBatchRenderer()
+	rdr.Begin(screen)
+	shadowSys.Draw(w, rdr)
+
+	if radialCalls != 1 || gotDst == nil || gotDst != shadowSys.shadowTarget {
+		t.Fatalf("expected RadialShadowMaskDrawer once with shadowTarget, calls=%d dstMatch=%v", radialCalls, gotDst == shadowSys.shadowTarget)
+	}
+	if gotRL.Pos != V(240, 135) || gotRL.IgnoreEntity != ignoredPlayer || gotRL.Strength <= 0 {
+		t.Fatalf("unexpected RadialShadowLight passed to drawer: %+v", gotRL)
+	}
+	if shadowSys.shadowTarget == nil || shadowSys.blurTarget == nil {
+		t.Fatal("expected nighttime radial shadows with globalOpacity=0 to populate shadowTarget & blurTarget")
+	}
+
+	// Zero heap allocations in radial light collection and radial vertex building hot paths.
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = shadowSys.collectRadialShadowLights(w, cam)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocations in collectRadialShadowLights, got %.1f", allocs)
+	}
+	var radialVerts [4]ebiten.Vertex
+	radialTr := TransformComponent{Position: Point{X: 240, Y: 80}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 16, Y: 44}}
+	radialSp := NewSpriteComponent(texID, 32, 48)
+	radialSh := NewProjectedShadow(0, 0.8)
+	if allocs := testing.AllocsPerRun(50, func() {
+		ang, length, str, ok := ComputeRadialShadowProjection(V(240, 80), gotRL, 0.8)
+		if !ok {
+			t.Fatal("expected valid radial projection")
+		}
+		buildRadialProjectedShadowVerticesOffset(&radialVerts, &radialTr, &radialSp, &radialSh, Vector{}, ang, length, 0, 0, 32, 48, color.RGBA{A: 255}, str)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocations in radial projection + vertex builder, got %.1f", allocs)
+	}
+
+	// ClearRadialMaskDrawers removes radial callbacks.
+	shadowSys.ClearRadialMaskDrawers()
+	prevCalls := radialCalls
+	rdr.Begin(screen)
+	shadowSys.Draw(w, rdr)
+	if radialCalls != prevCalls {
+		t.Fatalf("expected 0 radial drawer calls after ClearRadialMaskDrawers, got %d", radialCalls-prevCalls)
+	}
+
+	// Verify radial ShadowRenderSystem adds 0 Go heap allocations over Sun-only composited Draw
+	// when both perform a single shadowBatch flush (any remaining allocs come from Ebitengine's GPU queue).
+	shadowSys.ClearMaskDrawers()
+	shadowSys.SetGlobalOpacity(0.45)
+	shadowSys.SetLightingSystem(ls)
+	allocsRadial := testing.AllocsPerRun(25, func() {
+		rdr.Begin(screen)
+		shadowSys.Draw(w, rdr)
+	})
+	shadowSys.SetLightingSystem(nil)
+	allocsSunOnly := testing.AllocsPerRun(25, func() {
+		rdr.Begin(screen)
+		shadowSys.Draw(w, rdr)
+	})
+	if allocsRadial != allocsSunOnly {
+		t.Fatalf("expected 0 extra allocations in radial shadow pass vs Sun-only Draw (radial=%.1f sunOnly=%.1f)",
+			allocsRadial, allocsSunOnly)
+	}
+
+	// Verify deferred Sun rescale path (globalOpacity > 0 + legacy MaskDrawer + brighter radial light) executes cleanly.
+	sunMaskCalls := 0
+	shadowSys.SetLightingSystem(ls)
+	shadowSys.SetGlobalOpacity(0.15)
+	shadowSys.AddMaskDrawer(func(_ *teishoku.World, _ *BatchRenderer, _ *TextureManager, _ *ActiveCamera, _ ShadowLightComponent, _ bool) {
+		sunMaskCalls++
+	})
+	rdr.Begin(screen)
+	shadowSys.Draw(w, rdr)
+	if sunMaskCalls != 1 {
+		t.Fatalf("expected Sun MaskDrawer to execute alongside radial lights when globalOpacity=0.15, got %d", sunMaskCalls)
+	}
+
+	// SetLightingSystem(nil) restores Sun-only behavior cleanly.
+	shadowSys.SetLightingSystem(nil)
+	shadowSys.AddRadialMaskDrawer(func(_ *teishoku.World, _ *ebiten.Image, _ ebiten.GeoM, _ RadialShadowLight) {
+		t.Fatal("did not expect RadialShadowMaskDrawer to run when LightingSystem is nil")
+	})
+	rdr.Begin(screen)
+	shadowSys.Draw(w, rdr)
+	if sunMaskCalls != 2 || len(shadowSys.radialLightsBuf) != 0 {
+		t.Fatalf("expected Sun-only behavior when SetLightingSystem(nil), sunMaskCalls=%d radialBuf=%d",
+			sunMaskCalls, len(shadowSys.radialLightsBuf))
+	}
+
+	// Verify IgnoreEntity skips radial shadow projection when ignoredPlayer is the sole remaining caster.
+	shadowSys.ClearMaskDrawers()
+	shadowSys.ClearRadialMaskDrawers()
+	shadowSys.SetGlobalOpacity(0.0)
+	shadowSys.SetLightingSystem(ls)
+	w.RemoveEntity(cN)
+	w.RemoveEntity(cS)
+	w.RemoveEntity(cE)
+	w.RemoveEntity(cW)
+	shadowSys.Dispose()
+	rdr.Begin(screen)
+	shadowSys.Draw(w, rdr)
+	if shadowSys.shadowTarget != nil {
+		t.Fatal("expected ignoredPlayer entity alone not to begin radial shadow mask pass")
+	}
+}

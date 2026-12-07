@@ -28,6 +28,15 @@ var (
 		BlendFactorDestinationAlpha: ebiten.BlendFactorOne,
 		BlendOperationAlpha:         ebiten.BlendOperationMax,
 	}
+
+	scaleMaskBlend = ebiten.Blend{
+		BlendFactorSourceRGB:        ebiten.BlendFactorZero,
+		BlendFactorDestinationRGB:   ebiten.BlendFactorSourceAlpha,
+		BlendOperationRGB:           ebiten.BlendOperationAdd,
+		BlendFactorSourceAlpha:      ebiten.BlendFactorZero,
+		BlendFactorDestinationAlpha: ebiten.BlendFactorSourceAlpha,
+		BlendOperationAlpha:         ebiten.BlendOperationAdd,
+	}
 )
 
 // ShadowMaskBlend returns the non-accumulating Max blend mode used inside ShadowRenderSystem's
@@ -47,6 +56,13 @@ type ShadowMaskDrawer func(
 	hasLight bool,
 )
 
+// RadialShadowMaskDrawer appends custom 360-degree radial shadow mask geometry directly into
+// ShadowRenderSystem's composited offscreen mask image (dst) using camGeoM to map world
+// coordinates into mask pixels. light.Strength is normalized relative to the mask composite
+// opacity so drawing with ComputeRadialShadowProjection and ShadowMaskBlend preserves exact
+// screen-space opacity without double-darkening.
+type RadialShadowMaskDrawer func(w *teishoku.World, dst *ebiten.Image, camGeoM ebiten.GeoM, light RadialShadowLight)
+
 const (
 	contactShadowSize       = 64
 	defaultShadowOpacity    = 0.45
@@ -55,7 +71,50 @@ const (
 	minBlurDownsample       = 0.25
 	maxBlurDownsample       = 1.0
 	maxContactBatchVerts    = 16380 * 4
+	maxRadialShadowLights   = 8
 )
+
+// ComputeRadialShadowProjection computes the 2.5D projected shadow skew angle, signed
+// vertical length (negative north of light, positive south of light), and attenuated
+// strength for an object at objPos illuminated by light.
+func ComputeRadialShadowProjection(objPos Vector, light RadialShadowLight, baseLength float64) (angle, length, strength float64, ok bool) {
+	if light.Radius <= 0.5 || light.Strength <= 0.001 || baseLength <= 0 {
+		return 0, 0, 0, false
+	}
+	dx := objPos.X - light.Pos.X
+	dy := objPos.Y - light.Pos.Y
+	dist := math.Hypot(dx, dy)
+	if dist < 2.0 || dist >= light.Radius {
+		return 0, 0, 0, false
+	}
+
+	invDist := 1.0 / dist
+	ux := dx * invDist
+	uy := dy * invDist
+
+	coneW := 1.0
+	if light.IsSpot {
+		cosTheta := ux*light.SpotDir.X + uy*light.SpotDir.Y
+		if cosTheta <= light.CosHalfCone {
+			return 0, 0, 0, false
+		}
+		cosSpan := math.Max(0.06, (1.0-light.CosHalfCone)*0.30)
+		t := Clamp((cosTheta-light.CosHalfCone)/cosSpan, 0.0, 1.0)
+		coneW = t * t * (3.0 - 2.0*t)
+	}
+
+	u := 1.0 - dist/light.Radius
+	smoothAtten := u * u * (3.0 - 2.0*u)
+	strength = Clamp(light.Strength, 0.0, 1.0) * smoothAtten * coneW
+	if strength <= 0.002 {
+		return 0, 0, 0, false
+	}
+
+	projMag := baseLength * (0.75 + 0.50*u)
+	angle = ux * projMag
+	length = uy * projMag
+	return angle, length, strength, true
+}
 
 func getShadowBlurShader() *ebiten.Shader {
 	shadowBlurOnce.Do(func() {
@@ -182,6 +241,19 @@ func WithShadowFrustumMargin(margin float64) ShadowOption {
 	}
 }
 
+type radialProjectedCaster struct {
+	ent     teishoku.Entity
+	t       TransformComponent
+	sp      SpriteComponent
+	sh      ShadowComponent
+	tex     *ebiten.Image
+	col     color.RGBA
+	srcMinX float32
+	srcMinY float32
+	srcMaxX float32
+	srcMaxY float32
+}
+
 // ShadowRenderSystem renders projected, drop, contact, and reflection shadows
 // with optional offscreen compositing and 2-pass separable Gaussian blur.
 type ShadowRenderSystem struct {
@@ -191,15 +263,15 @@ type ShadowRenderSystem struct {
 	tmHandle      teishoku.ResourceHandle[TextureManager]
 	camHandle     teishoku.ResourceHandle[ActiveCamera]
 
-	composited     bool
-	blurRadius     float64
+	composited        bool
+	blurRadius        float64
 	blurDownsample    float64
 	globalOpacity     float64
 	contactMinOpacity float64
 	globalColor       color.RGBA
-	hasGlobalColor bool
-	globalOffset   Vector
-	frustumMargin  float64
+	hasGlobalColor    bool
+	globalOffset      Vector
+	frustumMargin     float64
 
 	quadVerts          [4]ebiten.Vertex
 	quadIndices        [6]uint16
@@ -215,6 +287,7 @@ type ShadowRenderSystem struct {
 	blurTempTarget *ebiten.Image
 
 	blurShaderOpts  ebiten.DrawTrianglesShaderOptions
+	scaleMaskOpts   ebiten.DrawTrianglesOptions
 	compositeOpts   ebiten.DrawImageOptions
 	dirHAny         any
 	dirVAny         any
@@ -224,9 +297,22 @@ type ShadowRenderSystem struct {
 	cachedRadius    float32
 	cachedRadiusAny any
 
-	maskDrawers []ShadowMaskDrawer
-	lodDisabled bool
-	initialized bool
+	lightingSys       *LightingSystem
+	maskDrawers       []ShadowMaskDrawer
+	radialMaskDrawers []RadialShadowMaskDrawer
+	radialLightsBuf   []RadialShadowLight
+	radialCastersBuf  []radialProjectedCaster
+	lodDisabled       bool
+	initialized       bool
+}
+
+// SetLightingSystem binds a LightingSystem so ShadowRenderSystem automatically projects
+// 360-degree radial shadows for active shadow-casting point and spot lights inside the
+// composited shadow mask pass. Passing nil disables radial light shadows.
+func (s *ShadowRenderSystem) SetLightingSystem(ls *LightingSystem) {
+	if s != nil {
+		s.lightingSys = ls
+	}
 }
 
 // AddMaskDrawer registers a custom drawer invoked during ShadowRenderSystem's composited
@@ -242,6 +328,22 @@ func (s *ShadowRenderSystem) ClearMaskDrawers() {
 	if s != nil {
 		clear(s.maskDrawers)
 		s.maskDrawers = s.maskDrawers[:0]
+	}
+}
+
+// AddRadialMaskDrawer registers a custom drawer invoked for each active radial shadow
+// light inside ShadowRenderSystem's composited shadow mask pass before Gaussian blur.
+func (s *ShadowRenderSystem) AddRadialMaskDrawer(fn RadialShadowMaskDrawer) {
+	if s != nil && fn != nil {
+		s.radialMaskDrawers = append(s.radialMaskDrawers, fn)
+	}
+}
+
+// ClearRadialMaskDrawers removes all registered custom radial shadow mask drawers.
+func (s *ShadowRenderSystem) ClearRadialMaskDrawers() {
+	if s != nil {
+		clear(s.radialMaskDrawers)
+		s.radialMaskDrawers = s.radialMaskDrawers[:0]
 	}
 }
 
@@ -266,6 +368,8 @@ func NewShadowRenderSystem(opts ...ShadowOption) *ShadowRenderSystem {
 		contactMaskInds:    make([]uint16, 0, 768),
 		contactDirectVerts: make([]ebiten.Vertex, 0, 512),
 		contactDirectInds:  make([]uint16, 0, 768),
+		radialLightsBuf:    make([]RadialShadowLight, 0, maxRadialShadowLights),
+		radialCastersBuf:   make([]radialProjectedCaster, 0, 128),
 		dirHAny:            []float32{1, 0},
 		dirVAny:            []float32{0, 1},
 		tintPass1Any:       []float32{1, 1, 1, 1},
@@ -274,6 +378,8 @@ func NewShadowRenderSystem(opts ...ShadowOption) *ShadowRenderSystem {
 		cachedRadius:       -1,
 	}
 	s.blurShaderOpts.Uniforms = make(map[string]any, 4)
+	s.scaleMaskOpts.Blend = scaleMaskBlend
+	s.scaleMaskOpts.Address = ebiten.AddressUnsafe
 	for _, opt := range opts {
 		if opt != nil {
 			opt(s)
@@ -372,6 +478,9 @@ func (s *ShadowRenderSystem) Dispose() {
 		s.blurTempTarget = nil
 	}
 	s.blurShaderOpts.Images[0] = nil
+	s.radialLightsBuf = s.radialLightsBuf[:0]
+	clear(s.radialCastersBuf)
+	s.radialCastersBuf = s.radialCastersBuf[:0]
 }
 
 // Initialize binds the system's ECS filters, builder, resource handles, and layout listener once.
@@ -492,6 +601,95 @@ func appendContactQuad(verts []ebiten.Vertex, inds []uint16, quad *[4]ebiten.Ver
 	return verts, inds
 }
 
+func (s *ShadowRenderSystem) collectRadialShadowLights(w *teishoku.World, cam *ActiveCamera) float64 {
+	s.radialLightsBuf = s.radialLightsBuf[:0]
+	if s.lightingSys == nil || !s.lightingSys.IsEnabled() {
+		return 0
+	}
+	lights := s.lightingSys.CollectFrameShadowLights(w, cam)
+	if len(lights) == 0 {
+		return 0
+	}
+
+	ambient, daylightFactor, flashBoost := s.lightingSys.resolveAmbientAndDaylightWithFlash(w, cam)
+	ambLum := (0.299*float64(ambient.R) + 0.587*float64(ambient.G) + 0.114*float64(ambient.B)) / 255.0
+	darkness := 1.0 - daylightFactor*0.85
+	contrast := Clamp((1.0-ambLum)*1.05, 0.20, 1.0)
+	flashWeight := 0.0
+	if flashBoost > 0.02 {
+		flashWeight = Clamp(flashBoost*1.15, 0.0, 1.0)
+	}
+
+	maxStrength := 0.0
+	for i := range lights {
+		lt := &lights[i]
+		if lt.DaylightShadowStrength <= 0.01 && (lt.Intensity < 0.45 || lt.Radius < 90.0) {
+			continue
+		}
+
+		nightStr := Clamp(lt.Intensity/1.4, 0.0, 1.15) * darkness * contrast * 0.65
+		dayStr := Clamp(lt.DaylightShadowStrength, 0.0, 1.0) * Clamp(lt.DaylightVisible, 0.0, 1.0) * daylightFactor * Clamp(lt.Intensity*0.75, 0.4, 1.2) * 0.62
+		flashStr := 0.0
+		if flashWeight > 0 {
+			flashStr = Clamp(lt.DaylightShadowStrength, 0.0, 1.0) * flashWeight * Clamp(lt.Intensity*0.7, 0.45, 1.15) * 0.72
+		}
+		strength := Clamp(math.Max(nightStr, math.Max(dayStr, flashStr)), 0.0, 0.85)
+		if strength <= 0.015 {
+			continue
+		}
+
+		entry := RadialShadowLight{
+			Pos:          lt.Pos,
+			Radius:       lt.Radius,
+			Strength:     strength,
+			IsSpot:       lt.IsSpot,
+			SpotDir:      lt.SpotDir,
+			CosHalfCone:  lt.CosHalfCone,
+			IgnoreEntity: lt.IgnoreEntity,
+		}
+		if len(s.radialLightsBuf) < maxRadialShadowLights {
+			s.radialLightsBuf = append(s.radialLightsBuf, entry)
+		} else {
+			weakIdx := 0
+			weakStr := s.radialLightsBuf[0].Strength
+			for j := 1; j < len(s.radialLightsBuf); j++ {
+				if s.radialLightsBuf[j].Strength < weakStr {
+					weakStr = s.radialLightsBuf[j].Strength
+					weakIdx = j
+				}
+			}
+			if strength <= weakStr {
+				continue
+			}
+			s.radialLightsBuf[weakIdx] = entry
+		}
+		if strength > maxStrength {
+			maxStrength = strength
+		}
+	}
+	return maxStrength
+}
+
+func scaleQuadVertexColor(verts *[4]ebiten.Vertex, k float32) {
+	for i := range verts {
+		verts[i].ColorR *= k
+		verts[i].ColorG *= k
+		verts[i].ColorB *= k
+		verts[i].ColorA *= k
+	}
+}
+
+func quadVertexBounds(verts *[4]ebiten.Vertex, margin float64) Rectangle {
+	minX := float64(min(min(verts[0].DstX, verts[1].DstX), min(verts[2].DstX, verts[3].DstX)))
+	maxX := float64(max(max(verts[0].DstX, verts[1].DstX), max(verts[2].DstX, verts[3].DstX)))
+	minY := float64(min(min(verts[0].DstY, verts[1].DstY), min(verts[2].DstY, verts[3].DstY)))
+	maxY := float64(max(max(verts[0].DstY, verts[1].DstY), max(verts[2].DstY, verts[3].DstY)))
+	return Rectangle{
+		Min: Vector{X: minX - margin, Y: minY - margin},
+		Max: Vector{X: maxX + margin, Y: maxY + margin},
+	}
+}
+
 // Draw renders all enabled ShadowComponents in the world.
 func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 	if w == nil || rdr == nil {
@@ -544,16 +742,36 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 	})
 
 	useComposited := s.composited
-	useBlur := useComposited && s.blurRadius > 0
+	maxRadialStrength := s.collectRadialShadowLights(w, cam)
+	hasRadialLights := len(s.radialLightsBuf) > 0
+
+	effGlobalOpacity := s.globalOpacity
+	sunMaskScale := 1.0
+	if hasRadialLights {
+		if useComposited {
+			effGlobalOpacity = math.Max(s.globalOpacity, maxRadialStrength)
+			if effGlobalOpacity > 0.001 {
+				sunMaskScale = Clamp(s.globalOpacity/effGlobalOpacity, 0.0, 1.0)
+			} else {
+				sunMaskScale = 0.0
+			}
+		} else {
+			effGlobalOpacity = maxRadialStrength
+		}
+	}
+
+	useBlur := (useComposited || hasRadialLights) && s.blurRadius > 0
 	if useBlur && !s.lodDisabled && cam != nil && cam.HasCamera && cam.Zoom > 0 && cam.Zoom < 0.58 {
 		useBlur = false
 	}
 	maskBegun := false
+	needDeferredSunRescale := useComposited && len(s.maskDrawers) > 0 && sunMaskScale > 0.001 && sunMaskScale < 0.999
 
 	s.contactMaskVerts = s.contactMaskVerts[:0]
 	s.contactMaskInds = s.contactMaskInds[:0]
 	s.contactDirectVerts = s.contactDirectVerts[:0]
 	s.contactDirectInds = s.contactDirectInds[:0]
+	s.radialCastersBuf = s.radialCastersBuf[:0]
 
 	chunks := s.shadowFilter.Chunks()
 	for chunks.Next() {
@@ -580,6 +798,44 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 			}
 
 			t := &transforms[i]
+			sp := s.spriteBuilder.Get(ents[i])
+
+			var tex *ebiten.Image
+			var srcMinX, srcMinY, srcMaxX, srcMaxY float32
+			canCastRadial := hasRadialLights && sh.Type == ShadowTypeProjected && !sh.PreserveColor && sp != nil && sp.Width > 0 && sp.Height > 0
+			if canCastRadial {
+				tex = tm.Get(sp.TextureID)
+				if tex != nil {
+					srcMinX, srcMinY, srcMaxX, srcMaxY = resolveSpriteSourceBounds(sp, tex)
+					radialVisible := true
+					if useCull {
+						scaleMax := math.Max(1.0, math.Max(math.Abs(t.Scale.X), math.Abs(t.Scale.Y)))
+						radMargin := s.frustumMargin + math.Max(140.0, float64(sp.Height)*1.35)*scaleMax +
+							math.Abs(sh.Offset.X+s.globalOffset.X) + math.Abs(sh.Offset.Y+s.globalOffset.Y) + math.Abs(sh.Elevation) +
+							math.Abs(t.Origin.X) + math.Abs(t.Origin.Y)
+						radialVisible = cam.IsPointVisible(Vector(t.Position), radMargin)
+					}
+					if radialVisible {
+						radialCol := col
+						if s.hasGlobalColor {
+							radialCol = color.RGBA{R: 255, G: 255, B: 255, A: 255}
+						}
+						s.radialCastersBuf = append(s.radialCastersBuf, radialProjectedCaster{
+							ent:     ents[i],
+							t:       *t,
+							sp:      *sp,
+							sh:      *sh,
+							tex:     tex,
+							col:     radialCol,
+							srcMinX: srcMinX,
+							srcMinY: srcMinY,
+							srcMaxX: srcMaxX,
+							srcMaxY: srcMaxY,
+						})
+					}
+				}
+			}
+
 			if useCull {
 				if !s.lodDisabled && sh.Type == ShadowTypeContact && cam.Zoom > 0 && cam.Zoom < 0.60 {
 					maxR := math.Max(sh.RadiusX, sh.RadiusY)
@@ -604,18 +860,22 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				toMask = false
 				opacity = math.Max(opacity, s.contactMinOpacity)
 			}
+			if toMask && sunMaskScale <= 0.001 {
+				continue
+			}
+
 			drawOpacity := opacity
 			drawCol := col
 			if toMask {
 				drawOpacity = 1.0
+				if !needDeferredSunRescale {
+					drawOpacity = sunMaskScale
+				}
 				if s.hasGlobalColor {
 					drawCol = color.RGBA{R: 255, G: 255, B: 255, A: 255}
 				}
 			}
 
-			sp := s.spriteBuilder.Get(ents[i])
-
-			var tex *ebiten.Image
 			switch sh.Type {
 			case ShadowTypeContact:
 				tex = contactShadowTexture()
@@ -631,16 +891,21 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				if sp == nil || sp.Width <= 0 || sp.Height <= 0 {
 					continue
 				}
-				tex = tm.Get(sp.TextureID)
 				if tex == nil {
-					continue
+					tex = tm.Get(sp.TextureID)
+					if tex == nil {
+						continue
+					}
+					srcMinX, srcMinY, srcMaxX, srcMaxY = resolveSpriteSourceBounds(sp, tex)
 				}
-				srcMinX, srcMinY, srcMaxX, srcMaxY := resolveSpriteSourceBounds(sp, tex)
 				buildProjectedShadowVerticesOffset(
 					&s.quadVerts, t, sp, sh, extraOffset, angle, length,
 					srcMinX, srcMinY, srcMaxX, srcMaxY,
 					drawCol, drawOpacity, toMask,
 				)
+				if toMask && drawOpacity < 0.999 {
+					scaleQuadVertexColor(&s.quadVerts, float32(drawOpacity))
+				}
 			case ShadowTypeDrop:
 				if sp == nil || sp.Width <= 0 || sp.Height <= 0 {
 					continue
@@ -649,7 +914,7 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				if tex == nil {
 					continue
 				}
-				srcMinX, srcMinY, srcMaxX, srcMaxY := resolveSpriteSourceBounds(sp, tex)
+				srcMinX, srcMinY, srcMaxX, srcMaxY = resolveSpriteSourceBounds(sp, tex)
 				buildDropShadowVerticesOffset(
 					&s.quadVerts, t, sp, sh, extraOffset, angle,
 					srcMinX, srcMinY, srcMaxX, srcMaxY,
@@ -660,14 +925,7 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 			}
 
 			if useCull {
-				minX := float64(min(min(s.quadVerts[0].DstX, s.quadVerts[1].DstX), min(s.quadVerts[2].DstX, s.quadVerts[3].DstX)))
-				maxX := float64(max(max(s.quadVerts[0].DstX, s.quadVerts[1].DstX), max(s.quadVerts[2].DstX, s.quadVerts[3].DstX)))
-				minY := float64(min(min(s.quadVerts[0].DstY, s.quadVerts[1].DstY), min(s.quadVerts[2].DstY, s.quadVerts[3].DstY)))
-				maxY := float64(max(max(s.quadVerts[0].DstY, s.quadVerts[1].DstY), max(s.quadVerts[2].DstY, s.quadVerts[3].DstY)))
-				bounds := Rectangle{
-					Min: Vector{X: minX - s.frustumMargin, Y: minY - s.frustumMargin},
-					Max: Vector{X: maxX + s.frustumMargin, Y: maxY + s.frustumMargin},
-				}
+				bounds := quadVertexBounds(&s.quadVerts, s.frustumMargin)
 				if !cam.IsVisible(bounds) {
 					continue
 				}
@@ -727,7 +985,7 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 		s.contactDirectInds = s.contactDirectInds[:0]
 	}
 
-	if useComposited && len(s.maskDrawers) > 0 {
+	if useComposited && sunMaskScale > 0.001 && len(s.maskDrawers) > 0 {
 		if !maskBegun {
 			maskBegun = s.beginMask(rdr, screenW, screenH, useBlur)
 		}
@@ -740,15 +998,110 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 		}
 	}
 
+	if maskBegun && needDeferredSunRescale {
+		s.shadowBatch.Flush()
+		fw := float32(screenW)
+		fh := float32(screenH)
+		k := float32(sunMaskScale)
+		s.screenVerts[0] = ebiten.Vertex{DstX: 0, DstY: 0, SrcX: 0.5, SrcY: 0.5, ColorR: k, ColorG: k, ColorB: k, ColorA: k}
+		s.screenVerts[1] = ebiten.Vertex{DstX: fw, DstY: 0, SrcX: 0.5, SrcY: 0.5, ColorR: k, ColorG: k, ColorB: k, ColorA: k}
+		s.screenVerts[2] = ebiten.Vertex{DstX: fw, DstY: fh, SrcX: 0.5, SrcY: 0.5, ColorR: k, ColorG: k, ColorB: k, ColorA: k}
+		s.screenVerts[3] = ebiten.Vertex{DstX: 0, DstY: fh, SrcX: 0.5, SrcY: 0.5, ColorR: k, ColorG: k, ColorB: k, ColorA: k}
+		s.shadowTarget.DrawTriangles(s.screenVerts[:], s.quadIndices[:], defaultWhiteImage(), &s.scaleMaskOpts)
+	}
+
+	if hasRadialLights && effGlobalOpacity > 0.001 && (len(s.radialCastersBuf) > 0 || len(s.radialMaskDrawers) > 0) {
+		invEff := 1.0 / effGlobalOpacity
+		for ci := range s.radialCastersBuf {
+			c := &s.radialCastersBuf[ci]
+			objPos := Vector{
+				X: c.t.Position.X + c.sh.Offset.X,
+				Y: c.t.Position.Y + c.sh.Offset.Y,
+			}
+			baseLen := 0.80
+			if !c.sh.UseGlobalLight && math.Abs(c.sh.Length) > 0.01 {
+				baseLen = Clamp(math.Abs(c.sh.Length), 0.35, 1.35)
+			}
+			for li := range s.radialLightsBuf {
+				rl := &s.radialLightsBuf[li]
+				if rl.IgnoreEntity != (teishoku.Entity{}) && c.ent == rl.IgnoreEntity {
+					continue
+				}
+				if math.Abs(objPos.X-rl.Pos.X) >= rl.Radius || math.Abs(objPos.Y-rl.Pos.Y) >= rl.Radius {
+					continue
+				}
+				angle, length, rStrength, ok := ComputeRadialShadowProjection(objPos, *rl, baseLen)
+				if !ok {
+					continue
+				}
+				maskAlpha := Clamp(rStrength*invEff, 0.0, 1.0)
+				if maskAlpha <= 0.002 {
+					continue
+				}
+				buildRadialProjectedShadowVerticesOffset(
+					&s.quadVerts, &c.t, &c.sp, &c.sh, s.globalOffset,
+					angle, length, c.srcMinX, c.srcMinY, c.srcMaxX, c.srcMaxY,
+					c.col, maskAlpha,
+				)
+				if useCull {
+					bounds := quadVertexBounds(&s.quadVerts, s.frustumMargin)
+					if !cam.IsVisible(bounds) {
+						continue
+					}
+				}
+				if !maskBegun {
+					maskBegun = s.beginMask(rdr, screenW, screenH, useBlur)
+					if !maskBegun {
+						continue
+					}
+				}
+				s.shadowBatch.AddCustomMeshesWithBlend(s.quadVerts[:], s.quadIndices[:], c.tex, shadowMaskBlend)
+			}
+		}
+
+		if len(s.radialMaskDrawers) > 0 {
+			if maskBegun {
+				s.shadowBatch.Flush()
+			}
+			var camGeoM ebiten.GeoM
+			if vm, hasVM := rdr.GetViewMatrix(); hasVM {
+				camGeoM = vm
+			} else if cam != nil && cam.HasCamera {
+				camGeoM = cam.ViewMatrix
+			}
+			for li := range s.radialLightsBuf {
+				rl := s.radialLightsBuf[li]
+				rl.Strength = Clamp(rl.Strength*invEff, 0.0, 1.0)
+				if rl.Strength <= 0.002 {
+					continue
+				}
+				for _, drawer := range s.radialMaskDrawers {
+					if drawer == nil {
+						continue
+					}
+					if !maskBegun {
+						maskBegun = s.beginMask(rdr, screenW, screenH, useBlur)
+						if !maskBegun {
+							break
+						}
+					}
+					drawer(w, s.shadowTarget, camGeoM, rl)
+				}
+			}
+		}
+	}
+
+	s.radialCastersBuf = s.radialCastersBuf[:0]
+
 	if maskBegun {
 		s.shadowBatch.Flush()
 		rdr.Flush()
-		s.compositeMask(screen, screenW, screenH, useBlur)
+		s.compositeMask(screen, screenW, screenH, useBlur, effGlobalOpacity)
 	}
 }
 
-func (s *ShadowRenderSystem) compositeMask(screen *ebiten.Image, screenW, screenH int, useBlur bool) {
-	a := float32(Clamp(s.globalOpacity, 0.0, 1.0))
+func (s *ShadowRenderSystem) compositeMask(screen *ebiten.Image, screenW, screenH int, useBlur bool, opacity float64) {
+	a := float32(Clamp(opacity, 0.0, 1.0))
 	var tr, tg, tb, ta float32
 	if s.hasGlobalColor {
 		const inv255 = float32(1.0 / 255.0)
@@ -901,18 +1254,21 @@ func buildProjectedShadowVertices(
 	)
 }
 
-func buildProjectedShadowVerticesOffset(
-	dst *[4]ebiten.Vertex,
+type projectedShadowFrame struct {
+	shScaleX, shScaleY float64
+	dstW, effH         float64
+	absESX, absESY     float64
+	lx0, lx1, ly       float64
+	sMinX, sMaxX       float32
+	effSrcMaxY         float32
+}
+
+func resolveProjectedShadowFrame(
 	t *TransformComponent,
 	sp *SpriteComponent,
 	sh *ShadowComponent,
-	extraOffset Vector,
-	angle, length float64,
 	srcMinX, srcMinY, srcMaxX, srcMaxY float32,
-	col color.RGBA,
-	opacity float64,
-	isMask bool,
-) {
+) projectedShadowFrame {
 	shScaleX := sh.Scale.X
 	if shScaleX == 0 {
 		shScaleX = 1
@@ -924,9 +1280,6 @@ func buildProjectedShadowVerticesOffset(
 
 	dstW := float64(sp.Width)
 	dstH := float64(sp.Height)
-	absESX := math.Abs(t.Scale.X)
-	absESY := math.Abs(t.Scale.Y)
-
 	effH := dstH
 	effSrcMaxY := srcMaxY
 	if sh.BottomTrim > 0 && sh.BottomTrim < dstH {
@@ -945,23 +1298,38 @@ func buildProjectedShadowVerticesOffset(
 		sMinX, sMaxX = sMaxX, sMinX
 	}
 
-	if shScaleX != 1 {
-		midX := (lx0 + lx1) * 0.5
-		halfW := (lx1 - lx0) * 0.5 * shScaleX
-		lx0 = midX - halfW
-		lx1 = midX + halfW
+	return projectedShadowFrame{
+		shScaleX:   shScaleX,
+		shScaleY:   shScaleY,
+		dstW:       dstW,
+		effH:       effH,
+		absESX:     math.Abs(t.Scale.X),
+		absESY:     math.Abs(t.Scale.Y),
+		lx0:        lx0,
+		lx1:        lx1,
+		ly:         ly,
+		sMinX:      sMinX,
+		sMaxX:      sMaxX,
+		effSrcMaxY: effSrcMaxY,
 	}
+}
 
-	var bx0, by0, bx1, by1 float64
-	if t.Rotation == 0 {
-		bx0, by0 = lx0, ly
-		bx1, by1 = lx1, ly
-	} else {
+func finalizeProjectedShadowQuad(
+	dst *[4]ebiten.Vertex,
+	t *TransformComponent,
+	sh *ShadowComponent,
+	extraOffset Vector,
+	angle float64,
+	bx0, by0, bx1, by1, skewX, projY float64,
+	sMinX, srcMinY, sMaxX, effSrcMaxY float32,
+	col color.RGBA,
+	opacity float64,
+	isMask bool,
+) {
+	if t.Rotation != 0 {
 		sin, cos := math.Sincos(t.Rotation)
-		bx0 = lx0*cos - ly*sin
-		by0 = lx0*sin + ly*cos
-		bx1 = lx1*cos - ly*sin
-		by1 = lx1*sin + ly*cos
+		bx0, by0 = bx0*cos-by0*sin, bx0*sin+by0*cos
+		bx1, by1 = bx1*cos-by1*sin, bx1*sin+by1*cos
 	}
 
 	elevX := sh.Elevation * angle
@@ -973,8 +1341,6 @@ func buildProjectedShadowVerticesOffset(
 	bx1 += tx
 	by1 += ty
 
-	skewX := dstW * angle * absESX * shScaleX
-	projY := effH * length * absESY * shScaleY
 	tx0 := bx0 + skewX
 	ty0 := by0 + projY
 	tx1 := bx1 + skewX
@@ -1013,6 +1379,71 @@ func buildProjectedShadowVerticesOffset(
 		SrcX: sMinX, SrcY: srcMinY,
 		ColorR: tipR, ColorG: tipG, ColorB: tipB, ColorA: tipA,
 	}
+}
+
+func buildProjectedShadowVerticesOffset(
+	dst *[4]ebiten.Vertex,
+	t *TransformComponent,
+	sp *SpriteComponent,
+	sh *ShadowComponent,
+	extraOffset Vector,
+	angle, length float64,
+	srcMinX, srcMinY, srcMaxX, srcMaxY float32,
+	col color.RGBA,
+	opacity float64,
+	isMask bool,
+) {
+	f := resolveProjectedShadowFrame(t, sp, sh, srcMinX, srcMinY, srcMaxX, srcMaxY)
+	bx0, bx1 := f.lx0, f.lx1
+	if f.shScaleX != 1 {
+		midX := (bx0 + bx1) * 0.5
+		halfW := (bx1 - bx0) * 0.5 * f.shScaleX
+		bx0 = midX - halfW
+		bx1 = midX + halfW
+	}
+	skewX := f.dstW * angle * f.absESX * f.shScaleX
+	projY := f.effH * length * f.absESY * f.shScaleY
+	finalizeProjectedShadowQuad(
+		dst, t, sh, extraOffset, angle,
+		bx0, f.ly, bx1, f.ly, skewX, projY,
+		f.sMinX, srcMinY, f.sMaxX, f.effSrcMaxY,
+		col, opacity, isMask,
+	)
+}
+
+func buildRadialProjectedShadowVerticesOffset(
+	dst *[4]ebiten.Vertex,
+	t *TransformComponent,
+	sp *SpriteComponent,
+	sh *ShadowComponent,
+	extraOffset Vector,
+	angle, length float64,
+	srcMinX, srcMinY, srcMaxX, srcMaxY float32,
+	col color.RGBA,
+	opacity float64,
+) {
+	f := resolveProjectedShadowFrame(t, sp, sh, srcMinX, srcMinY, srcMaxX, srcMaxY)
+	midX := (f.lx0 + f.lx1) * 0.5
+	halfW := (f.lx1 - f.lx0) * 0.5 * f.shScaleX
+
+	mag := math.Hypot(angle, length)
+	dirX, dirY := 0.0, 1.0
+	if mag > 1e-6 {
+		inv := 1.0 / mag
+		dirX, dirY = angle*inv, length*inv
+	}
+	perpX := -dirY * halfW
+	perpY := dirX * halfW * 0.55
+
+	projScale := f.effH * f.absESY
+	skewX := projScale * angle * f.shScaleX
+	projY := projScale * length * f.shScaleY
+	finalizeProjectedShadowQuad(
+		dst, t, sh, extraOffset, angle,
+		midX-perpX, f.ly-perpY, midX+perpX, f.ly+perpY, skewX, projY,
+		f.sMinX, srcMinY, f.sMaxX, f.effSrcMaxY,
+		col, opacity, false,
+	)
 }
 
 // buildDropShadowVertices populates dst with 4 vertices representing an offset

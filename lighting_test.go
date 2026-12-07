@@ -1085,3 +1085,176 @@ func TestOrderedSpriteSystemPointLightShadowFactor(t *testing.T) {
 		t.Fatalf("expected 0 allocations in OrderedSpriteSystem.Draw with LightingSystem, got %.1f", allocs)
 	}
 }
+
+func TestLightingCollectAndCacheShadowLights(t *testing.T) {
+	var nilLS *LightingSystem
+	if got := nilLS.CollectFrameShadowLights(nil, nil); got != nil {
+		t.Fatalf("expected nil CollectFrameShadowLights on nil receiver, got %v", got)
+	}
+	if got := nilLS.CachedShadowLights(); got != nil {
+		t.Fatalf("expected nil CachedShadowLights on nil receiver, got %v", got)
+	}
+
+	w := teishoku.NewWorld(32)
+	cam := &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		ViewBounds: NewRectangle(0, 0, 480, 270),
+	}
+	teishoku.AddResource(w.Resources(), cam)
+
+	playerEnt := teishoku.NewBuilder[TransformComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 100, Y: 120}, Scale: Point{X: 1, Y: 1}},
+	)
+
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	// Active spotlight with offset, daylight config, and IgnoreEntity.
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 100, Y: 120}, Scale: Point{X: 1, Y: 1}},
+		NewSpotLight2D(240, math.Pi/3.0, color.RGBA{R: 255, G: 240, B: 200, A: 255},
+			WithLightDirection(math.Pi/4.0),
+			WithLightOffset(V(10, -5)),
+			WithLightIntensity(1.4),
+			WithLightFalloff(1.6),
+			WithLightCastShadows(true),
+			WithLightDaylightVisible(0.65),
+			WithLightDaylightShadowStrength(0.85),
+			WithLightIgnoreEntity(playerEnt),
+		),
+	)
+	// Active point light.
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 280, Y: 150}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(180, color.RGBA{R: 255, G: 180, B: 90, A: 255},
+			WithLightIntensity(0.9),
+			WithLightCastShadows(true),
+		),
+	)
+	// Excluded lights: CastShadows=false, disabled, zero-intensity, and offscreen culled.
+	whiteCol := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 150, Y: 150}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(150, whiteCol, WithLightCastShadows(false)),
+	)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 150, Y: 150}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(150, whiteCol, WithLightCastShadows(true), WithLightEnabled(false)),
+	)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 150, Y: 150}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(150, whiteCol, WithLightCastShadows(true), WithLightIntensity(0)),
+	)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 2000, Y: 2000}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(150, whiteCol, WithLightCastShadows(true), WithLightIntensity(1.5)),
+	)
+
+	ls := NewLightingSystem()
+	defer ls.Dispose()
+
+	lights := ls.CollectFrameShadowLights(w, cam)
+	if len(lights) != 2 {
+		t.Fatalf("expected exactly 2 active visible shadow lights, got %d (%+v)", len(lights), lights)
+	}
+	spot := lights[0]
+	if !spot.IsSpot || spot.Pos != V(110, 115) || math.Abs(spot.Radius-240) > 1e-6 ||
+		math.Abs(spot.Intensity-1.4) > 1e-6 || math.Abs(spot.Falloff-1.6) > 1e-6 ||
+		math.Abs(spot.SpotDir.X-math.Cos(math.Pi/4.0)) > 1e-6 ||
+		math.Abs(spot.SpotDir.Y-math.Sin(math.Pi/4.0)) > 1e-6 ||
+		math.Abs(spot.CosHalfCone-math.Cos(math.Pi/6.0)) > 1e-6 ||
+		math.Abs(spot.DaylightVisible-0.65) > 1e-6 ||
+		math.Abs(spot.DaylightShadowStrength-0.85) > 1e-6 ||
+		spot.IgnoreEntity != playerEnt {
+		t.Fatalf("unexpected spotlight ShadowLightInfo: %+v", spot)
+	}
+	pt := lights[1]
+	if pt.IsSpot || pt.Pos != V(280, 150) || pt.IgnoreEntity != (teishoku.Entity{}) {
+		t.Fatalf("unexpected point ShadowLightInfo: %+v", pt)
+	}
+
+	cached := ls.CachedShadowLights()
+	if len(cached) != 2 || cached[0] != spot || cached[1] != pt {
+		t.Fatalf("expected CachedShadowLights() to match CollectFrameShadowLights(), got %+v", cached)
+	}
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		got := ls.CollectFrameShadowLights(w, cam)
+		if len(got) != 2 {
+			t.Fatalf("unexpected count inside alloc test: %d", len(got))
+		}
+		_ = ls.CachedShadowLights()
+	}); allocs != 0 {
+		t.Fatalf("expected 0 heap allocations in CollectFrameShadowLights/CachedShadowLights, got %.1f", allocs)
+	}
+}
+
+func TestLightingNightFlashCarvesDaylightShadowBuf(t *testing.T) {
+	w := teishoku.NewWorld(32)
+	cam := &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		ViewBounds: NewRectangle(0, 0, 480, 270),
+	}
+	teishoku.AddResource(w.Resources(), cam)
+
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 14, G: 18, B: 30, A: 255}
+	amb.DaylightFactor = 0.0
+	amb.FlashBoost = 0.0
+
+	teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 220, Y: 135}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(14, WithOccluderOpacity(0.95)),
+	)
+	lightBuilder := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	flashEnt := lightBuilder.NewEntityWith(
+		TransformComponent{Position: Point{X: 120, Y: 135}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(280, color.RGBA{R: 220, G: 235, B: 255, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.6),
+			WithLightDaylightVisible(0.85),
+			WithLightDaylightShadowStrength(0.9),
+		),
+	)
+
+	ls := NewLightingSystem(WithLightingDownsample(0.5), WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	var viewM Matrix
+
+	// 1. Normal night (FlashBoost = 0): daylightShadowBuf MUST stay inactive/unused.
+	_, _, hasDayNight, _ := ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if hasDayNight || ls.daylightShadowBuf != nil || len(ls.dayShadowInds) != 0 {
+		t.Fatalf("expected FlashBoost=0 at night not to trigger daylightShadowBuf (hasDay=%v buf=%v inds=%d)",
+			hasDayNight, ls.daylightShadowBuf != nil, len(ls.dayShadowInds))
+	}
+
+	// 2. Night flash (FlashBoost = 0.85): shadow-casting light with DaylightVisible>0 & DaylightShadowStrength=0.9
+	//    MUST populate daylightShadowBuf with dark ground occluder shadow triangles.
+	amb.FlashBoost = 0.85
+	_, _, hasDayFlash, _ := ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if !hasDayFlash || ls.daylightShadowBuf == nil || len(ls.dayShadowInds) == 0 || len(ls.dayShadowVerts) == 0 {
+		t.Fatalf("expected FlashBoost=0.85 at night to carve daylightShadowBuf (hasDay=%v buf=%v verts=%d inds=%d)",
+			hasDayFlash, ls.daylightShadowBuf != nil, len(ls.dayShadowVerts), len(ls.dayShadowInds))
+	}
+	maxDayAlpha := float32(0)
+	for i := range ls.dayShadowVerts {
+		if ls.dayShadowVerts[i].ColorA > maxDayAlpha {
+			maxDayAlpha = ls.dayShadowVerts[i].ColorA
+		}
+	}
+	if maxDayAlpha <= 0.10 {
+		t.Fatalf("expected substantial flash shadow alpha in dayShadowVerts, got %.4f", maxDayAlpha)
+	}
+
+	// 3. Campfire with DaylightVisible=0 during flash MUST NOT carve daylightShadowBuf.
+	if _, fl := lightBuilder.Get(flashEnt); fl != nil {
+		fl.DaylightVisible = 0.0
+	}
+	_, _, hasDayCampfire, _ := ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if hasDayCampfire {
+		t.Fatal("expected light with DaylightVisible=0 not to carve daylightShadowBuf during flash")
+	}
+}

@@ -50,6 +50,21 @@ type Light2DComponent struct {
 	Enabled                bool
 }
 
+// ShadowLightInfo describes an active visible shadow-casting 2D light gathered
+// for the current frame.
+type ShadowLightInfo struct {
+	Pos                    Vector
+	Radius                 float64
+	Intensity              float64
+	Falloff                float64
+	IsSpot                 bool
+	SpotDir                Vector
+	CosHalfCone            float64
+	DaylightVisible        float64
+	DaylightShadowStrength float64
+	IgnoreEntity           teishoku.Entity
+}
+
 // Light2DOption configures a Light2DComponent during construction.
 type Light2DOption func(*Light2DComponent)
 

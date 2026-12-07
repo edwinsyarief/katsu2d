@@ -1,6 +1,10 @@
 package katsu2d
 
-import "image/color"
+import (
+	"image/color"
+
+	"github.com/edwinsyarief/teishoku"
+)
 
 // ShadowType selects how a ShadowComponent renders a shadow or reflection.
 type ShadowType int
@@ -175,4 +179,16 @@ func NewShadowLightComponent(angle, length, opacity float64, opts ...ShadowLight
 		}
 	}
 	return l
+}
+
+// RadialShadowLight describes an active 2D point or directional spotlight used
+// to project 360-degree radial silhouettes inside ShadowRenderSystem.
+type RadialShadowLight struct {
+	Pos          Vector
+	Radius       float64
+	Strength     float64 // [0..1] shadow opacity/strength contribution
+	IsSpot       bool
+	SpotDir      Vector
+	CosHalfCone  float64
+	IgnoreEntity teishoku.Entity
 }

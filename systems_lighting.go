@@ -232,9 +232,10 @@ type LightingSystem struct {
 	occludersBuf       []collectedOccluder
 	hasCanopyOccluders bool
 	hidingCanopies     []hidingCanopyEntry
-	canopyMaskDrawers  []CanopyMaskDrawer
-	frameShadowLights  []cachedShadowLight
-	frameAmbientLum    float64
+	canopyMaskDrawers    []CanopyMaskDrawer
+	frameShadowLights    []cachedShadowLight
+	exportedShadowLights []ShadowLightInfo
+	frameAmbientLum      float64
 	lightFrameValid    bool
 	polyVertsBuf       []Vector
 	chainVertsBuf      []Vector
@@ -277,8 +278,9 @@ func NewLightingSystem(opts ...LightingOption) *LightingSystem {
 		bloomStrength:     defaultLightingBloomStrength,
 		maxVisibleLights:  defaultLightingMaxVisibleLights,
 		enabled:           true,
-		occludersBuf:      make([]collectedOccluder, 0, 128),
-		frameShadowLights: make([]cachedShadowLight, 0, 16),
+		occludersBuf:         make([]collectedOccluder, 0, 128),
+		frameShadowLights:    make([]cachedShadowLight, 0, 16),
+		exportedShadowLights: make([]ShadowLightInfo, 0, 16),
 		polyVertsBuf:      make([]Vector, 0, 512),
 		chainVertsBuf:     make([]Vector, 0, 256),
 		chainRadiiBuf:     make([]float64, 0, 256),
@@ -501,6 +503,7 @@ func (s *LightingSystem) Dispose() {
 	s.splitActive = false
 	s.lightFrameValid = false
 	s.frameShadowLights = s.frameShadowLights[:0]
+	s.exportedShadowLights = s.exportedShadowLights[:0]
 }
 
 // Initialize binds the system's ECS filters and world resource handles.
@@ -576,7 +579,12 @@ func lerpAmbientRGBA(a, b color.RGBA, t float64) color.RGBA {
 	}
 }
 
-func (s *LightingSystem) resolveAmbientAndDaylight(w *teishoku.World, _ *ActiveCamera) (color.RGBA, float64) {
+func (s *LightingSystem) resolveAmbientAndDaylight(w *teishoku.World, cam *ActiveCamera) (color.RGBA, float64) {
+	ambient, daylight, _ := s.resolveAmbientAndDaylightWithFlash(w, cam)
+	return ambient, daylight
+}
+
+func (s *LightingSystem) resolveAmbientAndDaylightWithFlash(w *teishoku.World, _ *ActiveCamera) (color.RGBA, float64, float64) {
 	ambient := s.ambientColor
 	ambient.A = 255
 	var daylight float64
@@ -621,7 +629,7 @@ func (s *LightingSystem) resolveAmbientAndDaylight(w *teishoku.World, _ *ActiveC
 		ambient.A = 255
 	}
 
-	return ambient, daylight
+	return ambient, daylight, flashBoost
 }
 
 // collectOccluders gathers all enabled visible occluders into pre-allocated slices (zero allocs).
@@ -994,34 +1002,79 @@ func ambientLuminanceFloor(ambient color.RGBA) float64 {
 	return lum
 }
 
+func resolveLightIntensityAndFalloff(l *Light2DComponent, elapsed float64) (intensity, falloff float64) {
+	intensity = l.Intensity
+	if l.FlickerAmp > 0 && l.FlickerSpeed > 0 {
+		ph := elapsed*l.FlickerSpeed + l.FlickerPhase
+		mod := 1.0 + l.FlickerAmp*(0.6*math.Sin(ph)+0.4*math.Sin(ph*2.37+l.FlickerPhase*1.7))
+		intensity *= math.Max(0.05, mod)
+	}
+	falloff = l.Falloff
+	if falloff <= 0.05 {
+		falloff = defaultLightFalloff
+	}
+	return intensity, falloff
+}
+
+func resolveSpotConeParams(l *Light2DComponent) (isSpot bool, spotDirX, spotDirY, cosOuter, cosInner, invConeSpan float64) {
+	spotDirX, spotDirY = 1.0, 0.0
+	cosOuter, cosInner, invConeSpan = -1.0, 0.0, 1.0
+	if l.Kind != Light2DSpot {
+		return false, spotDirX, spotDirY, cosOuter, cosInner, invConeSpan
+	}
+	cone := l.ConeAngle
+	if cone <= 0 {
+		cone = defaultLightConeAngle
+	}
+	halfCone := Clamp(cone, 0.05, math.Pi*2.0) * 0.5
+	if halfCone >= math.Pi-0.01 {
+		return false, spotDirX, spotDirY, cosOuter, cosInner, invConeSpan
+	}
+	isSpot = true
+	sinD, cosD := math.Sincos(l.Direction)
+	spotDirX, spotDirY = cosD, sinD
+	cosOuter = math.Cos(halfCone)
+	innerHalf := halfCone * (1.0 - Clamp(l.SoftEdge, 0.0, 0.98))
+	cosInner = math.Cos(innerHalf)
+	if cosInner < cosOuter+0.001 {
+		cosInner = cosOuter + 0.001
+	}
+	invConeSpan = 1.0 / (cosInner - cosOuter)
+	return isSpot, spotDirX, spotDirY, cosOuter, cosInner, invConeSpan
+}
+
+func buildShadowLightInfo(
+	lightPos Vector,
+	l *Light2DComponent,
+	intensity, falloff float64,
+	isSpot bool,
+	spotDirX, spotDirY, cosOuter float64,
+) ShadowLightInfo {
+	var ignoreEnt teishoku.Entity
+	if l.HasIgnoreEntity {
+		ignoreEnt = l.IgnoreEntity
+	}
+	return ShadowLightInfo{
+		Pos:                    lightPos,
+		Radius:                 l.Radius,
+		Intensity:              intensity,
+		Falloff:                falloff,
+		IsSpot:                 isSpot,
+		SpotDir:                Vector{X: spotDirX, Y: spotDirY},
+		CosHalfCone:            cosOuter,
+		DaylightVisible:        Clamp(l.DaylightVisible, 0.0, 1.0),
+		DaylightShadowStrength: Clamp(l.DaylightShadowStrength, 0.0, 1.0),
+		IgnoreEntity:           ignoreEnt,
+	}
+}
+
 func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComponent, intensity, falloff float64) {
 	if l == nil || !l.Enabled || !l.CastShadows || l.Radius <= 0.5 || intensity <= 0.001 {
 		return
 	}
 	radius := l.Radius
 	invRadius := 1.0 / radius
-	isSpot := false
-	spotDirX, spotDirY := 1.0, 0.0
-	cosOuter, cosInner, invConeSpan := -1.0, 0.0, 1.0
-	if l.Kind == Light2DSpot {
-		cone := l.ConeAngle
-		if cone <= 0 {
-			cone = defaultLightConeAngle
-		}
-		halfCone := Clamp(cone, 0.05, math.Pi*2.0) * 0.5
-		if halfCone < math.Pi-0.01 {
-			isSpot = true
-			sinD, cosD := math.Sincos(l.Direction)
-			spotDirX, spotDirY = cosD, sinD
-			cosOuter = math.Cos(halfCone)
-			innerHalf := halfCone * (1.0 - Clamp(l.SoftEdge, 0.0, 0.98))
-			cosInner = math.Cos(innerHalf)
-			if cosInner < cosOuter+0.001 {
-				cosInner = cosOuter + 0.001
-			}
-			invConeSpan = 1.0 / (cosInner - cosOuter)
-		}
-	}
+	isSpot, spotDirX, spotDirY, cosOuter, cosInner, invConeSpan := resolveSpotConeParams(l)
 	s.frameShadowLights = append(s.frameShadowLights, cachedShadowLight{
 		posX:            lightPos.X,
 		posY:            lightPos.Y,
@@ -1039,10 +1092,14 @@ func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComp
 		hasIgnoreEntity: l.HasIgnoreEntity,
 		ignoreEntity:    l.IgnoreEntity,
 	})
+	s.exportedShadowLights = append(s.exportedShadowLights, buildShadowLightInfo(
+		lightPos, l, intensity, falloff, isSpot, spotDirX, spotDirY, cosOuter,
+	))
 }
 
 func (s *LightingSystem) collectFrameShadowLights(cam *ActiveCamera) {
 	s.frameShadowLights = s.frameShadowLights[:0]
+	s.exportedShadowLights = s.exportedShadowLights[:0]
 	if s.lightFilter == nil {
 		return
 	}
@@ -1060,19 +1117,69 @@ func (s *LightingSystem) collectFrameShadowLights(cam *ActiveCamera) {
 			if useCull && !cam.IsPointVisible(lightPos, l.Radius+16.0) {
 				continue
 			}
-			intensity := l.Intensity
-			if l.FlickerAmp > 0 && l.FlickerSpeed > 0 {
-				ph := s.elapsed*l.FlickerSpeed + l.FlickerPhase
-				mod := 1.0 + l.FlickerAmp*(0.6*math.Sin(ph)+0.4*math.Sin(ph*2.37+l.FlickerPhase*1.7))
-				intensity *= math.Max(0.05, mod)
-			}
-			falloff := l.Falloff
-			if falloff <= 0.05 {
-				falloff = defaultLightFalloff
-			}
+			intensity, falloff := resolveLightIntensityAndFalloff(l, s.elapsed)
 			s.appendCachedShadowLight(lightPos, l, intensity, falloff)
 		}
 	}
+}
+
+// CollectFrameShadowLights gathers all enabled, visible shadow-casting 2D lights into
+// a pre-allocated slice (zero heap allocations after warmup) so ShadowRenderSystem can align
+// projected shadows with live point/spot lights even before LightingSystem draws.
+func (s *LightingSystem) CollectFrameShadowLights(w *teishoku.World, cam *ActiveCamera) []ShadowLightInfo {
+	if s == nil || !s.enabled {
+		return nil
+	}
+	if !s.initialized && w != nil {
+		s.Initialize(w)
+	}
+	s.exportedShadowLights = s.exportedShadowLights[:0]
+	if s.lightFilter == nil {
+		return s.exportedShadowLights
+	}
+	if cam == nil {
+		cam = s.camHandle.Get()
+		if cam == nil && w != nil {
+			if c := GetActiveCamera(w); c != nil {
+				s.camHandle = teishoku.UseResource[ActiveCamera](w.Resources())
+				cam = c
+			}
+		}
+	}
+	useCull := cam != nil && cam.HasCamera
+	chunks := s.lightFilter.Chunks()
+	for chunks.Next() {
+		transforms, lights := chunks.Get()
+		for i := range lights {
+			l := &lights[i]
+			if !l.Enabled || !l.CastShadows || l.Radius <= 0.5 || l.Intensity <= 0.001 {
+				continue
+			}
+			t := &transforms[i]
+			lightPos := V(t.Position.X+l.Offset.X, t.Position.Y+l.Offset.Y)
+			if useCull && !cam.IsPointVisible(lightPos, l.Radius+16.0) {
+				continue
+			}
+			intensity, falloff := resolveLightIntensityAndFalloff(l, s.elapsed)
+			if intensity <= 0.001 {
+				continue
+			}
+			isSpot, spotDirX, spotDirY, cosOuter, _, _ := resolveSpotConeParams(l)
+			s.exportedShadowLights = append(s.exportedShadowLights, buildShadowLightInfo(
+				lightPos, l, intensity, falloff, isSpot, spotDirX, spotDirY, cosOuter,
+			))
+		}
+	}
+	return s.exportedShadowLights
+}
+
+// CachedShadowLights returns the shadow-casting lights collected by the most recent
+// CollectFrameShadowLights or renderLightmaps call without re-scanning ECS chunks.
+func (s *LightingSystem) CachedShadowLights() []ShadowLightInfo {
+	if s == nil {
+		return nil
+	}
+	return s.exportedShadowLights
 }
 
 // PointLightShadowFactor evaluates 2.5D ground-root point/spot shadow occlusion at ground position
@@ -2361,7 +2468,11 @@ func (s *LightingSystem) renderLightmaps(
 	buildObjectLightmap bool,
 ) (lw, lh int, hasDaylightShadows, hasAdditive bool) {
 	sw, sh := screenBounds.Dx(), screenBounds.Dy()
-	ambient, daylightFactor := s.resolveAmbientAndDaylight(w, cam)
+	ambient, daylightFactor, flashBoost := s.resolveAmbientAndDaylightWithFlash(w, cam)
+	effDaylight := daylightFactor
+	if flashBoost > 0.02 {
+		effDaylight = math.Max(daylightFactor, Clamp(flashBoost*1.15, 0.0, 1.0))
+	}
 	lw, lh = s.ensureTargets(sw, sh, buildObjectLightmap)
 
 	lm := lightmapTransform{
@@ -2391,6 +2502,7 @@ func (s *LightingSystem) renderLightmaps(
 	}
 	s.collectOccluders(cam)
 	s.frameShadowLights = s.frameShadowLights[:0]
+	s.exportedShadowLights = s.exportedShadowLights[:0]
 	s.frameAmbientLum = ambientLuminanceFloor(ambient)
 	s.lightFrameValid = true
 
@@ -2451,12 +2563,7 @@ func (s *LightingSystem) renderLightmaps(
 			renderedLights++
 
 			// Compute organic flicker modulation.
-			intensity := l.Intensity
-			if l.FlickerAmp > 0 && l.FlickerSpeed > 0 {
-				ph := s.elapsed*l.FlickerSpeed + l.FlickerPhase
-				mod := 1.0 + l.FlickerAmp*(0.6*math.Sin(ph)+0.4*math.Sin(ph*2.37+l.FlickerPhase*1.7))
-				intensity *= math.Max(0.05, mod)
-			}
+			intensity, falloff := resolveLightIntensityAndFalloff(l, s.elapsed)
 
 			const inv255 = float32(1.0 / 255.0)
 			ca := float32(l.Color.A) * inv255
@@ -2470,10 +2577,6 @@ func (s *LightingSystem) renderLightmaps(
 			s.uLightColor[1] = float32(l.Color.G) * inv255 * ca
 			s.uLightColor[2] = float32(l.Color.B) * inv255 * ca
 			s.uIntensity[0] = float32(intensity)
-			falloff := l.Falloff
-			if falloff <= 0.05 {
-				falloff = defaultLightFalloff
-			}
 			s.uFalloff[0] = float32(falloff)
 
 			var spotDir Vector
@@ -2513,18 +2616,18 @@ func (s *LightingSystem) renderLightmaps(
 			s.lightQuadVerts[2] = ebiten.Vertex{DstX: rx1, DstY: ry1, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1}
 			s.lightQuadVerts[3] = ebiten.Vertex{DstX: rx0, DstY: ry1, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1}
 
-			wantDaylightBeam := daylightFactor > 0.25 && l.DaylightVisible > 0.01
+			wantDaylightBeam := effDaylight > 0.25 && l.DaylightVisible > 0.01
 			wantDaylightShadow := wantDaylightBeam && l.CastShadows && l.DaylightShadowStrength > 0.01
 			nightBloom := s.bloomStrength * (1.0 - daylightFactor*0.85) * 0.45
 			dayBeam := 0.0
 			if wantDaylightBeam {
-				dayBeam = l.DaylightVisible * daylightFactor * 0.22 * Clamp(intensity, 0.5, 2.4)
+				dayBeam = l.DaylightVisible * effDaylight * 0.22 * Clamp(intensity, 0.5, 2.4)
 			}
 			addWeight := float32(math.Max(nightBloom, dayBeam))
 
 			hasCarvedShadows := false
 			if l.CastShadows && len(s.occludersBuf) > 0 && lmRadius >= 4.0 {
-				s.buildLightShadows(lightPos, l, spotDir, halfCone, &lm, wantDaylightShadow, daylightFactor)
+				s.buildLightShadows(lightPos, l, spotDir, halfCone, &lm, wantDaylightShadow, effDaylight)
 				hasCarvedShadows = len(s.shadowInds) > 0
 				if wantDaylightShadow && len(s.dayShadowInds) > 0 {
 					s.daylightShadowBuf = ensureOffscreenImage(s.daylightShadowBuf, lw, lh)
