@@ -75,6 +75,7 @@ type WorldGenConfig struct {
 	Biomes       []BiomeDef
 	Classifier   BiomeClassifier
 	PostGenerate func(g *WorldGenerator)
+	ParamsHash   string
 }
 
 // WorldChunk holds tile, biome, streaming, and GPU backing state for a single
@@ -130,16 +131,19 @@ func (c *WorldChunk) Bounds() Rectangle {
 }
 
 type worldSaveFile struct {
-	Version   int      `json:"version"`
-	WorldName string   `json:"world_name"`
-	Seed      int64    `json:"seed"`
-	ChunksX   int      `json:"chunks_x"`
-	ChunksY   int      `json:"chunks_y"`
-	ChunkSize int      `json:"chunk_size"`
-	TileSize  int      `json:"tile_size"`
-	TilesRLE  []uint32 `json:"tiles_rle"`
-	BiomesRLE []uint32 `json:"biomes_rle"`
+	Version    int      `json:"version"`
+	WorldName  string   `json:"world_name"`
+	Seed       int64    `json:"seed"`
+	ParamsHash string   `json:"params_hash,omitempty"`
+	ChunksX    int      `json:"chunks_x"`
+	ChunksY    int      `json:"chunks_y"`
+	ChunkSize  int      `json:"chunk_size"`
+	TileSize   int      `json:"tile_size"`
+	TilesRLE   []uint32 `json:"tiles_rle"`
+	BiomesRLE  []uint32 `json:"biomes_rle"`
 }
+
+var errWorldCacheMismatch = errors.New("katsu2d: world cache mismatch")
 
 // WorldGenerator manages deterministic multi-octave OpenSimplex biome world
 // generation, RLE JSON persistence, runtime tile edits, and minimap rendering.
@@ -173,11 +177,12 @@ func NewWorldGenerator(cfg WorldGenConfig) (*WorldGenerator, error) {
 
 	if g.cachePath != "" {
 		if _, err := os.Stat(g.cachePath); err == nil {
-			if err := g.loadFromCache(); err != nil {
+			if err := g.loadFromCache(); err == nil {
+				g.loadedFromCache = true
+				return g, nil
+			} else if !errors.Is(err, errWorldCacheMismatch) {
 				return nil, err
 			}
-			g.loadedFromCache = true
-			return g, nil
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("katsu2d: stat world cache %q: %w", g.cachePath, err)
 		}
@@ -225,15 +230,22 @@ func (g *WorldGenerator) Seed() int64 {
 	return g.config.Seed
 }
 
-// WorldPixelSize returns the full world dimensions in pixels (width, height).
+// WorldPixelSize returns the full world dimensions in pixels (width, height),
+// or (0, 0) if g is nil.
 func (g *WorldGenerator) WorldPixelSize() (float64, float64) {
-	w := float64(g.config.ChunksX * g.config.ChunkSize * g.config.TileSize)
-	h := float64(g.config.ChunksY * g.config.ChunkSize * g.config.TileSize)
-	return w, h
+	if g == nil {
+		return 0, 0
+	}
+	w, h := g.WorldTileSize()
+	return float64(w * g.config.TileSize), float64(h * g.config.TileSize)
 }
 
-// WorldTileSize returns the full world dimensions in tiles (width, height).
+// WorldTileSize returns the full world dimensions in tiles (width, height),
+// or (0, 0) if g is nil.
 func (g *WorldGenerator) WorldTileSize() (int, int) {
+	if g == nil {
+		return 0, 0
+	}
 	return g.config.ChunksX * g.config.ChunkSize, g.config.ChunksY * g.config.ChunkSize
 }
 
@@ -384,15 +396,16 @@ func (g *WorldGenerator) Save() error {
 
 	tilesRLE, biomesRLE := g.encodeRLE()
 	save := worldSaveFile{
-		Version:   worldSaveVersion,
-		WorldName: g.config.WorldName,
-		Seed:      g.config.Seed,
-		ChunksX:   g.config.ChunksX,
-		ChunksY:   g.config.ChunksY,
-		ChunkSize: g.config.ChunkSize,
-		TileSize:  g.config.TileSize,
-		TilesRLE:  tilesRLE,
-		BiomesRLE: biomesRLE,
+		Version:    worldSaveVersion,
+		WorldName:  g.config.WorldName,
+		Seed:       g.config.Seed,
+		ParamsHash: g.config.ParamsHash,
+		ChunksX:    g.config.ChunksX,
+		ChunksY:    g.config.ChunksY,
+		ChunkSize:  g.config.ChunkSize,
+		TileSize:   g.config.TileSize,
+		TilesRLE:   tilesRLE,
+		BiomesRLE:  biomesRLE,
 	}
 
 	data, err := json.Marshal(save)
@@ -709,6 +722,14 @@ func (g *WorldGenerator) loadFromCache() error {
 
 	if save.Version != worldSaveVersion {
 		return fmt.Errorf("katsu2d: unsupported world cache version %d (want %d)", save.Version, worldSaveVersion)
+	}
+	if g.config.ParamsHash != "" {
+		if save.ParamsHash != g.config.ParamsHash {
+			return errWorldCacheMismatch
+		}
+		if g.config.Seed != 0 && save.Seed != g.config.Seed {
+			return errWorldCacheMismatch
+		}
 	}
 	if save.ChunksX != g.config.ChunksX ||
 		save.ChunksY != g.config.ChunksY ||
