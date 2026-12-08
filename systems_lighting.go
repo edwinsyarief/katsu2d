@@ -253,7 +253,11 @@ type LightingSystem struct {
 	shadowDrawOpts    ebiten.DrawTrianglesOptions
 	dayShadowDrawOpts ebiten.DrawTrianglesOptions
 	canopyCarveOpts   ebiten.DrawImageOptions
+	spriteCarveOpts   ebiten.DrawTrianglesOptions
 	imgOpts           ebiten.DrawImageOptions
+
+	spriteCarveVerts [4]ebiten.Vertex
+	lastCasterCarves int
 
 	uLightPos     []float32
 	uLightRadius  []float32
@@ -315,6 +319,9 @@ func NewLightingSystem(opts ...LightingOption) *LightingSystem {
 	s.shadowDrawOpts.Address = ebiten.AddressUnsafe
 	s.dayShadowDrawOpts.Blend = ebiten.BlendSourceOver
 	s.dayShadowDrawOpts.Address = ebiten.AddressUnsafe
+	s.spriteCarveOpts.Blend = ebiten.BlendDestinationOut
+	s.spriteCarveOpts.Address = ebiten.AddressUnsafe
+	s.spriteCarveOpts.Filter = ebiten.FilterNearest
 
 	for _, opt := range opts {
 		if opt != nil {
@@ -2505,6 +2512,7 @@ func (s *LightingSystem) renderLightmaps(
 	s.exportedShadowLights = s.exportedShadowLights[:0]
 	s.frameAmbientLum = ambientLuminanceFloor(ambient)
 	s.lightFrameValid = true
+	s.lastCasterCarves = 0
 
 	shader := getLight2DShader()
 	whiteDot := defaultWhiteImage()
@@ -2644,7 +2652,15 @@ func (s *LightingSystem) renderLightmaps(
 
 			hasHidingCanopy := buildObjectLightmap && l.YSorted && s.collectHidingCanopies(Vector(t.Position), lightPos)
 			hasCanopyDrawers := buildObjectLightmap && l.YSorted && len(s.canopyMaskDrawers) > 0
-			needCustomObjCarve := buildObjectLightmap && (hasHidingCanopy || hasCanopyDrawers)
+			var casterT *TransformComponent
+			var casterSP *SpriteComponent
+			var casterImg *ebiten.Image
+			var casterCarveAlpha float32
+			hasCasterCarve := false
+			if buildObjectLightmap && l.Kind == Light2DSpot && halfCone < math.Pi-0.01 {
+				casterT, casterSP, casterImg, casterCarveAlpha, hasCasterCarve = s.resolveCarvableIgnoreSprite(w, l, spotDir)
+			}
+			needCustomObjCarve := buildObjectLightmap && (hasHidingCanopy || hasCanopyDrawers || hasCasterCarve)
 
 			if !hasCarvedShadows {
 				// Zero-copy direct-draw fast path for unshadowed lights (fireflies, distant lights, open campfires):
@@ -2659,20 +2675,11 @@ func (s *LightingSystem) renderLightmaps(
 						clipRect := image.Rect(int(rx0), int(ry0), int(rx1), int(ry1))
 						subLight := s.singleLightBuf.SubImage(clipRect).(*ebiten.Image)
 						subLight.Clear()
-						s.lightShaderOpts.Blend = ebiten.BlendCopy
-						s.singleLightBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
-						if hasHidingCanopy {
-							s.carveHidingCanopies(&lm)
-						}
-						if hasCanopyDrawers {
-							s.runCanopyMaskDrawers(w, subLight, &lm, cam, lightPos, l.Radius)
-						}
-						s.imgOpts.GeoM.Reset()
-						s.imgOpts.GeoM.Translate(float64(clipRect.Min.X), float64(clipRect.Min.Y))
-						s.imgOpts.ColorScale.Reset()
-						s.imgOpts.Blend = ebiten.BlendLighter
-						s.imgOpts.Filter = ebiten.FilterNearest
-						s.objectLightmapBuf.DrawImage(subLight, &s.imgOpts)
+						s.compositeCustomObjectLight(
+							w, subLight, clipRect, shader, &lm, cam, lightPos, l.Radius,
+							hasHidingCanopy, hasCanopyDrawers, hasCasterCarve,
+							casterT, casterSP, casterImg, casterCarveAlpha,
+						)
 						s.lightShaderOpts.Blend = ebiten.BlendLighter
 					}
 				}
@@ -2698,7 +2705,7 @@ func (s *LightingSystem) renderLightmaps(
 			s.lightShaderOpts.Blend = ebiten.BlendCopy
 			s.singleLightBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
 
-			// 2. When running split-layer lighting and no foreground canopy masks apply,
+			// 2. When running split-layer lighting and no foreground canopy/caster masks apply,
 			// accumulate unshadowed light onto objectLightmapBuf BEFORE carving dynamic 2D ground shadows.
 			if buildObjectLightmap && !needCustomObjCarve {
 				s.imgOpts.GeoM.Reset()
@@ -2735,23 +2742,14 @@ func (s *LightingSystem) renderLightmaps(
 				s.additiveBuf.DrawImage(subLight, &s.imgOpts)
 			}
 
-			// 6. Per-canopy silhouette occlusion for YSorted lights: erases only foreground hiding canopies
-			// (plus registered CanopyMaskDrawer silhouettes) before accumulating into objectLightmapBuf.
+			// 6. Per-canopy silhouette occlusion for YSorted lights (plus caster silhouette carving
+			// for directional spotlights with IgnoreEntity) before accumulating into objectLightmapBuf.
 			if needCustomObjCarve {
-				s.lightShaderOpts.Blend = ebiten.BlendCopy
-				s.singleLightBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
-				if hasHidingCanopy {
-					s.carveHidingCanopies(&lm)
-				}
-				if hasCanopyDrawers {
-					s.runCanopyMaskDrawers(w, subLight, &lm, cam, lightPos, l.Radius)
-				}
-				s.imgOpts.GeoM.Reset()
-				s.imgOpts.GeoM.Translate(float64(clipRect.Min.X), float64(clipRect.Min.Y))
-				s.imgOpts.ColorScale.Reset()
-				s.imgOpts.Blend = ebiten.BlendLighter
-				s.imgOpts.Filter = ebiten.FilterNearest
-				s.objectLightmapBuf.DrawImage(subLight, &s.imgOpts)
+				s.compositeCustomObjectLight(
+					w, subLight, clipRect, shader, &lm, cam, lightPos, l.Radius,
+					hasHidingCanopy, hasCanopyDrawers, hasCasterCarve,
+					casterT, casterSP, casterImg, casterCarveAlpha,
+				)
 			}
 		}
 	}
@@ -2963,6 +2961,170 @@ func computeLightmapGeoM(lm *lightmapTransform) ebiten.GeoM {
 	return lmGeoM
 }
 
+func (s *LightingSystem) resolveTextureManager(w *teishoku.World) *TextureManager {
+	tm := s.tmHandle.Get()
+	if tm == nil && w != nil {
+		if res, _ := teishoku.GetResource[TextureManager](w.Resources()); res != nil {
+			s.tmHandle = teishoku.UseResource[TextureManager](w.Resources())
+			tm = res
+		}
+	}
+	return tm
+}
+
+// resolveCarvableIgnoreSprite returns the caster sprite/transform/texture and carve alpha
+// for a directional spotlight with an IgnoreEntity so its own silhouette is carved out of
+// objectLightmapBuf without darkening the ground ahead of it:
+//   - N / NW / NE (spotDir.Y < -0.15): carveAlpha = 1.0 (100% opaque back/head/pack in front of the ground beam)
+//   - S / SE / SW / E / W (spotDir.Y >= -0.15): carveAlpha = 0.88 (eliminates horizontal self-lighting seam
+//     across the caster's lower body while leaving a soft 12% bounce)
+func (s *LightingSystem) resolveCarvableIgnoreSprite(
+	w *teishoku.World,
+	l *Light2DComponent,
+	spotDir Vector,
+) (*TransformComponent, *SpriteComponent, *ebiten.Image, float32, bool) {
+	if l == nil || l.Kind != Light2DSpot {
+		return nil, nil, nil, 0, false
+	}
+	if l.IgnoreEntity == (teishoku.Entity{}) || s.tsBuilder == nil {
+		return nil, nil, nil, 0, false
+	}
+	t, sp := s.tsBuilder.Get(l.IgnoreEntity)
+	if t == nil || sp == nil || sp.Width <= 0 || sp.Height <= 0 {
+		return nil, nil, nil, 0, false
+	}
+	tm := s.resolveTextureManager(w)
+	if tm == nil {
+		return nil, nil, nil, 0, false
+	}
+	img := tm.Get(sp.TextureID)
+	if img == nil {
+		return nil, nil, nil, 0, false
+	}
+	carveAlpha := float32(0.88)
+	if spotDir.Y < -0.15 {
+		carveAlpha = 1.0
+	}
+	return t, sp, img, carveAlpha, true
+}
+
+func (s *LightingSystem) buildSpriteCarveQuad(
+	t *TransformComponent,
+	sp *SpriteComponent,
+	img *ebiten.Image,
+	lm *lightmapTransform,
+	alpha float32,
+) bool {
+	if t == nil || sp == nil || img == nil || lm == nil || sp.Width <= 0 || sp.Height <= 0 || alpha <= 0 {
+		return false
+	}
+	sMinX, sMinY, sMaxX, sMaxY := resolveSpriteSourceBounds(sp, img)
+	if sMaxX <= sMinX || sMaxY <= sMinY {
+		return false
+	}
+	sx, sy := t.Scale.X, t.Scale.Y
+	if sx == 0 {
+		sx = 1
+	}
+	if sy == 0 {
+		sy = 1
+	}
+	tx := t.Position.X - t.Origin.X
+	ty := t.Position.Y - t.Origin.Y
+	x0 := -t.Offset.X * sx
+	y0 := -t.Offset.Y * sy
+	x1 := (float64(sp.Width) - t.Offset.X) * sx
+	y1 := (float64(sp.Height) - t.Offset.Y) * sy
+
+	var p0x, p0y, p1x, p1y, p2x, p2y, p3x, p3y float64
+	if t.Rotation == 0 {
+		p0x, p0y = x0+tx, y0+ty
+		p1x, p1y = x1+tx, y0+ty
+		p2x, p2y = x1+tx, y1+ty
+		p3x, p3y = x0+tx, y1+ty
+	} else {
+		sinR, cosR := math.Sincos(t.Rotation)
+		x0c, x0s := x0*cosR, x0*sinR
+		x1c, x1s := x1*cosR, x1*sinR
+		y0c, y0s := y0*cosR, y0*sinR
+		y1c, y1s := y1*cosR, y1*sinR
+		p0x, p0y = x0c-y0s+tx, x0s+y0c+ty
+		p1x, p1y = x1c-y0s+tx, x1s+y0c+ty
+		p2x, p2y = x1c-y1s+tx, x1s+y1c+ty
+		p3x, p3y = x0c-y1s+tx, x0s+y1c+ty
+	}
+
+	dx0, dy0 := lm.worldToLightmap(p0x, p0y)
+	dx1, dy1 := lm.worldToLightmap(p1x, p1y)
+	dx2, dy2 := lm.worldToLightmap(p2x, p2y)
+	dx3, dy3 := lm.worldToLightmap(p3x, p3y)
+
+	s.spriteCarveVerts[0] = ebiten.Vertex{DstX: dx0, DstY: dy0, SrcX: sMinX, SrcY: sMinY, ColorR: alpha, ColorG: alpha, ColorB: alpha, ColorA: alpha}
+	s.spriteCarveVerts[1] = ebiten.Vertex{DstX: dx1, DstY: dy1, SrcX: sMaxX, SrcY: sMinY, ColorR: alpha, ColorG: alpha, ColorB: alpha, ColorA: alpha}
+	s.spriteCarveVerts[2] = ebiten.Vertex{DstX: dx2, DstY: dy2, SrcX: sMaxX, SrcY: sMaxY, ColorR: alpha, ColorG: alpha, ColorB: alpha, ColorA: alpha}
+	s.spriteCarveVerts[3] = ebiten.Vertex{DstX: dx3, DstY: dy3, SrcX: sMinX, SrcY: sMaxY, ColorR: alpha, ColorG: alpha, ColorB: alpha, ColorA: alpha}
+	return true
+}
+
+func (s *LightingSystem) carveEntitySprite(
+	target *ebiten.Image,
+	t *TransformComponent,
+	sp *SpriteComponent,
+	img *ebiten.Image,
+	lm *lightmapTransform,
+	alpha float32,
+) bool {
+	if target == nil || !s.buildSpriteCarveQuad(t, sp, img, lm, alpha) {
+		return false
+	}
+	cb := target.Bounds()
+	minX := min(min(s.spriteCarveVerts[0].DstX, s.spriteCarveVerts[1].DstX), min(s.spriteCarveVerts[2].DstX, s.spriteCarveVerts[3].DstX))
+	maxX := max(max(s.spriteCarveVerts[0].DstX, s.spriteCarveVerts[1].DstX), max(s.spriteCarveVerts[2].DstX, s.spriteCarveVerts[3].DstX))
+	minY := min(min(s.spriteCarveVerts[0].DstY, s.spriteCarveVerts[1].DstY), min(s.spriteCarveVerts[2].DstY, s.spriteCarveVerts[3].DstY))
+	maxY := max(max(s.spriteCarveVerts[0].DstY, s.spriteCarveVerts[1].DstY), max(s.spriteCarveVerts[2].DstY, s.spriteCarveVerts[3].DstY))
+	if maxX <= float32(cb.Min.X) || minX >= float32(cb.Max.X) || maxY <= float32(cb.Min.Y) || minY >= float32(cb.Max.Y) {
+		return false
+	}
+	target.DrawTriangles(s.spriteCarveVerts[:], s.lightQuadInds[:], img, &s.spriteCarveOpts)
+	return true
+}
+
+func (s *LightingSystem) compositeCustomObjectLight(
+	w *teishoku.World,
+	subLight *ebiten.Image,
+	clipRect image.Rectangle,
+	shader *ebiten.Shader,
+	lm *lightmapTransform,
+	cam *ActiveCamera,
+	lightPos Vector,
+	lightRadius float64,
+	hasHidingCanopy, hasCanopyDrawers, hasCasterCarve bool,
+	casterT *TransformComponent,
+	casterSP *SpriteComponent,
+	casterImg *ebiten.Image,
+	casterCarveAlpha float32,
+) {
+	s.lightShaderOpts.Blend = ebiten.BlendCopy
+	s.singleLightBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
+	if hasHidingCanopy {
+		s.carveHidingCanopies(w, lm)
+	}
+	if hasCanopyDrawers {
+		s.runCanopyMaskDrawers(w, subLight, lm, cam, lightPos, lightRadius)
+	}
+	if hasCasterCarve {
+		if s.carveEntitySprite(subLight, casterT, casterSP, casterImg, lm, casterCarveAlpha) {
+			s.lastCasterCarves++
+		}
+	}
+	s.imgOpts.GeoM.Reset()
+	s.imgOpts.GeoM.Translate(float64(clipRect.Min.X), float64(clipRect.Min.Y))
+	s.imgOpts.ColorScale.Reset()
+	s.imgOpts.Blend = ebiten.BlendLighter
+	s.imgOpts.Filter = ebiten.FilterNearest
+	s.objectLightmapBuf.DrawImage(subLight, &s.imgOpts)
+}
+
 func (s *LightingSystem) runCanopyMaskDrawers(
 	w *teishoku.World,
 	target *ebiten.Image,
@@ -2983,13 +3145,7 @@ func (s *LightingSystem) runCanopyMaskDrawers(
 			Max: V(lightPos.X+lightRadius, lightPos.Y+lightRadius),
 		}
 	}
-	tm := s.tmHandle.Get()
-	if tm == nil && w != nil {
-		if res, _ := teishoku.GetResource[TextureManager](w.Resources()); res != nil {
-			s.tmHandle = teishoku.UseResource[TextureManager](w.Resources())
-			tm = res
-		}
-	}
+	tm := s.resolveTextureManager(w)
 	camGeoM := computeLightmapGeoM(lm)
 	for _, fn := range s.canopyMaskDrawers {
 		if fn != nil {
@@ -3000,11 +3156,11 @@ func (s *LightingSystem) runCanopyMaskDrawers(
 
 // carveHidingCanopies erases the exact sprite silhouettes of s.hidingCanopies from s.singleLightBuf
 // using BlendDestinationOut so canopies covering a YSorted light emitter stay cleanly unlit.
-func (s *LightingSystem) carveHidingCanopies(lm *lightmapTransform) {
+func (s *LightingSystem) carveHidingCanopies(w *teishoku.World, lm *lightmapTransform) {
 	if len(s.hidingCanopies) == 0 || s.tsBuilder == nil || s.singleLightBuf == nil {
 		return
 	}
-	tm := s.tmHandle.Get()
+	tm := s.resolveTextureManager(w)
 	if tm == nil {
 		return
 	}

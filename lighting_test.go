@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/edwinsyarief/teishoku"
@@ -1256,5 +1257,291 @@ func TestLightingNightFlashCarvesDaylightShadowBuf(t *testing.T) {
 	_, _, hasDayCampfire, _ := ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
 	if hasDayCampfire {
 		t.Fatal("expected light with DaylightVisible=0 not to carve daylightShadowBuf during flash")
+	}
+}
+
+func TestLightingNorthSpotlightCarvesIgnoreEntitySprite(t *testing.T) {
+	// 1. Verify light2d.kage compiles cleanly and tightens forwardW to clip rearward tipGlow behind SpotDir.
+	if getLight2DShader() == nil {
+		t.Fatal("expected compiled light2d.kage shader")
+	}
+	shaderSrc := string(light2DShaderSrc)
+	if !strings.Contains(shaderSrc, "smoothstep(0.05, 0.45, cosA)") {
+		t.Fatalf("expected tightened forwardW smoothstep(0.05, 0.45, cosA) in light2d.kage")
+	}
+
+	w := teishoku.NewWorld(64)
+	tm := NewTextureManager(WithAtlas(false))
+	sheetImg := ebiten.NewImage(64, 96)
+	defer sheetImg.Deallocate()
+	sheetImg.Fill(color.RGBA{R: 255, G: 255, B: 255, A: 255})
+	texID := tm.Add(sheetImg)
+	teishoku.AddResource(w.Resources(), tm)
+
+	cam := &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		Position:   V(240, 135),
+		ViewBounds: NewRectangle(0, 0, 480, 270),
+	}
+	teishoku.AddResource(w.Resources(), cam)
+
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 16, G: 22, B: 38, A: 255}
+	amb.DaylightFactor = 0.0
+
+	// Caster sprite at (240, 180), 32x48 cell inside a 64x96 sheet, bottom-centered Offset(16, 44).
+	// Also give the caster a LightOccluderComponent so we verify IgnoreEntity skips self-shadowing
+	// while still carving its own silhouette out of objectLightmapBuf when aiming North.
+	casterSP := NewSpriteComponent(texID, 32, 48)
+	casterSP.Bound = Bound{Min: Point{X: 32, Y: 48}, Max: Point{X: 64, Y: 96}}
+	casterEnt := teishoku.NewBuilder4[TransformComponent, SpriteComponent, LightOccluderComponent, OrderableComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 180}, Scale: Point{X: -1, Y: 1}, Offset: Point{X: 16, Y: 44}, Z: 1},
+		casterSP,
+		NewCircleOccluder(9.0, WithOccluderOpacity(0.90)),
+		NewYOrderableComponent(0),
+	)
+
+	// Object ahead of the North-facing beam at (240, 100) — strictly outside caster sprite Y=[136..184].
+	aheadBuilder := teishoku.NewBuilder3[TransformComponent, SpriteComponent, OrderableComponent](w)
+	aheadBuilder.NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 100}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 12, Y: 28}, Z: 1},
+		NewSpriteComponent(texID, 24, 32),
+		NewYOrderableComponent(0),
+	)
+
+	// Spotlight carried by casterEnt with WithLightIgnoreEntity(casterEnt).
+	spotComp := NewSpotLight2D(
+		280,
+		56.0*math.Pi/180.0,
+		color.RGBA{R: 255, G: 245, B: 215, A: 255},
+		WithLightDirection(-math.Pi/2.0),
+		WithLightOffset(V(0, -18)),
+		WithLightIntensity(1.35),
+		WithLightCastShadows(true),
+		WithLightIgnoreEntity(casterEnt),
+	)
+	lightBuilder := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	spotEnt := lightBuilder.NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 180}, Scale: Point{X: 1, Y: 1}, Z: 1},
+		spotComp,
+	)
+
+	ls := NewLightingSystem(WithLightingDownsample(0.5), WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	// 2. Verify directional carveAlpha & gating for resolveCarvableIgnoreSprite:
+	//    N / NE / NW (spotDir.Y < -0.15) -> (1.0, true);
+	//    S / SE / SW / E / W / shallow-N (spotDir.Y >= -0.15) -> (0.88, true).
+	dirCases := []struct {
+		name      string
+		rad       float64
+		wantAlpha float32
+		wantOK    bool
+	}{
+		{name: "N", rad: -math.Pi * 0.5, wantAlpha: 1.0, wantOK: true},
+		{name: "NE", rad: -math.Pi * 0.25, wantAlpha: 1.0, wantOK: true},
+		{name: "NW", rad: -math.Pi * 0.75, wantAlpha: 1.0, wantOK: true},
+		{name: "ShallowE", rad: -0.10, wantAlpha: 0.88, wantOK: true},
+		{name: "E", rad: 0.0, wantAlpha: 0.88, wantOK: true},
+		{name: "SE", rad: math.Pi * 0.25, wantAlpha: 0.88, wantOK: true},
+		{name: "S", rad: math.Pi * 0.5, wantAlpha: 0.88, wantOK: true},
+		{name: "SW", rad: math.Pi * 0.75, wantAlpha: 0.88, wantOK: true},
+		{name: "W", rad: math.Pi, wantAlpha: 0.88, wantOK: true},
+	}
+	for _, tc := range dirCases {
+		sinD, cosD := math.Sincos(tc.rad)
+		_, _, _, gotAlpha, gotOK := ls.resolveCarvableIgnoreSprite(w, &spotComp, V(cosD, sinD))
+		if gotOK != tc.wantOK || gotAlpha != tc.wantAlpha {
+			t.Fatalf("resolveCarvableIgnoreSprite(%s): got (alpha=%.2f, ok=%v), want (alpha=%.2f, ok=%v)",
+				tc.name, gotAlpha, gotOK, tc.wantAlpha, tc.wantOK)
+		}
+	}
+
+	// PointLight or Light without IgnoreEntity must never trigger caster sprite carving.
+	ptLight := NewPointLight2D(200, color.RGBA{R: 255, G: 255, B: 255, A: 255}, WithLightIgnoreEntity(casterEnt))
+	if _, _, _, alpha, got := ls.resolveCarvableIgnoreSprite(w, &ptLight, V(0, -1)); got || alpha != 0 {
+		t.Fatalf("expected PointLight2D not to trigger caster sprite carving, got (alpha=%.2f, ok=%v)", alpha, got)
+	}
+	noIgnoreSpot := NewSpotLight2D(200, math.Pi/3, color.RGBA{R: 255, G: 255, B: 255, A: 255}, WithLightDirection(-math.Pi/2))
+	if _, _, _, alpha, got := ls.resolveCarvableIgnoreSprite(w, &noIgnoreSpot, V(0, -1)); got || alpha != 0 {
+		t.Fatalf("expected SpotLight2D without IgnoreEntity not to trigger caster sprite carving, got (alpha=%.2f, ok=%v)", alpha, got)
+	}
+
+	// 3. Verify lightmap-space carve quad wraps caster sprite [224..256]x[136..184] -> [112..128]x[68..92] at 0.5x
+	//    (even when Scale.X = -1 mirrored W/NW/SW and sp.Bound is a sub-rect), while keeping ahead object Y=[72..104] clear.
+	lm := lightmapTransform{
+		va: 1, vd: 1,
+		scaleX: 0.5, scaleY: 0.5,
+		radiusScale: 0.5,
+		lw:          240,
+		lh:          135,
+	}
+	assertCarveQuad := func(label string, tr *TransformComponent, sp *SpriteComponent, img *ebiten.Image, alpha, wantMinX, wantMaxX, wantMinY, wantMaxY float32) {
+		t.Helper()
+		if !ls.buildSpriteCarveQuad(tr, sp, img, &lm, alpha) {
+			t.Fatalf("expected buildSpriteCarveQuad to succeed for %s", label)
+		}
+		minDX, maxDX := float32(1e9), float32(-1e9)
+		minDY, maxDY := float32(1e9), float32(-1e9)
+		for _, v := range ls.spriteCarveVerts {
+			if v.DstX < minDX {
+				minDX = v.DstX
+			}
+			if v.DstX > maxDX {
+				maxDX = v.DstX
+			}
+			if v.DstY < minDY {
+				minDY = v.DstY
+			}
+			if v.DstY > maxDY {
+				maxDY = v.DstY
+			}
+			if v.ColorA != alpha {
+				t.Fatalf("expected carve vertex ColorA=%.2f for %s, got %.3f", alpha, label, v.ColorA)
+			}
+		}
+		if minDX >= maxDX || minDY >= maxDY ||
+			math.Abs(float64(minDX-wantMinX)) > 1e-4 || math.Abs(float64(maxDX-wantMaxX)) > 1e-4 ||
+			math.Abs(float64(minDY-wantMinY)) > 1e-4 || math.Abs(float64(maxDY-wantMaxY)) > 1e-4 {
+			t.Fatalf("unexpected %s carve quad bounds: X=[%.2f..%.2f] Y=[%.2f..%.2f], want X=[%.2f..%.2f] Y=[%.2f..%.2f]",
+				label, minDX, maxDX, minDY, maxDY, wantMinX, wantMaxX, wantMinY, wantMaxY)
+		}
+	}
+
+	ct, csp, cimg, alphaN, ok := ls.resolveCarvableIgnoreSprite(w, &spotComp, V(0, -1))
+	if !ok || alphaN != 1.0 {
+		t.Fatalf("expected valid carvable sprite (alpha=1.0) for North spotlight, got (alpha=%.2f, ok=%v)", alphaN, ok)
+	}
+	assertCarveQuad("North negative Scale.X", ct, csp, cimg, alphaN, 112, 128, 68, 92)
+	// Ahead object at Y=[72..104] (lightmap Y=[36..52]) is strictly above minDY=68 (never carved).
+	if float64(ls.spriteCarveVerts[0].DstY) <= 52.0 || float64(ls.spriteCarveVerts[2].DstY) <= 52.0 {
+		t.Fatalf("expected ahead object lightmap Y<=52 to remain outside caster carve quad")
+	}
+
+	// Verify South resolve + buildSpriteCarveQuad with negative Scale.X carries alpha=0.88 and exact non-degenerate bounds.
+	ctS, cspS, cimgS, alphaS, okS := ls.resolveCarvableIgnoreSprite(w, &spotComp, V(0, 1))
+	if !okS || alphaS != float32(0.88) {
+		t.Fatalf("expected valid carvable sprite (alpha=0.88) for South spotlight, got (alpha=%.2f, ok=%v)", alphaS, okS)
+	}
+	assertCarveQuad("South negative Scale.X", ctS, cspS, cimgS, alphaS, 112, 128, 68, 92)
+
+	// Verify asymmetric Offset.X=10 with negative Scale.X=-1 mirrors cleanly without inverting quad bounds:
+	// local X=[-(32-10), 10]=[-22..10] -> world X=[218..250] -> lightmap X=[109..125].
+	asymT := *ctS
+	asymT.Offset.X = 10
+	assertCarveQuad("Asymmetric negative Scale.X", &asymT, cspS, cimgS, alphaS, 109, 125, 68, 92)
+
+	// 4. End-to-end renderLightmaps across unshadowed (!hasCarvedShadows) and shadowed (hasCarvedShadows) paths,
+	//    plus South-facing spotlight and single-pass ground rendering.
+	var viewM Matrix
+	// 4a. Unshadowed path (no external occluders; casterEnt itself is ignored for shadows):
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if ls.lastCasterCarves != 1 {
+		t.Fatalf("expected 1 caster carve on North unshadowed spotlight object pass, got %d", ls.lastCasterCarves)
+	}
+	// Single-pass (buildObjectLightmap=false) must NOT carve caster silhouette.
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, false)
+	if ls.lastCasterCarves != 0 {
+		t.Fatalf("expected 0 caster carves when buildObjectLightmap=false, got %d", ls.lastCasterCarves)
+	}
+
+	// 4b. Shadowed path (add an external occluder ahead in the beam at (240, 115) so hasCarvedShadows == true):
+	teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 115}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(10.0, WithOccluderOpacity(0.95)),
+	)
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if ls.lastCasterCarves != 1 {
+		t.Fatalf("expected 1 caster carve on North shadow-casting spotlight object pass, got %d", ls.lastCasterCarves)
+	}
+
+	// 4c. Full GroundPass -> OrderedSpriteSystem -> ObjectPass round-trip.
+	ordSys := NewOrderedSpriteSystem()
+	ordSys.SetLightingSystem(ls)
+	ordSys.Initialize(w)
+	ordSys.Update(w, 1.0/60.0)
+
+	screen := ebiten.NewImage(480, 270)
+	defer screen.Deallocate()
+	rdr := NewBatchRenderer()
+	rdr.Begin(screen)
+	ls.GroundPass().Draw(w, rdr)
+	ordSys.Draw(w, rdr)
+	ls.ObjectPass().Draw(w, rdr)
+	rdr.Flush()
+	if rdr.GetScreen() != screen {
+		t.Fatal("expected BatchRenderer restored to screen after ObjectPass.Draw")
+	}
+
+	// 4d. Rotating spotlight South also carves caster silhouette (at 0.88 alpha) on both unshadowed
+	//     and shadowed object passes to prevent a horizontal self-lighting stripe across the front
+	//     lower body, while single-pass skips it.
+	if _, fl := lightBuilder.Get(spotEnt); fl != nil {
+		fl.Direction = math.Pi * 0.5
+	}
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if ls.lastCasterCarves != 1 {
+		t.Fatalf("expected 1 caster carve for unshadowed South spotlight on object pass, got %d", ls.lastCasterCarves)
+	}
+	teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 225}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(10.0, WithOccluderOpacity(0.95)),
+	)
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if ls.lastCasterCarves != 1 {
+		t.Fatalf("expected 1 caster carve for shadowed South spotlight on object pass, got %d", ls.lastCasterCarves)
+	}
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, false)
+	if ls.lastCasterCarves != 0 {
+		t.Fatalf("expected 0 caster carves for South spotlight when buildObjectLightmap=false, got %d", ls.lastCasterCarves)
+	}
+
+	// 5. Verify 0 Go heap allocations in resolveCarvableIgnoreSprite + buildSpriteCarveQuad
+	//    across both North (1.0) and South (0.88) even as sprite animation frame Bound varies every call.
+	if _, fl := lightBuilder.Get(spotEnt); fl != nil {
+		fl.Direction = -math.Pi * 0.5
+	}
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	frameIdx := 0
+	bounds := [2]Bound{
+		{Min: Point{X: 0, Y: 0}, Max: Point{X: 32, Y: 48}},
+		{Min: Point{X: 32, Y: 48}, Max: Point{X: 64, Y: 96}},
+	}
+	dirs := [2]Vector{V(0, -1), V(0, 1)}
+	wantAlphas := [2]float32{1.0, 0.88}
+	if _, spMut := ls.tsBuilder.Get(casterEnt); spMut != nil {
+		allocsResolveBuild := testing.AllocsPerRun(50, func() {
+			idx := frameIdx & 1
+			spMut.Bound = bounds[idx]
+			frameIdx++
+			rt, rsp, rimg, ralpha, rok := ls.resolveCarvableIgnoreSprite(w, &spotComp, dirs[idx])
+			if !rok || ralpha != wantAlphas[idx] || !ls.buildSpriteCarveQuad(rt, rsp, rimg, &lm, ralpha) {
+				t.Fatal("expected valid resolve + quad build inside alloc check")
+			}
+		})
+		if allocsResolveBuild != 0 {
+			t.Fatalf("expected 0 allocations in resolveCarvableIgnoreSprite + buildSpriteCarveQuad, got %.1f", allocsResolveBuild)
+		}
+	}
+
+	// Verify animated sp.Bound adds 0 Go heap allocations vs static sp.Bound during carveEntitySprite
+	// (any baseline allocs come from Ebitengine's GPU queue outside RunGame).
+	clip := image.Rect(0, 0, 240, 135)
+	sub := ls.singleLightBuf.SubImage(clip).(*ebiten.Image)
+	ls.carveEntitySprite(sub, ct, csp, cimg, &lm, 1.0)
+	allocsStatic := testing.AllocsPerRun(25, func() {
+		ls.carveEntitySprite(sub, ct, csp, cimg, &lm, 1.0)
+	})
+	allocsAnimated := testing.AllocsPerRun(25, func() {
+		csp.Bound = bounds[frameIdx&1]
+		frameIdx++
+		ls.carveEntitySprite(sub, ct, csp, cimg, &lm, 1.0)
+	})
+	if allocsAnimated != allocsStatic {
+		t.Fatalf("expected animated Bound carveEntitySprite to add 0 allocations vs static (static=%.1f anim=%.1f)",
+			allocsStatic, allocsAnimated)
 	}
 }

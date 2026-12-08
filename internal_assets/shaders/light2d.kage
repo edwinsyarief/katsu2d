@@ -28,7 +28,7 @@ func Fragment(dstPos vec4, _ vec2, _ vec4) vec4 {
 		cosA := dot(dir, SpotDir)
 		innerEdge := max(CosInnerCone, CosHalfCone+0.001)
 		cone := smoothstep(CosHalfCone, innerEdge, cosA)
-		forwardW := smoothstep(-0.25, 0.35, cosA)
+		forwardW := smoothstep(0.05, 0.45, cosA)
 		tipGlow := (1.0 - smoothstep(0.0, max(radius*0.075, 1.0), dist)) * 0.35 * forwardW
 		att *= max(cone, tipGlow)
 	}
