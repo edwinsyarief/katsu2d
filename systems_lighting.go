@@ -126,12 +126,14 @@ type collectedOccluder struct {
 	selfShadowPadding float64
 	shadowLength      float64
 	shadowSoftness    float64
+	maxElevation      float64
 	polyStart         int
 	polyCount         int
 	chainStart        int
 	chainCount        int
 	area2             float64
 	canopyOccluder    bool
+	blocksObjectLight bool
 }
 
 type hidingCanopyEntry struct {
@@ -146,6 +148,7 @@ type cachedShadowLight struct {
 	radiusSq        float64
 	intensity       float64
 	falloff         float64
+	elevation       float64
 	isSpot          bool
 	spotDirX        float64
 	spotDirY        float64
@@ -242,6 +245,8 @@ type LightingSystem struct {
 	chainRadiiBuf      []float64
 	shadowVerts        []ebiten.Vertex
 	shadowInds         []uint16
+	objShadowVerts     []ebiten.Vertex
+	objShadowInds      []uint16
 	dayShadowVerts     []ebiten.Vertex
 	dayShadowInds      []uint16
 
@@ -256,8 +261,9 @@ type LightingSystem struct {
 	spriteCarveOpts   ebiten.DrawTrianglesOptions
 	imgOpts           ebiten.DrawImageOptions
 
-	spriteCarveVerts [4]ebiten.Vertex
-	lastCasterCarves int
+	spriteCarveVerts    [4]ebiten.Vertex
+	lastCasterCarves    int
+	lastObjShadowCarves int
 
 	uLightPos     []float32
 	uLightRadius  []float32
@@ -290,6 +296,8 @@ func NewLightingSystem(opts ...LightingOption) *LightingSystem {
 		chainRadiiBuf:     make([]float64, 0, 256),
 		shadowVerts:       make([]ebiten.Vertex, 0, 1024),
 		shadowInds:        make([]uint16, 0, 1536),
+		objShadowVerts:    make([]ebiten.Vertex, 0, 512),
+		objShadowInds:     make([]uint16, 0, 768),
 		dayShadowVerts:    make([]ebiten.Vertex, 0, 512),
 		dayShadowInds:     make([]uint16, 0, 768),
 		lightQuadInds:     [6]uint16{0, 1, 2, 0, 2, 3},
@@ -795,8 +803,10 @@ func (s *LightingSystem) appendCollectedChainOccluder(ent teishoku.Entity, t *Tr
 		selfShadowPadding: occ.SelfShadowPadding,
 		shadowLength:      math.Max(0.0, occ.ShadowLength),
 		shadowSoftness:    resolveOccluderSoftness(occ.ShadowSoftness),
+		maxElevation:      math.Max(0.0, occ.MaxElevation),
 		chainStart:        start,
 		chainCount:        n,
+		blocksObjectLight: occ.BlocksObjectLight,
 	})
 }
 
@@ -817,6 +827,7 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 	opacity := Clamp(occ.Opacity, 0.0, 1.0)
 	shadowLength := math.Max(0.0, occ.ShadowLength)
 	shadowSoftness := resolveOccluderSoftness(occ.ShadowSoftness)
+	maxElevation := math.Max(0.0, occ.MaxElevation)
 
 	switch occ.Shape {
 	case OccluderCircle:
@@ -838,7 +849,9 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 			selfShadowPadding: occ.SelfShadowPadding,
 			shadowLength:      shadowLength,
 			shadowSoftness:    shadowSoftness,
+			maxElevation:      maxElevation,
 			canopyOccluder:    occ.CanopyOccluder,
+			blocksObjectLight: occ.BlocksObjectLight,
 		})
 
 	case OccluderPolygon:
@@ -899,10 +912,12 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 			selfShadowPadding: occ.SelfShadowPadding,
 			shadowLength:      shadowLength,
 			shadowSoftness:    shadowSoftness,
+			maxElevation:      maxElevation,
 			polyStart:         start,
 			polyCount:         n,
 			area2:             area2,
 			canopyOccluder:    occ.CanopyOccluder,
+			blocksObjectLight: occ.BlocksObjectLight,
 		})
 
 	case OccluderChain:
@@ -910,8 +925,9 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 	}
 }
 
-// buildLightShadows populates s.shadowVerts/s.shadowInds (and optionally s.dayShadowVerts/s.dayShadowInds)
-// for a single light against all collected occluders with zero heap allocations.
+// buildLightShadows populates s.shadowVerts/s.shadowInds (ground-only occluders),
+// s.objShadowVerts/s.objShadowInds (solid-wall BlocksObjectLight occluders), and optionally
+// s.dayShadowVerts/s.dayShadowInds for a single light with zero heap allocations.
 func (s *LightingSystem) buildLightShadows(
 	lightPos Vector,
 	light *Light2DComponent,
@@ -923,6 +939,8 @@ func (s *LightingSystem) buildLightShadows(
 ) {
 	s.shadowVerts = s.shadowVerts[:0]
 	s.shadowInds = s.shadowInds[:0]
+	s.objShadowVerts = s.objShadowVerts[:0]
+	s.objShadowInds = s.objShadowInds[:0]
 	if buildDaylight {
 		s.dayShadowVerts = s.dayShadowVerts[:0]
 		s.dayShadowInds = s.dayShadowInds[:0]
@@ -949,11 +967,20 @@ func (s *LightingSystem) buildLightShadows(
 	}
 
 	for i := range s.occludersBuf {
-		if len(s.shadowVerts)+28 > maxLightingShadowVerts {
-			break
-		}
 		occ := &s.occludersBuf[i]
 		if light.HasIgnoreEntity && occ.entity == light.IgnoreEntity {
+			continue
+		}
+		if occ.maxElevation > 0 && light.Elevation >= occ.maxElevation {
+			continue
+		}
+		dstVerts := &s.shadowVerts
+		dstInds := &s.shadowInds
+		if occ.blocksObjectLight {
+			dstVerts = &s.objShadowVerts
+			dstInds = &s.objShadowInds
+		}
+		if len(*dstVerts)+28 > maxLightingShadowVerts {
 			continue
 		}
 		dx := occ.cx - lightPos.X
@@ -984,6 +1011,7 @@ func (s *LightingSystem) buildLightShadows(
 		switch occ.shape {
 		case OccluderCircle:
 			s.appendCircleShadow(
+				dstVerts, dstInds,
 				occ.cx, occ.cy, occ.radius,
 				occ.opacity, occ.selfShadowPadding, occ.shadowLength, occ.shadowSoftness,
 				circlePenumbraRadians,
@@ -993,10 +1021,10 @@ func (s *LightingSystem) buildLightShadows(
 			)
 
 		case OccluderPolygon:
-			s.appendPolygonShadows(occ, lightPos, lightRadius, extrudeLen, lm, isSpot, spotDir, cosOuterCone, cosInnerCone, buildDaylight, dayBaseStrength)
+			s.appendPolygonShadows(dstVerts, dstInds, occ, lightPos, lightRadius, extrudeLen, lm, isSpot, spotDir, cosOuterCone, cosInnerCone, buildDaylight, dayBaseStrength)
 
 		case OccluderChain:
-			s.appendChainShadows(occ, lightPos, lightRadius, extrudeLen, lm, isSpot, spotDir, cosOuterCone, cosInnerCone, buildDaylight, dayBaseStrength)
+			s.appendChainShadows(dstVerts, dstInds, occ, lightPos, lightRadius, extrudeLen, lm, isSpot, spotDir, cosOuterCone, cosInnerCone, buildDaylight, dayBaseStrength)
 		}
 	}
 }
@@ -1090,6 +1118,7 @@ func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComp
 		radiusSq:        radius * radius,
 		intensity:       intensity,
 		falloff:         falloff,
+		elevation:       l.Elevation,
 		isSpot:          isSpot,
 		spotDirX:        spotDirX,
 		spotDirY:        spotDirY,
@@ -1288,6 +1317,9 @@ func (s *LightingSystem) evalGroundRayVisibility(
 		if lt.hasIgnoreEntity && occ.entity == lt.ignoreEntity {
 			continue
 		}
+		if occ.maxElevation > 0 && lt.elevation >= occ.maxElevation {
+			continue
+		}
 
 		localVis := 1.0
 		switch occ.shape {
@@ -1464,6 +1496,8 @@ func evalGroundOccBlock(perp, occR, behindDist, shadowLength, opacity float64) f
 // the object base with a convex 5-point semicircle cap (never cutting a bright notch behind the body)
 // surrounded by a soft blurred 0 -> opacity feather halo that merges seamlessly into side penumbra wings.
 func (s *LightingSystem) appendCircleShadow(
+	dstVerts *[]ebiten.Vertex,
+	dstInds *[]uint16,
 	cx, cy, r float64,
 	opacity, selfShadowPadding, shadowLength, shadowSoftness float64,
 	basePenumbraRad float64,
@@ -1492,7 +1526,7 @@ func (s *LightingSystem) appendCircleShadow(
 	if finiteShadow {
 		neededVerts = arcPts*4 + 4
 	}
-	if len(s.shadowVerts)+neededVerts > maxLightingShadowVerts {
+	if len(*dstVerts)+neededVerts > maxLightingShadowVerts {
 		return
 	}
 
@@ -1590,21 +1624,21 @@ func (s *LightingSystem) appendCircleShadow(
 		vp2x, vp2y := lm.worldToLightmap(p2x, p2y)
 
 		midOp := op * 0.78
-		base := uint16(len(s.shadowVerts))
+		base := uint16(len(*dstVerts))
 		// Layout: [0..4]=F (0), [5..9]=U (op), [10..14]=M (midOp), [15..19]=E (0), [20]=PM1, [21]=P1, [22]=PM2, [23]=P2.
 		for k := 0; k < arcPts; k++ {
-			s.shadowVerts = append(s.shadowVerts, ebiten.Vertex{DstX: vfx[k], DstY: vfy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0})
+			*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vfx[k], DstY: vfy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0})
 		}
 		for k := 0; k < arcPts; k++ {
-			s.shadowVerts = append(s.shadowVerts, ebiten.Vertex{DstX: vux[k], DstY: vuy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op})
+			*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vux[k], DstY: vuy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op})
 		}
 		for k := 0; k < arcPts; k++ {
-			s.shadowVerts = append(s.shadowVerts, ebiten.Vertex{DstX: vmx[k], DstY: vmy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: midOp})
+			*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vmx[k], DstY: vmy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: midOp})
 		}
 		for k := 0; k < arcPts; k++ {
-			s.shadowVerts = append(s.shadowVerts, ebiten.Vertex{DstX: vex[k], DstY: vey[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0})
+			*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vex[k], DstY: vey[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0})
 		}
-		s.shadowVerts = append(s.shadowVerts,
+		*dstVerts = append(*dstVerts,
 			ebiten.Vertex{DstX: vpm1x, DstY: vpm1y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 			ebiten.Vertex{DstX: vp1x, DstY: vp1y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 			ebiten.Vertex{DstX: vpm2x, DstY: vpm2y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
@@ -1627,7 +1661,7 @@ func (s *LightingSystem) appendCircleShadow(
 			kk := uint16(k)
 			if k < halfSteps {
 				// Left (+p) half: diagonal runs outer(k) -> inner(k+1).
-				s.shadowInds = append(s.shadowInds,
+				*dstInds = append(*dstInds,
 					base+fOff+kk, base+fOff+kk+1, base+uOff+kk+1,
 					base+fOff+kk, base+uOff+kk+1, base+uOff+kk,
 					base+uOff+kk, base+uOff+kk+1, base+mOff+kk+1,
@@ -1637,7 +1671,7 @@ func (s *LightingSystem) appendCircleShadow(
 				)
 			} else {
 				// Right (-p) half: mirrored diagonal outer(k+1) -> inner(k) for exact bilateral symmetry.
-				s.shadowInds = append(s.shadowInds,
+				*dstInds = append(*dstInds,
 					base+fOff+kk, base+fOff+kk+1, base+uOff+kk,
 					base+fOff+kk+1, base+uOff+kk+1, base+uOff+kk,
 					base+uOff+kk, base+uOff+kk+1, base+mOff+kk,
@@ -1651,7 +1685,7 @@ func (s *LightingSystem) appendCircleShadow(
 		// inner quad splits along F -> M (smooth soft feather) and outer quad splits along M -> P
 		// on BOTH sides so neither wing drops a zero-alpha triangle.
 		const last = uint16(arcPts - 1)
-		s.shadowInds = append(s.shadowInds,
+		*dstInds = append(*dstInds,
 			// Left (+p) wing:
 			base+fOff, base+uOff, base+mOff,
 			base+fOff, base+mOff, pm1Idx,
@@ -1679,18 +1713,18 @@ func (s *LightingSystem) appendCircleShadow(
 		vp1x, vp1y := lm.worldToLightmap(fx[0]+p1rx*rayLen0, fy[0]+p1ry*rayLen0)
 		vp2x, vp2y := lm.worldToLightmap(fx[arcPts-1]+p2rx*rayLenLast, fy[arcPts-1]+p2ry*rayLenLast)
 
-		base := uint16(len(s.shadowVerts))
+		base := uint16(len(*dstVerts))
 		// Layout: [0..4]=F (0), [5..9]=U (op), [10..14]=E (op), [15]=P1 (0), [16]=P2 (0).
 		for k := 0; k < arcPts; k++ {
-			s.shadowVerts = append(s.shadowVerts, ebiten.Vertex{DstX: vfx[k], DstY: vfy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0})
+			*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vfx[k], DstY: vfy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0})
 		}
 		for k := 0; k < arcPts; k++ {
-			s.shadowVerts = append(s.shadowVerts, ebiten.Vertex{DstX: vux[k], DstY: vuy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op})
+			*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vux[k], DstY: vuy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op})
 		}
 		for k := 0; k < arcPts; k++ {
-			s.shadowVerts = append(s.shadowVerts, ebiten.Vertex{DstX: vex[k], DstY: vey[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op})
+			*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vex[k], DstY: vey[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op})
 		}
-		s.shadowVerts = append(s.shadowVerts,
+		*dstVerts = append(*dstVerts,
 			ebiten.Vertex{DstX: vp1x, DstY: vp1y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 			ebiten.Vertex{DstX: vp2x, DstY: vp2y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 		)
@@ -1708,14 +1742,14 @@ func (s *LightingSystem) appendCircleShadow(
 		for k := 0; k < circleShadowArcSteps; k++ {
 			kk := uint16(k)
 			if k < halfSteps {
-				s.shadowInds = append(s.shadowInds,
+				*dstInds = append(*dstInds,
 					base+fOff+kk, base+fOff+kk+1, base+uOff+kk+1,
 					base+fOff+kk, base+uOff+kk+1, base+uOff+kk,
 					base+uOff+kk, base+uOff+kk+1, base+eOff+kk+1,
 					base+uOff+kk, base+eOff+kk+1, base+eOff+kk,
 				)
 			} else {
-				s.shadowInds = append(s.shadowInds,
+				*dstInds = append(*dstInds,
 					base+fOff+kk, base+fOff+kk+1, base+uOff+kk,
 					base+fOff+kk+1, base+uOff+kk+1, base+uOff+kk,
 					base+uOff+kk, base+uOff+kk+1, base+eOff+kk,
@@ -1723,7 +1757,7 @@ func (s *LightingSystem) appendCircleShadow(
 				)
 			}
 		}
-		s.shadowInds = append(s.shadowInds,
+		*dstInds = append(*dstInds,
 			base+fOff, base+uOff, base+eOff,
 			base+fOff, base+eOff, p1Idx,
 			base+fOff+last, base+eOff+last, base+uOff+last,
@@ -1847,6 +1881,8 @@ func (s *LightingSystem) appendCircleShadow(
 }
 
 func (s *LightingSystem) appendChainShadows(
+	dstVerts *[]ebiten.Vertex,
+	dstInds *[]uint16,
 	occ *collectedOccluder,
 	lightPos Vector,
 	lightRadius, extrudeLen float64,
@@ -1874,10 +1910,10 @@ func (s *LightingSystem) appendChainShadows(
 	// (p, r, lightPos), consecutive quads share exact joint edges with zero gaps AND smooth feathered roots.
 	for k := 0; k < n-1; k++ {
 		if finiteShadow {
-			if len(s.shadowVerts)+8 > maxLightingShadowVerts {
+			if len(*dstVerts)+8 > maxLightingShadowVerts {
 				return
 			}
-		} else if len(s.shadowVerts)+6 > maxLightingShadowVerts {
+		} else if len(*dstVerts)+6 > maxLightingShadowVerts {
 			return
 		}
 		a := pts[k]
@@ -1957,8 +1993,8 @@ func (s *LightingSystem) appendChainShadows(
 			vebx, veby := lm.worldToLightmap(eBx, eBy)
 			veax, veay := lm.worldToLightmap(eAx, eAy)
 
-			base := uint16(len(s.shadowVerts))
-			s.shadowVerts = append(s.shadowVerts,
+			base := uint16(len(*dstVerts))
+			*dstVerts = append(*dstVerts,
 				ebiten.Vertex{DstX: vasx, DstY: vasy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: vbsx, DstY: vbsy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: vbx, DstY: vby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},
@@ -1968,7 +2004,7 @@ func (s *LightingSystem) appendChainShadows(
 				ebiten.Vertex{DstX: vebx, DstY: veby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: veax, DstY: veay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 			)
-			s.shadowInds = append(s.shadowInds,
+			*dstInds = append(*dstInds,
 				base, base+1, base+2,
 				base, base+2, base+3,
 				base+3, base+2, base+4,
@@ -1985,8 +2021,8 @@ func (s *LightingSystem) appendChainShadows(
 			vebx, veby := lm.worldToLightmap(eBx, eBy)
 			veax, veay := lm.worldToLightmap(eAx, eAy)
 
-			base := uint16(len(s.shadowVerts))
-			s.shadowVerts = append(s.shadowVerts,
+			base := uint16(len(*dstVerts))
+			*dstVerts = append(*dstVerts,
 				ebiten.Vertex{DstX: vasx, DstY: vasy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: vbsx, DstY: vbsy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: vbx, DstY: vby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},
@@ -1994,7 +2030,7 @@ func (s *LightingSystem) appendChainShadows(
 				ebiten.Vertex{DstX: vebx, DstY: veby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},
 				ebiten.Vertex{DstX: veax, DstY: veay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},
 			)
-			s.shadowInds = append(s.shadowInds,
+			*dstInds = append(*dstInds,
 				base, base+1, base+2,
 				base, base+2, base+3,
 				base+3, base+2, base+4,
@@ -2109,6 +2145,7 @@ func (s *LightingSystem) appendChainShadows(
 		}
 
 		s.appendCircleShadow(
+			dstVerts, dstInds,
 			pt.X, pt.Y, r,
 			occ.opacity, occ.selfShadowPadding, occ.shadowLength, occ.shadowSoftness,
 			chainPenumbraRadians,
@@ -2120,6 +2157,8 @@ func (s *LightingSystem) appendChainShadows(
 }
 
 func (s *LightingSystem) appendPolygonShadows(
+	dstVerts *[]ebiten.Vertex,
+	dstInds *[]uint16,
 	occ *collectedOccluder,
 	lightPos Vector,
 	lightRadius, extrudeLen float64,
@@ -2147,7 +2186,7 @@ func (s *LightingSystem) appendPolygonShadows(
 	}
 
 	for j := 0; j < n; j++ {
-		if len(s.shadowVerts)+18 > maxLightingShadowVerts {
+		if len(*dstVerts)+18 > maxLightingShadowVerts {
 			return
 		}
 		a := verts[j]
@@ -2200,8 +2239,8 @@ func (s *LightingSystem) appendPolygonShadows(
 			vebx, veby := lm.worldToLightmap(eBx, eBy)
 			veax, veay := lm.worldToLightmap(eAx, eAy)
 
-			base := uint16(len(s.shadowVerts))
-			s.shadowVerts = append(s.shadowVerts,
+			base := uint16(len(*dstVerts))
+			*dstVerts = append(*dstVerts,
 				ebiten.Vertex{DstX: vasx, DstY: vasy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: vbsx, DstY: vbsy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: vbx, DstY: vby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},
@@ -2211,7 +2250,7 @@ func (s *LightingSystem) appendPolygonShadows(
 				ebiten.Vertex{DstX: vebx, DstY: veby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: veax, DstY: veay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 			)
-			s.shadowInds = append(s.shadowInds,
+			*dstInds = append(*dstInds,
 				base, base+1, base+2,
 				base, base+2, base+3,
 				base+3, base+2, base+4,
@@ -2239,12 +2278,12 @@ func (s *LightingSystem) appendPolygonShadows(
 					pmAy := a.Y + (pAy-a.Y)*0.45
 					vpmx, vpmy := lm.worldToLightmap(pmAx, pmAy)
 					vpx, vpy := lm.worldToLightmap(pAx, pAy)
-					pbase := uint16(len(s.shadowVerts))
-					s.shadowVerts = append(s.shadowVerts,
+					pbase := uint16(len(*dstVerts))
+					*dstVerts = append(*dstVerts,
 						ebiten.Vertex{DstX: vpmx, DstY: vpmy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 						ebiten.Vertex{DstX: vpx, DstY: vpy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 					)
-					s.shadowInds = append(s.shadowInds,
+					*dstInds = append(*dstInds,
 						base, base+3, base+5,
 						base, base+5, pbase,
 						base+5, base+7, pbase+1,
@@ -2269,12 +2308,12 @@ func (s *LightingSystem) appendPolygonShadows(
 					pmBy := b.Y + (pBy-b.Y)*0.45
 					vpmx, vpmy := lm.worldToLightmap(pmBx, pmBy)
 					vpx, vpy := lm.worldToLightmap(pBx, pBy)
-					pbase := uint16(len(s.shadowVerts))
-					s.shadowVerts = append(s.shadowVerts,
+					pbase := uint16(len(*dstVerts))
+					*dstVerts = append(*dstVerts,
 						ebiten.Vertex{DstX: vpmx, DstY: vpmy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 						ebiten.Vertex{DstX: vpx, DstY: vpy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 					)
-					s.shadowInds = append(s.shadowInds,
+					*dstInds = append(*dstInds,
 						base+2, base+1, pbase,
 						base+2, pbase, base+4,
 						base+4, pbase, pbase+1,
@@ -2291,8 +2330,8 @@ func (s *LightingSystem) appendPolygonShadows(
 			vebx, veby := lm.worldToLightmap(eBx, eBy)
 			veax, veay := lm.worldToLightmap(eAx, eAy)
 
-			base := uint16(len(s.shadowVerts))
-			s.shadowVerts = append(s.shadowVerts,
+			base := uint16(len(*dstVerts))
+			*dstVerts = append(*dstVerts,
 				ebiten.Vertex{DstX: vasx, DstY: vasy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: vbsx, DstY: vbsy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: vbx, DstY: vby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},
@@ -2300,7 +2339,7 @@ func (s *LightingSystem) appendPolygonShadows(
 				ebiten.Vertex{DstX: vebx, DstY: veby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},
 				ebiten.Vertex{DstX: veax, DstY: veay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},
 			)
-			s.shadowInds = append(s.shadowInds,
+			*dstInds = append(*dstInds,
 				base, base+1, base+2,
 				base, base+2, base+3,
 				base+3, base+2, base+4,
@@ -2321,11 +2360,11 @@ func (s *LightingSystem) appendPolygonShadows(
 						pry = -rAx*sinP + rAy*cosP
 					}
 					vpx, vpy := lm.worldToLightmap(lightPos.X+prx*extrudeLen, lightPos.Y+pry*extrudeLen)
-					pbase := uint16(len(s.shadowVerts))
-					s.shadowVerts = append(s.shadowVerts,
+					pbase := uint16(len(*dstVerts))
+					*dstVerts = append(*dstVerts,
 						ebiten.Vertex{DstX: vpx, DstY: vpy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 					)
-					s.shadowInds = append(s.shadowInds,
+					*dstInds = append(*dstInds,
 						base, base+3, base+5,
 						base, base+5, pbase,
 					)
@@ -2343,11 +2382,11 @@ func (s *LightingSystem) appendPolygonShadows(
 						pry = -rBx*sinP + rBy*cosP
 					}
 					vpx, vpy := lm.worldToLightmap(lightPos.X+prx*extrudeLen, lightPos.Y+pry*extrudeLen)
-					pbase := uint16(len(s.shadowVerts))
-					s.shadowVerts = append(s.shadowVerts,
+					pbase := uint16(len(*dstVerts))
+					*dstVerts = append(*dstVerts,
 						ebiten.Vertex{DstX: vpx, DstY: vpy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 					)
-					s.shadowInds = append(s.shadowInds,
+					*dstInds = append(*dstInds,
 						base+2, base+1, pbase,
 						base+2, pbase, base+4,
 					)
@@ -2513,6 +2552,7 @@ func (s *LightingSystem) renderLightmaps(
 	s.frameAmbientLum = ambientLuminanceFloor(ambient)
 	s.lightFrameValid = true
 	s.lastCasterCarves = 0
+	s.lastObjShadowCarves = 0
 
 	shader := getLight2DShader()
 	whiteDot := defaultWhiteImage()
@@ -2633,10 +2673,12 @@ func (s *LightingSystem) renderLightmaps(
 			}
 			addWeight := float32(math.Max(nightBloom, dayBeam))
 
-			hasCarvedShadows := false
+			hasGroundShadows := false
+			hasObjShadows := false
 			if l.CastShadows && len(s.occludersBuf) > 0 && lmRadius >= 4.0 {
 				s.buildLightShadows(lightPos, l, spotDir, halfCone, &lm, wantDaylightShadow, effDaylight)
-				hasCarvedShadows = len(s.shadowInds) > 0
+				hasGroundShadows = len(s.shadowInds) > 0
+				hasObjShadows = len(s.objShadowInds) > 0
 				if wantDaylightShadow && len(s.dayShadowInds) > 0 {
 					s.daylightShadowBuf = ensureOffscreenImage(s.daylightShadowBuf, lw, lh)
 					if !hasDaylightShadows {
@@ -2645,7 +2687,13 @@ func (s *LightingSystem) renderLightmaps(
 					}
 					s.daylightShadowBuf.DrawTriangles(s.dayShadowVerts, s.dayShadowInds, whiteDot, &s.dayShadowDrawOpts)
 				}
+			} else {
+				s.shadowVerts = s.shadowVerts[:0]
+				s.shadowInds = s.shadowInds[:0]
+				s.objShadowVerts = s.objShadowVerts[:0]
+				s.objShadowInds = s.objShadowInds[:0]
 			}
+			hasCarvedShadows := hasGroundShadows || hasObjShadows
 			if l.CastShadows {
 				s.appendCachedShadowLight(lightPos, l, intensity, falloff)
 			}
@@ -2676,7 +2724,7 @@ func (s *LightingSystem) renderLightmaps(
 						subLight := s.singleLightBuf.SubImage(clipRect).(*ebiten.Image)
 						subLight.Clear()
 						s.compositeCustomObjectLight(
-							w, subLight, clipRect, shader, &lm, cam, lightPos, l.Radius,
+							w, subLight, clipRect, shader, whiteDot, &lm, cam, lightPos, l.Radius,
 							hasHidingCanopy, hasCanopyDrawers, hasCasterCarve,
 							casterT, casterSP, casterImg, casterCarveAlpha,
 						)
@@ -2705,9 +2753,18 @@ func (s *LightingSystem) renderLightmaps(
 			s.lightShaderOpts.Blend = ebiten.BlendCopy
 			s.singleLightBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
 
-			// 2. When running split-layer lighting and no foreground canopy/caster masks apply,
-			// accumulate unshadowed light onto objectLightmapBuf BEFORE carving dynamic 2D ground shadows.
+			// 2. Carve solid-wall object-blocking shadows (BlocksObjectLight) first so they occlude
+			//    both objectLightmapBuf and lightmapBuf without double-carving.
+			if hasObjShadows {
+				s.singleLightBuf.DrawTriangles(s.objShadowVerts, s.objShadowInds, whiteDot, &s.shadowDrawOpts)
+			}
+
+			// 3. When running split-layer lighting and no foreground canopy/caster masks apply,
+			//    accumulate wall-carved light onto objectLightmapBuf BEFORE carving dynamic 2D ground-only shadows.
 			if buildObjectLightmap && !needCustomObjCarve {
+				if hasObjShadows {
+					s.lastObjShadowCarves++
+				}
 				s.imgOpts.GeoM.Reset()
 				s.imgOpts.GeoM.Translate(float64(clipRect.Min.X), float64(clipRect.Min.Y))
 				s.imgOpts.ColorScale.Reset()
@@ -2716,10 +2773,12 @@ func (s *LightingSystem) renderLightmaps(
 				s.objectLightmapBuf.DrawImage(subLight, &s.imgOpts)
 			}
 
-			// 3. Carve dynamic 2D shadows in 1 DrawTriangles call.
-			s.singleLightBuf.DrawTriangles(s.shadowVerts, s.shadowInds, whiteDot, &s.shadowDrawOpts)
+			// 4. Carve remaining ground-only dynamic 2D shadows in 1 DrawTriangles call.
+			if hasGroundShadows {
+				s.singleLightBuf.DrawTriangles(s.shadowVerts, s.shadowInds, whiteDot, &s.shadowDrawOpts)
+			}
 
-			// 4. Accumulate shadowed light onto lightmapBuf via additive BlendLighter (tight clipped sub-rect!).
+			// 5. Accumulate shadowed light onto lightmapBuf via additive BlendLighter (tight clipped sub-rect!).
 			s.imgOpts.GeoM.Reset()
 			s.imgOpts.GeoM.Translate(float64(clipRect.Min.X), float64(clipRect.Min.Y))
 			s.imgOpts.ColorScale.Reset()
@@ -2727,7 +2786,7 @@ func (s *LightingSystem) renderLightmaps(
 			s.imgOpts.Filter = ebiten.FilterNearest
 			s.lightmapBuf.DrawImage(subLight, &s.imgOpts)
 
-			// 5. Accumulate optional night luminous bloom and/or daylight beam glow (tight clipped sub-rect!).
+			// 6. Accumulate optional night luminous bloom and/or daylight beam glow (tight clipped sub-rect!).
 			if addWeight > 0.004 {
 				if !hasAdditive {
 					s.additiveBuf.Clear()
@@ -2742,11 +2801,11 @@ func (s *LightingSystem) renderLightmaps(
 				s.additiveBuf.DrawImage(subLight, &s.imgOpts)
 			}
 
-			// 6. Per-canopy silhouette occlusion for YSorted lights (plus caster silhouette carving
-			// for directional spotlights with IgnoreEntity) before accumulating into objectLightmapBuf.
+			// 7. Per-canopy silhouette occlusion for YSorted lights (plus caster silhouette carving
+			//    for directional spotlights with IgnoreEntity) before accumulating into objectLightmapBuf.
 			if needCustomObjCarve {
 				s.compositeCustomObjectLight(
-					w, subLight, clipRect, shader, &lm, cam, lightPos, l.Radius,
+					w, subLight, clipRect, shader, whiteDot, &lm, cam, lightPos, l.Radius,
 					hasHidingCanopy, hasCanopyDrawers, hasCasterCarve,
 					casterT, casterSP, casterImg, casterCarveAlpha,
 				)
@@ -3094,6 +3153,7 @@ func (s *LightingSystem) compositeCustomObjectLight(
 	subLight *ebiten.Image,
 	clipRect image.Rectangle,
 	shader *ebiten.Shader,
+	whiteDot *ebiten.Image,
 	lm *lightmapTransform,
 	cam *ActiveCamera,
 	lightPos Vector,
@@ -3106,6 +3166,10 @@ func (s *LightingSystem) compositeCustomObjectLight(
 ) {
 	s.lightShaderOpts.Blend = ebiten.BlendCopy
 	s.singleLightBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
+	if len(s.objShadowInds) > 0 {
+		s.singleLightBuf.DrawTriangles(s.objShadowVerts, s.objShadowInds, whiteDot, &s.shadowDrawOpts)
+		s.lastObjShadowCarves++
+	}
 	if hasHidingCanopy {
 		s.carveHidingCanopies(w, lm)
 	}

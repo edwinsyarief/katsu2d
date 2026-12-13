@@ -47,6 +47,7 @@ type Light2DComponent struct {
 	IgnoreEntity           teishoku.Entity // Optional occluder entity ignored by this light (e.g. flashlight owner)
 	HasIgnoreEntity        bool            // Enables IgnoreEntity filtering when true
 	YSorted                bool            // When true in split-layer lighting, occludes light behind foreground sprites (Order > light.Position.Y)
+	Elevation              float64         // Vertical elevation of the emitter; occluders with MaxElevation > 0 && Elevation >= MaxElevation do not block this light
 	Enabled                bool
 }
 
@@ -205,6 +206,14 @@ func WithLightYSorted(enabled bool) Light2DOption {
 	}
 }
 
+// WithLightElevation sets the vertical elevation of the light emitter (default 0.0).
+// Occluders with MaxElevation > 0 skip blocking lights whose Elevation >= MaxElevation.
+func WithLightElevation(elevation float64) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.Elevation = elevation
+	}
+}
+
 // WithLightEnabled sets whether the light is initially active.
 func WithLightEnabled(enabled bool) Light2DOption {
 	return func(l *Light2DComponent) {
@@ -239,12 +248,17 @@ type LightOccluderComponent struct {
 	SelfShadowPadding float64
 	ShadowLength      float64 // world px; <= 0 = infinite/full light radius, > 0 = finite smooth-fading shadow length
 	ShadowSoftness    float64 // penumbra softness multiplier; <= 0 defaults to 1.0 (e.g. 2.2 = ~8.8 deg feathered edge)
+	MaxElevation      float64 // <= 0 = infinite height (blocks lights at all elevations); > 0 = blocks only lights with Elevation < MaxElevation
 	CanopyOccluder    bool    // tall overhanging sprite (tree/pillar) whose silhouette occludes YSorted lights hidden behind it
+	BlocksObjectLight bool    // when true, shadows also carve objectLightmapBuf (for solid cave/cliff/building walls)
 	Enabled           bool
 }
 
 // OccluderOption configures a LightOccluderComponent during construction.
 type OccluderOption func(*LightOccluderComponent)
+
+// LightOccluderOption is an alias for OccluderOption.
+type LightOccluderOption = OccluderOption
 
 // NewCircleOccluder constructs a circular shadow occluder (ideal for tree trunks, rocks, pillars, characters).
 func NewCircleOccluder(radius float64, opts ...OccluderOption) LightOccluderComponent {
@@ -423,6 +437,22 @@ func WithOccluderShadowSoftness(softness float64) OccluderOption {
 func WithOccluderCanopy(enabled bool) OccluderOption {
 	return func(o *LightOccluderComponent) {
 		o.CanopyOccluder = enabled
+	}
+}
+
+// WithOccluderMaxElevation sets the vertical height cutoff of the occluder (default 0.0 = infinite height).
+// When > 0, this occluder only blocks lights whose Elevation < MaxElevation.
+func WithOccluderMaxElevation(maxElevation float64) OccluderOption {
+	return func(o *LightOccluderComponent) {
+		o.MaxElevation = math.Max(0.0, maxElevation)
+	}
+}
+
+// WithOccluderBlocksObjectLight controls whether shadows cast by this occluder also carve the
+// split-layer object lightmap in addition to the ground lightmap (ideal for solid walls and cliffs).
+func WithOccluderBlocksObjectLight(blocks bool) OccluderOption {
+	return func(o *LightOccluderComponent) {
+		o.BlocksObjectLight = blocks
 	}
 }
 

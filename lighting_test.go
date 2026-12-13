@@ -1545,3 +1545,408 @@ func TestLightingNorthSpotlightCarvesIgnoreEntitySprite(t *testing.T) {
 			allocsStatic, allocsAnimated)
 	}
 }
+
+func TestLightingElevationAwareOcclusion(t *testing.T) {
+	// Verify default field values and option behavior.
+	defLight := NewPointLight2D(200, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+	if defLight.Elevation != 0 {
+		t.Fatalf("expected default Light2DComponent.Elevation == 0, got %v", defLight.Elevation)
+	}
+	defCircle := NewCircleOccluder(10)
+	if defCircle.MaxElevation != 0 || defCircle.BlocksObjectLight {
+		t.Fatalf("expected default MaxElevation=0 and BlocksObjectLight=false, got MaxElevation=%v BlocksObjectLight=%v",
+			defCircle.MaxElevation, defCircle.BlocksObjectLight)
+	}
+	negElevOcc := NewChainOccluder([]Vector{{X: 0, Y: 0}, {X: 10, Y: 0}}, 4, WithOccluderMaxElevation(-15))
+	if negElevOcc.MaxElevation != 0 {
+		t.Fatalf("expected negative WithOccluderMaxElevation to clamp to 0, got %v", negElevOcc.MaxElevation)
+	}
+
+	w := teishoku.NewWorld(32)
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 15, G: 20, B: 32, A: 255}
+	amb.DaylightFactor = 0.0
+
+	ob := teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w)
+	// Cliff chain occluder at X=180 spanning Y=[60..240] with MaxElevation=20.
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 0, Y: 0}, Scale: Point{X: 1, Y: 1}},
+		NewChainOccluder(
+			[]Vector{{X: 180, Y: 60}, {X: 180, Y: 150}, {X: 180, Y: 240}},
+			4.0,
+			WithOccluderOpacity(1.0),
+			WithOccluderShadowLength(0),
+			WithOccluderMaxElevation(20),
+		),
+	)
+	// Low box occluder at (175, 225) and low circle occluder at (175, 75), both MaxElevation=20.
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 175, Y: 225}, Scale: Point{X: 1, Y: 1}},
+		NewBoxOccluder(16, 16, WithOccluderOpacity(0.95), WithOccluderMaxElevation(20)),
+	)
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 175, Y: 75}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(8, WithOccluderOpacity(0.95), WithOccluderMaxElevation(20)),
+	)
+	// Hilltop tree occluder at (240, 150) with MaxElevation=0 (infinite height).
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 150}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(12, WithOccluderOpacity(0.95), WithOccluderMaxElevation(0)),
+	)
+
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	lightEnt := lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 100, Y: 150}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(320, color.RGBA{R: 255, G: 220, B: 160, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.3),
+			WithLightElevation(0),
+		),
+	)
+
+	ls := NewLightingSystem(WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	ls.collectOccluders(nil)
+	if len(ls.occludersBuf) != 4 {
+		t.Fatalf("expected 4 collected occluders, got %d", len(ls.occludersBuf))
+	}
+
+	lm := lightmapTransform{
+		va: 1, vd: 1,
+		scaleX: 1, scaleY: 1,
+		radiusScale: 1,
+		lw:          800,
+		lh:          600,
+	}
+
+	// 1. Valley floor light (Elevation=0 < MaxElevation=20): blocked by BOTH cliff chain and hilltop tree.
+	_, valleyLight := lb.Get(lightEnt)
+	ls.buildLightShadows(V(100, 150), valleyLight, V(1, 0), math.Pi, &lm, false, 0.0)
+	if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 210, 105); a < 0.90 {
+		t.Fatalf("expected valley floor light (Elevation=0) to be blocked behind cliff at (210,105), got alpha=%.3f", a)
+	}
+	if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 270, 150); a < 0.90 {
+		t.Fatalf("expected valley floor light to be blocked behind tree at (270,150), got alpha=%.3f", a)
+	}
+
+	// PointLightShadowFactor for valley light is also shadowed behind cliff.
+	ls.lightFrameValid = false
+	if f := ls.PointLightShadowFactor(w, teishoku.Entity{}, 210, 105); f >= 0.35 {
+		t.Fatalf("expected PointLightShadowFactor behind cliff for valley light < 0.35, got %.3f", f)
+	}
+
+	// 2. Just below cliff top (Elevation=19.5 < 20): cliff still blocks.
+	justBelow := NewPointLight2D(320, color.RGBA{R: 255, G: 220, B: 160, A: 255}, WithLightElevation(19.5))
+	ls.buildLightShadows(V(100, 150), &justBelow, V(1, 0), math.Pi, &lm, false, 0.0)
+	if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 210, 105); a < 0.90 {
+		t.Fatalf("expected light at Elevation=19.5 (< 20) to be blocked behind cliff, got alpha=%.3f", a)
+	}
+
+	// 3. Exact boundary (Elevation=20.0 >= 20) and hilltop (Elevation=22.0 >= 20):
+	//    cliff chain, box, and circle (MaxElevation=20) are ALL skipped, while MaxElevation=0 tree STILL blocks!
+	for _, elev := range []float64{20.0, 22.0} {
+		valleyLight.Elevation = elev
+		ls.buildLightShadows(V(100, 150), valleyLight, V(1, 0), math.Pi, &lm, false, 0.0)
+		// Only the single hilltop tree (17 circle shadow verts) should emit shadow geometry.
+		if len(ls.shadowVerts) != 17 || len(ls.shadowInds) != 60 {
+			t.Fatalf("elev=%.1f: expected ONLY hilltop tree shadows (17 verts / 60 inds), got %d / %d",
+				elev, len(ls.shadowVerts), len(ls.shadowInds))
+		}
+		if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 210, 105); a != 0 {
+			t.Fatalf("elev=%.1f: expected light to pass unblocked over MaxElevation=20 cliff at (210,105), got alpha=%.3f", elev, a)
+		}
+		if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 270, 150); a < 0.90 {
+			t.Fatalf("elev=%.1f: expected MaxElevation=0 hilltop tree to still cast shadow at (270,150), got alpha=%.3f", elev, a)
+		}
+	}
+
+	// PointLightShadowFactor for hilltop light (Elevation=22): unblocked over cliff, still shadowed behind hilltop tree.
+	valleyLight.Elevation = 22.0
+	ls.lightFrameValid = false
+	if f := ls.PointLightShadowFactor(w, teishoku.Entity{}, 210, 105); math.Abs(f-1.0) > 1e-6 {
+		t.Fatalf("expected PointLightShadowFactor over cliff for hilltop light == 1.0, got %.3f", f)
+	}
+	if f := ls.PointLightShadowFactor(w, teishoku.Entity{}, 270, 150); f >= 0.35 {
+		t.Fatalf("expected PointLightShadowFactor behind hilltop tree < 0.35, got %.3f", f)
+	}
+}
+
+func TestLightingSolidWallBlocksObjectLight(t *testing.T) {
+	w := teishoku.NewWorld(64)
+	tm := NewTextureManager(WithAtlas(false))
+	spriteImg := ebiten.NewImage(32, 48)
+	defer spriteImg.Deallocate()
+	spriteImg.Fill(color.RGBA{R: 255, G: 255, B: 255, A: 255})
+	texID := tm.Add(spriteImg)
+	teishoku.AddResource(w.Resources(), tm)
+
+	cam := &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		Position:   V(240, 135),
+		ViewBounds: NewRectangle(0, 0, 480, 270),
+	}
+	teishoku.AddResource(w.Resources(), cam)
+
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 16, G: 22, B: 38, A: 255}
+	amb.DaylightFactor = 0.0
+
+	// Solid wall chain at X=220, Y=[50..220] with BlocksObjectLight=true, Opacity=1.0, ShadowLength=0.
+	occBuilder := teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w)
+	wallEnt := occBuilder.NewEntityWith(
+		TransformComponent{Position: Point{X: 0, Y: 0}, Scale: Point{X: 1, Y: 1}},
+		NewChainOccluder(
+			[]Vector{{X: 220, Y: 50}, {X: 220, Y: 135}, {X: 220, Y: 220}},
+			4.0,
+			WithOccluderOpacity(1.0),
+			WithOccluderShadowLength(0),
+			WithOccluderBlocksObjectLight(true),
+		),
+	)
+	// Regular ground-only tree occluder at (160, 195) with BlocksObjectLight=false.
+	treeEnt := occBuilder.NewEntityWith(
+		TransformComponent{Position: Point{X: 160, Y: 195}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(10.0, WithOccluderOpacity(0.95), WithOccluderBlocksObjectLight(false)),
+	)
+
+	// Caster sprite entity at (120, 135) for the IgnoreEntity spotlight compositeCustomObjectLight path.
+	casterEnt := teishoku.NewBuilder3[TransformComponent, SpriteComponent, OrderableComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 120, Y: 135}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 16, Y: 44}, Z: 1},
+		NewSpriteComponent(texID, 32, 48),
+		NewYOrderableComponent(0),
+	)
+
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	lightEnt := lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 120, Y: 135}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(260, color.RGBA{R: 255, G: 235, B: 200, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.3),
+		),
+	)
+
+	ls := NewLightingSystem(WithLightingDownsample(0.5), WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	ls.collectOccluders(cam)
+	_, ptLight := lb.Get(lightEnt)
+	lm := lightmapTransform{
+		va: 1, vd: 1,
+		scaleX: 0.5, scaleY: 0.5,
+		radiusScale: 0.5,
+		lw:          240,
+		lh:          135,
+	}
+
+	// 1. buildLightShadows separates solid wall shadows (objShadowVerts) from ground-only tree shadows (shadowVerts).
+	ls.buildLightShadows(V(120, 135), ptLight, V(1, 0), math.Pi, &lm, false, 0.0)
+	if len(ls.objShadowInds) == 0 || len(ls.shadowInds) != 60 {
+		t.Fatalf("expected non-empty objShadowInds for wall and 60 shadowInds for tree, got obj=%d ground=%d",
+			len(ls.objShadowInds), len(ls.shadowInds))
+	}
+	// Lightmap-scaled point behind wall: world (260, 135) -> lm (130, 67.5).
+	if a := sampleMeshAlphaAt(ls.objShadowVerts, ls.objShadowInds, 130, 67.5); a < 0.99 {
+		t.Fatalf("expected solid wall to emit full-opacity object-blocking shadow behind wall, got %.3f", a)
+	}
+	// Same point must NOT be duplicated in shadowVerts.
+	if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 130, 67.5); a != 0 {
+		t.Fatalf("expected wall shadow not to be duplicated in ground-only shadowVerts, got %.3f", a)
+	}
+	// Lightmap-scaled point behind tree: world (180, 225) -> lm (90, 112.5).
+	if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 90, 112.5); a < 0.90 {
+		t.Fatalf("expected regular tree to emit ground shadow behind tree, got %.3f", a)
+	}
+	if a := sampleMeshAlphaAt(ls.objShadowVerts, ls.objShadowInds, 90, 112.5); a != 0 {
+		t.Fatalf("expected regular BlocksObjectLight=false tree NOT to emit into objShadowVerts, got %.3f", a)
+	}
+
+	var viewM Matrix
+	// 2. Normal path (!needCustomObjCarve): carves wall into objectLightmapBuf.
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if ls.lastObjShadowCarves != 1 || ls.lastCasterCarves != 0 {
+		t.Fatalf("expected normal path to carve objShadow once (obj=%d caster=%d)",
+			ls.lastObjShadowCarves, ls.lastCasterCarves)
+	}
+
+	// When wall has BlocksObjectLight=false, regular occluders must NOT carve objectLightmapBuf.
+	_, wallOcc := occBuilder.Get(wallEnt)
+	wallOcc.BlocksObjectLight = false
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if ls.lastObjShadowCarves != 0 || len(ls.objShadowInds) != 0 {
+		t.Fatalf("expected BlocksObjectLight=false occluders not to carve objectLightmapBuf, got carves=%d inds=%d",
+			ls.lastObjShadowCarves, len(ls.objShadowInds))
+	}
+
+	// 3. compositeCustomObjectLight path (directional spotlight with IgnoreEntity pointing East through the wall).
+	wallOcc.BlocksObjectLight = true
+	*ptLight = NewSpotLight2D(280, math.Pi/2.0, color.RGBA{R: 255, G: 245, B: 215, A: 255},
+		WithLightDirection(0),
+		WithLightIntensity(1.35),
+		WithLightCastShadows(true),
+		WithLightIgnoreEntity(casterEnt),
+	)
+	// 3a. With both wall (BlocksObjectLight=true) and tree (BlocksObjectLight=false).
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if ls.lastObjShadowCarves != 1 || ls.lastCasterCarves != 1 {
+		t.Fatalf("expected compositeCustomObjectLight path to carve wall AND caster (obj=%d caster=%d)",
+			ls.lastObjShadowCarves, ls.lastCasterCarves)
+	}
+
+	// 3b. With ONLY wall (no ground-only occluders) + IgnoreEntity spotlight.
+	w.RemoveEntity(treeEnt)
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if ls.lastObjShadowCarves != 1 || ls.lastCasterCarves != 1 {
+		t.Fatalf("expected wall-only IgnoreEntity spotlight to carve objShadow AND caster (obj=%d caster=%d)",
+			ls.lastObjShadowCarves, ls.lastCasterCarves)
+	}
+
+	// 3c. Single-pass (buildObjectLightmap=false) must report 0 object carves while still building ground lightmap.
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, false)
+	if ls.lastObjShadowCarves != 0 || ls.lastCasterCarves != 0 {
+		t.Fatalf("expected buildObjectLightmap=false to have 0 object/caster carves, got obj=%d caster=%d",
+			ls.lastObjShadowCarves, ls.lastCasterCarves)
+	}
+
+	// 3d. A second unshadowed IgnoreEntity spotlight in the same frame must NOT reuse stale objShadowVerts from Light 1.
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 120, Y: 135}, Scale: Point{X: 1, Y: 1}},
+		NewSpotLight2D(220, math.Pi/3.0, color.RGBA{R: 255, G: 240, B: 210, A: 255},
+			WithLightDirection(0),
+			WithLightCastShadows(false),
+			WithLightIgnoreEntity(casterEnt),
+		),
+	)
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if ls.lastObjShadowCarves != 1 || ls.lastCasterCarves != 2 {
+		t.Fatalf("expected unshadowed second spotlight not to reuse stale wall shadows (obj=%d caster=%d)",
+			ls.lastObjShadowCarves, ls.lastCasterCarves)
+	}
+
+	// 4. Elevation + BlocksObjectLight combined: elevated light skips wall with MaxElevation=20.
+	wallOcc.MaxElevation = 20
+	ptLight.Elevation = 22
+	ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if ls.lastObjShadowCarves != 0 || len(ls.objShadowInds) != 0 {
+		t.Fatalf("expected elevated light (>= MaxElevation) to skip solid wall object carve, got carves=%d inds=%d",
+			ls.lastObjShadowCarves, len(ls.objShadowInds))
+	}
+
+	// 5. Full split-layer GroundPass -> OrderedSpriteSystem -> ObjectPass round-trip.
+	ptLight.Elevation = 0
+	ordSys := NewOrderedSpriteSystem()
+	ordSys.SetLightingSystem(ls)
+	ordSys.Initialize(w)
+	ordSys.Update(w, 1.0/60.0)
+
+	screen := ebiten.NewImage(480, 270)
+	defer screen.Deallocate()
+	rdr := NewBatchRenderer()
+	rdr.Begin(screen)
+	ls.GroundPass().Draw(w, rdr)
+	ordSys.Draw(w, rdr)
+	ls.ObjectPass().Draw(w, rdr)
+	rdr.Flush()
+	if rdr.GetScreen() != screen {
+		t.Fatal("expected BatchRenderer screen restored after GroundPass -> ObjectPass round-trip")
+	}
+}
+
+func TestLightingPhase8ZeroAllocHotPaths(t *testing.T) {
+	w := teishoku.NewWorld(64)
+	cam := &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		Position:   V(240, 150),
+		ViewBounds: NewRectangle(0, 0, 480, 300),
+	}
+	teishoku.AddResource(w.Resources(), cam)
+
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 16, G: 22, B: 38, A: 255}
+	amb.DaylightFactor = 0.25
+
+	ob := teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w)
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 0, Y: 0}, Scale: Point{X: 1, Y: 1}},
+		NewChainOccluder(
+			[]Vector{{X: 190, Y: 70}, {X: 200, Y: 150}, {X: 190, Y: 230}},
+			5.0,
+			WithOccluderOpacity(1.0),
+			WithOccluderMaxElevation(20),
+			WithOccluderBlocksObjectLight(true),
+		),
+	)
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 250, Y: 150}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(12.0, WithOccluderOpacity(0.95), WithOccluderMaxElevation(0)),
+	)
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 160, Y: 110}, Scale: Point{X: 1, Y: 1}},
+		NewBoxOccluder(22, 22, WithOccluderOpacity(0.9), WithOccluderMaxElevation(20), WithOccluderBlocksObjectLight(true)),
+	)
+
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 100, Y: 150}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(300, color.RGBA{R: 255, G: 215, B: 150, A: 255},
+			WithLightCastShadows(true),
+			WithLightDaylightVisible(0.6),
+			WithLightDaylightShadowStrength(0.4),
+			WithLightElevation(0),
+		),
+	)
+
+	ls := NewLightingSystem(WithLightingDownsample(0.5), WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	lm := lightmapTransform{
+		va: 1, vd: 1,
+		scaleX: 0.5, scaleY: 0.5,
+		radiusScale: 0.5,
+		lw:          240,
+		lh:          150,
+	}
+	valleyLight := NewPointLight2D(300, color.RGBA{R: 255, G: 215, B: 150, A: 255},
+		WithLightDaylightVisible(0.6),
+		WithLightDaylightShadowStrength(0.4),
+		WithLightElevation(0),
+	)
+	hilltopLight := NewPointLight2D(300, color.RGBA{R: 255, G: 215, B: 150, A: 255},
+		WithLightDaylightVisible(0.6),
+		WithLightDaylightShadowStrength(0.4),
+		WithLightElevation(22),
+	)
+
+	// Warm up slice capacities before checking allocations.
+	ls.collectOccluders(cam)
+	ls.buildLightShadows(V(100, 150), &valleyLight, V(1, 0), math.Pi, &lm, true, 0.5)
+	ls.buildLightShadows(V(100, 150), &hilltopLight, V(1, 0), math.Pi, &lm, true, 0.5)
+	_ = ls.PointLightShadowFactor(w, teishoku.Entity{}, 280, 150)
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		ls.collectOccluders(cam)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocations in collectOccluders, got %.1f", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		ls.buildLightShadows(V(100, 150), &valleyLight, V(1, 0), math.Pi, &lm, true, 0.5)
+		ls.buildLightShadows(V(100, 150), &hilltopLight, V(1, 0), math.Pi, &lm, true, 0.5)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocations in elevation + solid-wall buildLightShadows, got %.1f", allocs)
+	}
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = ls.PointLightShadowFactor(w, teishoku.Entity{}, 280, 150)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocations in PointLightShadowFactor with MaxElevation/BlocksObjectLight, got %.1f", allocs)
+	}
+}
