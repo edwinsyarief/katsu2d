@@ -159,24 +159,64 @@ func (r *BatchRenderer) AddCustomMeshesSliceWithOptions(
 		return
 	}
 	r.ensureBatch(img, blend, address, antiAlias, vertCount)
-	offset := uint16(len(r.vertices))
-	base := uint16(vertStart)
+	oldVLen := len(r.vertices)
+	newVLen := oldVLen + vertCount
+	if cap(r.vertices) < newVLen {
+		grown := make([]ebiten.Vertex, newVLen, max(newVLen, cap(r.vertices)*2))
+		copy(grown, r.vertices)
+		r.vertices = grown
+	} else {
+		r.vertices = r.vertices[:newVLen]
+	}
+	dstVerts := r.vertices[oldVLen:newVLen]
 	vertSlice := verts[vertStart : vertStart+vertCount]
 	if r.hasViewMatrix {
-		va, vb, vtx := r.va, r.vb, r.vtx
-		vc, vd, vty := r.vc, r.vd, r.vty
-		for _, v := range vertSlice {
-			x, y := float64(v.DstX), float64(v.DstY)
-			v.DstX = float32(va*x + vb*y + vtx)
-			v.DstY = float32(vc*x + vd*y + vty)
-			r.vertices = append(r.vertices, v)
+		if r.vb == 0 && r.vc == 0 {
+			va32 := float32(r.va)
+			vtx32 := float32(r.vtx)
+			vd32 := float32(r.vd)
+			vty32 := float32(r.vty)
+			_ = vertSlice[vertCount-1]
+			_ = dstVerts[vertCount-1]
+			for i := 0; i < vertCount; i++ {
+				v := vertSlice[i]
+				v.DstX = va32*v.DstX + vtx32
+				v.DstY = vd32*v.DstY + vty32
+				dstVerts[i] = v
+			}
+		} else {
+			va, vb, vtx := r.va, r.vb, r.vtx
+			vc, vd, vty := r.vc, r.vd, r.vty
+			_ = vertSlice[vertCount-1]
+			_ = dstVerts[vertCount-1]
+			for i := 0; i < vertCount; i++ {
+				v := vertSlice[i]
+				x, y := float64(v.DstX), float64(v.DstY)
+				v.DstX = float32(va*x + vb*y + vtx)
+				v.DstY = float32(vc*x + vd*y + vty)
+				dstVerts[i] = v
+			}
 		}
 	} else {
-		r.vertices = append(r.vertices, vertSlice...)
+		copy(dstVerts, vertSlice)
 	}
+
+	oldILen := len(r.indices)
+	newILen := oldILen + indCount
+	if cap(r.indices) < newILen {
+		grown := make([]uint16, newILen, max(newILen, cap(r.indices)*2))
+		copy(grown, r.indices)
+		r.indices = grown
+	} else {
+		r.indices = r.indices[:newILen]
+	}
+	dstInds := r.indices[oldILen:newILen]
 	indSlice := inds[indStart : indStart+indCount]
-	for _, idx := range indSlice {
-		r.indices = append(r.indices, offset+(idx-base))
+	offset := uint16(oldVLen) - uint16(vertStart)
+	_ = indSlice[indCount-1]
+	_ = dstInds[indCount-1]
+	for i := 0; i < indCount; i++ {
+		dstInds[i] = indSlice[i] + offset
 	}
 }
 

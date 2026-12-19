@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"math/bits"
 	"strings"
 	"testing"
 
@@ -1948,5 +1949,647 @@ func TestLightingPhase8ZeroAllocHotPaths(t *testing.T) {
 		_ = ls.PointLightShadowFactor(w, teishoku.Entity{}, 280, 150)
 	}); allocs != 0 {
 		t.Fatalf("expected 0 allocations in PointLightShadowFactor with MaxElevation/BlocksObjectLight, got %.1f", allocs)
+	}
+}
+
+func bruteForcePointLightShadowFactor(ls *LightingSystem, ignoreEntity teishoku.Entity, rx, ry float64) float64 {
+	if len(ls.frameShadowLights) == 0 {
+		return 1.0
+	}
+	var zeroEnt teishoku.Entity
+	hasIgnoreArg := ignoreEntity != zeroEnt
+	var totalLit, visibleLit float64
+	for li := range ls.frameShadowLights {
+		lt := &ls.frameShadowLights[li]
+		ldx := rx - lt.posX
+		ldy := ry - lt.posY
+		distSq := ldx*ldx + ldy*ldy
+		if distSq >= lt.radiusSq {
+			continue
+		}
+		dist := math.Sqrt(distSq)
+		u := 1.0 - dist*lt.invRadius
+		if u <= 0 {
+			continue
+		}
+		att := u * u * (3.0 - 2.0*u)
+		if lt.falloff > 1.05 {
+			att = math.Pow(att, math.Min(lt.falloff*0.75, 2.2))
+		}
+		coneW := 1.0
+		if lt.isSpot && dist > 1e-4 {
+			invDist := 1.0 / dist
+			cosTheta := (ldx*lt.spotDirX + ldy*lt.spotDirY) * invDist
+			if cosTheta <= lt.cosOuter {
+				continue
+			}
+			t := Clamp((cosTheta-lt.cosOuter)*lt.invConeSpan, 0.0, 1.0)
+			coneW = t * t * (3.0 - 2.0*t)
+		}
+		lit := lt.intensity * att * coneW
+		if lit <= 0.001 {
+			continue
+		}
+
+		vis := 1.0
+		if dist > 1e-4 {
+			invDist := 1.0 / dist
+			ux := ldx * invDist
+			uy := ldy * invDist
+			for i := range ls.occludersBuf {
+				occ := &ls.occludersBuf[i]
+				if hasIgnoreArg && occ.entity == ignoreEntity {
+					continue
+				}
+				if lt.hasIgnoreEntity && occ.entity == lt.ignoreEntity {
+					continue
+				}
+				if occ.maxElevation > 0 && lt.elevation >= occ.maxElevation {
+					continue
+				}
+				localVis := 1.0
+				switch occ.shape {
+				case OccluderCircle:
+					ox := occ.cx - lt.posX
+					oy := occ.cy - lt.posY
+					proj := ox*ux + oy*uy
+					if proj <= 0 || proj >= dist {
+						continue
+					}
+					behindDist := dist - proj
+					if occ.shadowLength > 0 && behindDist >= occ.shadowLength {
+						continue
+					}
+					perp := math.Abs(ox*uy - oy*ux)
+					localVis = evalGroundOccBlock(perp, occ.radius, behindDist, occ.shadowLength, occ.opacity)
+				case OccluderPolygon:
+					n := occ.polyCount
+					if n < 2 {
+						continue
+					}
+					verts := ls.polyVertsBuf[occ.polyStart : occ.polyStart+n]
+					for j := 0; j < n; j++ {
+						a := verts[j]
+						b := verts[(j+1)%n]
+						segVis := evalGroundRaySegmentVis(
+							lt.posX, lt.posY, ux, uy, dist,
+							a.X, a.Y, b.X, b.Y, 0, 0,
+							occ.shadowLength, occ.opacity,
+						)
+						if segVis < localVis {
+							localVis = segVis
+						}
+					}
+				case OccluderChain:
+					n := occ.chainCount
+					if n < 2 {
+						continue
+					}
+					pts := ls.chainVertsBuf[occ.chainStart : occ.chainStart+n]
+					radii := ls.chainRadiiBuf[occ.chainStart : occ.chainStart+n]
+					for k := 0; k < n-1; k++ {
+						a := pts[k]
+						b := pts[k+1]
+						segVis := evalGroundRaySegmentVis(
+							lt.posX, lt.posY, ux, uy, dist,
+							a.X, a.Y, b.X, b.Y, radii[k], radii[k+1],
+							occ.shadowLength, occ.opacity,
+						)
+						if segVis < localVis {
+							localVis = segVis
+						}
+					}
+				}
+				vis *= localVis
+				if vis <= 0.01 {
+					vis = 0.0
+					break
+				}
+			}
+		}
+		totalLit += lit
+		visibleLit += lit * vis
+	}
+	if totalLit <= 0.001 {
+		return 1.0
+	}
+	ambLum := ls.frameAmbientLum
+	return Clamp((ambLum+visibleLit)/(ambLum+totalLit), 0.0, 1.0)
+}
+
+func TestLightingSpatialCullingEquivalenceAndBounds(t *testing.T) {
+	w := teishoku.NewWorld(256)
+	cam := &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		Position:   V(400, 300),
+		ViewBounds: NewRectangle(0, 0, 800, 600),
+	}
+	teishoku.AddResource(w.Resources(), cam)
+
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 18, G: 24, B: 38, A: 255}
+	amb.DaylightFactor = 0.1
+
+	ob := teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w)
+
+	// 1. 200-segment winding cliff chain with varying radii (including 0, <0.5, and >0.5 transitions).
+	chainPts := make([]Vector, 201)
+	chainRadii := make([]float64, 201)
+	for i := 0; i < len(chainPts); i++ {
+		tf := float64(i) / 200.0
+		chainPts[i] = V(160+tf*520, 180+math.Sin(tf*math.Pi*4.0)*90.0)
+		switch i % 4 {
+		case 0:
+			chainRadii[i] = 0.0
+		case 1:
+			chainRadii[i] = 0.4
+		case 2:
+			chainRadii[i] = 6.5
+		default:
+			chainRadii[i] = 2.0
+		}
+	}
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 0, Y: 0}, Scale: Point{X: 1, Y: 1}},
+		NewChainOccluder(chainPts, 4.0,
+			WithOccluderChainRadii(chainRadii),
+			WithOccluderOpacity(0.95),
+			WithOccluderMaxElevation(20),
+		),
+	)
+
+	// Offscreen 200-segment chain well beyond ViewBounds + defaultOccluderCullMargin (380).
+	offPts := make([]Vector, 201)
+	for i := range offPts {
+		offPts[i] = V(1500+float64(i)*4, 1500+math.Cos(float64(i)*0.2)*20)
+	}
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 0, Y: 0}, Scale: Point{X: 1, Y: 1}},
+		NewChainOccluder(offPts, 5.0, WithOccluderOpacity(1.0)),
+	)
+
+	// Finite-shadowLength short chain.
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 0, Y: 0}, Scale: Point{X: 1, Y: 1}},
+		NewChainOccluder([]Vector{{X: 430, Y: 310}, {X: 455, Y: 355}, {X: 480, Y: 390}}, 3.0,
+			WithOccluderOpacity(0.8),
+			WithOccluderShadowLength(55),
+		),
+	)
+
+	// Circle occluders (one ignored by point light, one grazing spotlight cone edge, one finite shadowLength, one far corner).
+	ignoredCircleEnt := ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 280, Y: 360}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(14, WithOccluderOpacity(1.0)),
+	)
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 465, Y: 255}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(12, WithOccluderOpacity(0.9)),
+	)
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 520, Y: 370}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(18, WithOccluderOpacity(0.85), WithOccluderShadowLength(70)),
+	)
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 90, Y: 520}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(16, WithOccluderOpacity(1.0)),
+	)
+
+	// Small circle placed slightly outside the horizontal spotlight cone whose penumbra can reach inside.
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 390, Y: 204}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(11, WithOccluderOpacity(0.9)),
+	)
+
+	// Rotated polygon occluder (ra=rb=0, tests 2.5 + 0.06*behindDist pad).
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 340, Y: 330}, Rotation: 0.45, Scale: Point{X: 1, Y: 1}},
+		NewBoxOccluder(26, 18, WithOccluderOpacity(0.92), WithOccluderMaxElevation(20)),
+	)
+
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	// Point light with ignored entity.
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 360}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(220, color.RGBA{R: 255, G: 210, B: 140, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.2),
+			WithLightIgnoreEntity(ignoredCircleEnt),
+		),
+	)
+	// Diagonal spotlight (60° cone, cosOuter > 0).
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 310, Y: 290}, Scale: Point{X: 1, Y: 1}},
+		NewSpotLight2D(260, math.Pi/3.0, color.RGBA{R: 240, G: 248, B: 255, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.4),
+			WithLightDirection(0.65),
+		),
+	)
+	// Horizontal narrow spotlight (40° cone, tests cone-edge circle penumbra).
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 290, Y: 250}, Scale: Point{X: 1, Y: 1}},
+		NewSpotLight2D(220, 40.0*math.Pi/180.0, color.RGBA{R: 255, G: 240, B: 200, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.1),
+			WithLightDirection(0.0),
+		),
+	)
+	// Wide-cone spotlight (240° cone, cosOuter < 0, includes cardinal extremes).
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 600, Y: 420}, Scale: Point{X: 1, Y: 1}},
+		NewSpotLight2D(150, 240.0*math.Pi/180.0, color.RGBA{R: 180, G: 220, B: 255, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.0),
+			WithLightDirection(-2.2),
+		),
+	)
+	// Elevated light above MaxElevation=20 cliff and box.
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 400, Y: 220}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(200, color.RGBA{R: 255, G: 230, B: 180, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(0.9),
+			WithLightElevation(22),
+		),
+	)
+
+	ls := NewLightingSystem(WithLightingDownsample(0.5), WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	boundsBuf := make([]ShadowLightBounds, 0, 8)
+	boundsBuf = ls.ActiveShadowLightBounds(w, boundsBuf)
+	if len(boundsBuf) != 5 {
+		t.Fatalf("expected 5 active shadow light bounds, got %d", len(boundsBuf))
+	}
+
+	// Offscreen 200-segment chain MUST have been rejected before copying into chainVertsBuf.
+	if len(ls.chainVertsBuf) != 201+3 {
+		t.Fatalf("expected offscreen chain rejected (204 verts), got %d", len(ls.chainVertsBuf))
+	}
+	if len(ls.chainBlocksBuf) != 13+1 {
+		t.Fatalf("expected 13 blocks for 200-seg chain + 1 block for 2-seg chain = 14, got %d", len(ls.chainBlocksBuf))
+	}
+
+	// Verify exact tight bounds for point light [0], diagonal spot [1], and wide spot [3].
+	if math.Abs(boundsBuf[0].MinX-20) > 1e-9 || math.Abs(boundsBuf[0].MaxX-460) > 1e-9 ||
+		math.Abs(boundsBuf[0].MinY-140) > 1e-9 || math.Abs(boundsBuf[0].MaxY-580) > 1e-9 {
+		t.Fatalf("unexpected point light bounds: %+v", boundsBuf[0])
+	}
+	// Diagonal spot at (310,290), r=260, dir=0.65, halfCone=pi/6 (~0.5236):
+	// rays span [0.1264, 1.1736], strictly inside first quadrant -> no cardinal extremes.
+	e1 := 0.65 - math.Pi/6.0
+	e2 := 0.65 + math.Pi/6.0
+	wantS1MaxX := 310 + 260*math.Cos(e1)
+	wantS1MaxY := 290 + 260*math.Sin(e2)
+	if math.Abs(boundsBuf[1].MinX-310) > 1e-9 || math.Abs(boundsBuf[1].MinY-290) > 1e-9 ||
+		math.Abs(boundsBuf[1].MaxX-wantS1MaxX) > 1e-9 || math.Abs(boundsBuf[1].MaxY-wantS1MaxY) > 1e-9 {
+		t.Fatalf("unexpected diagonal spotlight bounds: got %+v, want max=(%.4f, %.4f)",
+			boundsBuf[1], wantS1MaxX, wantS1MaxY)
+	}
+	// Wide spot at (600,420), r=150, dir=-2.2, halfCone=2pi/3: contains (-1,0), (0,-1), (0,+1) cardinals? Check exact edges.
+	w1 := -2.2 - 2.0*math.Pi/3.0
+	w2 := -2.2 + 2.0*math.Pi/3.0
+	wantWMinX := 600.0 - 150.0 // (-1,0) inside cone
+	wantWMinY := 420.0 - 150.0 // (0,-1) inside cone
+	wantWMaxX := math.Max(600.0, math.Max(600.0+150.0*math.Cos(w1), 600.0+150.0*math.Cos(w2)))
+	wantWMaxY := math.Max(420.0, math.Max(420.0+150.0*math.Sin(w1), 420.0+150.0*math.Sin(w2)))
+	if math.Abs(boundsBuf[3].MinX-wantWMinX) > 1e-9 || math.Abs(boundsBuf[3].MinY-wantWMinY) > 1e-9 ||
+		math.Abs(boundsBuf[3].MaxX-wantWMaxX) > 1e-9 || math.Abs(boundsBuf[3].MaxY-wantWMaxY) > 1e-9 {
+		t.Fatalf("unexpected wide spotlight bounds: got %+v, want [%.4f,%.4f..%.4f,%.4f]",
+			boundsBuf[3], wantWMinX, wantWMinY, wantWMaxX, wantWMaxY)
+	}
+
+	// Verify per-light occluder pre-filtering actually pruned irrelevant occluders
+	// and that every light with 1..64 occluders enabled its 16-sector angular mask.
+	totalFiltered := 0
+	for i := range ls.frameShadowLights {
+		lt := &ls.frameShadowLights[i]
+		totalFiltered += lt.occCount
+		if lt.occCount > 0 && lt.occCount <= 64 && !lt.useSectorMask {
+			t.Fatalf("expected light %d (occCount=%d) to enable useSectorMask", i, lt.occCount)
+		}
+	}
+	if totalFiltered >= len(ls.frameShadowLights)*len(ls.occludersBuf) {
+		t.Fatalf("expected per-light pre-filter to prune occluders, got %d/%d",
+			totalFiltered, len(ls.frameShadowLights)*len(ls.occludersBuf))
+	}
+
+	// Verify zero allocs in ActiveShadowLightBounds.
+	if allocs := testing.AllocsPerRun(50, func() {
+		boundsBuf = ls.ActiveShadowLightBounds(w, boundsBuf)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocations in ActiveShadowLightBounds, got %.1f", allocs)
+	}
+
+	// Dense 2D equivalence sweep across entire viewport (including both zero and non-zero ignoreEntity).
+	checked := 0
+	shadowed := 0
+	for y := 0; y <= 600; y += 8 {
+		for x := 0; x <= 800; x += 8 {
+			rx, ry := float64(x), float64(y)
+			got := ls.PointLightShadowFactor(w, teishoku.Entity{}, rx, ry)
+			want := bruteForcePointLightShadowFactor(ls, teishoku.Entity{}, rx, ry)
+			if math.Abs(got-want) > 1e-9 {
+				t.Fatalf("mismatch at (%.0f, %.0f): got %.12f, want %.12f", rx, ry, got, want)
+			}
+			if got < 0.999 {
+				shadowed++
+			}
+			checked++
+		}
+	}
+	if shadowed == 0 {
+		t.Fatal("expected test scene to produce shadowed sample points")
+	}
+	// Also verify with non-zero ignoreEntity on a smaller grid.
+	for y := 200; y <= 460; y += 10 {
+		for x := 160; x <= 560; x += 10 {
+			rx, ry := float64(x), float64(y)
+			got := ls.PointLightShadowFactor(w, ignoredCircleEnt, rx, ry)
+			want := bruteForcePointLightShadowFactor(ls, ignoredCircleEnt, rx, ry)
+			if math.Abs(got-want) > 1e-9 {
+				t.Fatalf("ignoreEntity mismatch at (%.0f, %.0f): got %.12f, want %.12f", rx, ry, got, want)
+			}
+		}
+	}
+	_ = checked
+}
+
+func BenchmarkPointLightShadowFactorWithCliffChains(b *testing.B) {
+	w := teishoku.NewWorld(128)
+	cam := &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		Position:   V(240, 135),
+		ViewBounds: NewRectangle(0, 0, 480, 270),
+	}
+	teishoku.AddResource(w.Resources(), cam)
+
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 12, G: 16, B: 28, A: 255}
+	amb.DaylightFactor = 0.05
+
+	ob := teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w)
+	chainPts := make([]Vector, 201)
+	for i := range chainPts {
+		tf := float64(i) / 200.0
+		chainPts[i] = V(20+tf*440, 60+math.Sin(tf*math.Pi*5)*45)
+	}
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 0, Y: 0}, Scale: Point{X: 1, Y: 1}},
+		NewChainOccluder(chainPts, 4.0, WithOccluderOpacity(0.95), WithOccluderMaxElevation(20)),
+	)
+	for i := 0; i < 40; i++ {
+		cx := 30.0 + float64((i*73)%420)
+		cy := 30.0 + float64((i*47)%210)
+		ob.NewEntityWith(
+			TransformComponent{Position: Point{X: cx, Y: cy}, Scale: Point{X: 1, Y: 1}},
+			NewCircleOccluder(8.0+float64(i%5), WithOccluderOpacity(0.9)),
+		)
+	}
+
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 135}, Scale: Point{X: 1, Y: 1}},
+		NewSpotLight2D(210, math.Pi/3.0, color.RGBA{R: 255, G: 245, B: 220, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.3),
+			WithLightDirection(0.2),
+		),
+	)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 120, Y: 200}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(180, color.RGBA{R: 200, G: 220, B: 255, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.0),
+		),
+	)
+
+	ls := NewLightingSystem(WithLightingDownsample(0.5), WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	// Warm up frame caches.
+	_ = ls.PointLightShadowFactor(w, teishoku.Entity{}, 280, 140)
+	var sink float64
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rx := 180.0 + float64((i*13)%240)
+		ry := 70.0 + float64((i*17)%140)
+		sink += ls.PointLightShadowFactor(w, teishoku.Entity{}, rx, ry)
+	}
+	if sink < 0 {
+		b.Fatalf("impossible negative sink: %v", sink)
+	}
+}
+
+func TestLightingSectorMaskLightning360Equivalence(t *testing.T) {
+	// 1. Verify lightSector16 maps midpoints of all 16 sectors [0..15] accurately.
+	for sec := 0; sec < 16; sec++ {
+		midAng := (float64(sec) + 0.5) * (math.Pi / 8.0)
+		got := lightSector16(math.Cos(midAng), math.Sin(midAng))
+		if got != sec {
+			t.Fatalf("lightSector16(sector %d midpoint %.4f rad) = %d, want %d", sec, midAng, got, sec)
+		}
+	}
+
+	// 2. 360-degree wide-radius lightning point light with 48 circle occluders (including
+	//    overlapping light center, cardinal/diagonal sector boundaries, and finite shadowLength).
+	w := teishoku.NewWorld(256)
+	cam := &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		Position:   V(400, 300),
+		ViewBounds: NewRectangle(0, 0, 800, 600),
+	}
+	teishoku.AddResource(w.Resources(), cam)
+
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 16, G: 20, B: 32, A: 255}
+	amb.DaylightFactor = 0.08
+
+	ob := teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w)
+	var ignoredEnt teishoku.Entity
+	for i := 0; i < 48; i++ {
+		var px, py, r, shLen float64
+		if i == 0 {
+			// Place occluder overlapping light center to test distSq <= br*br fallback (all 16 sectors).
+			px, py, r = 403, 298, 12
+		} else {
+			ang := float64(i) * (2.0 * math.Pi / 48.0)
+			dist := 95.0 + float64(i%5)*48.0
+			px = 400 + math.Cos(ang)*dist
+			py = 300 + math.Sin(ang)*dist
+			r = 8.0 + float64(i%4)*3.0
+			if i%3 == 0 {
+				shLen = 90.0 + float64(i%2)*45.0
+			}
+		}
+		ent := ob.NewEntityWith(
+			TransformComponent{Position: Point{X: px, Y: py}, Scale: Point{X: 1, Y: 1}},
+			NewCircleOccluder(r, WithOccluderOpacity(0.88), WithOccluderShadowLength(shLen)),
+		)
+		if i == 7 {
+			ignoredEnt = ent
+		}
+	}
+
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 400, Y: 300}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(520, color.RGBA{R: 220, G: 235, B: 255, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(2.0),
+		),
+	)
+
+	ls := NewLightingSystem(WithLightingDownsample(0.5), WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	if !ls.ensureLightFrameValid(w) {
+		t.Fatal("expected ensureLightFrameValid to succeed")
+	}
+	lt := &ls.frameShadowLights[0]
+	if lt.occCount != 48 || !lt.useSectorMask {
+		t.Fatalf("expected occCount=48 and useSectorMask=true, got occCount=%d useSectorMask=%v",
+			lt.occCount, lt.useSectorMask)
+	}
+	totalBits := 0
+	for sec := 0; sec < 16; sec++ {
+		totalBits += bits.OnesCount64(lt.sectorMask[sec])
+	}
+	avgBits := float64(totalBits) / 16.0
+	if avgBits >= 32.0 {
+		t.Fatalf("expected 16-sector mask to prune lightning occluders well below 48/sector, got avg %.2f", avgBits)
+	}
+	t.Logf("360 lightning 16-sector mask: avg %.2f / 48 occluders per sector", avgBits)
+
+	// Dense viewport equivalence sweep (< 1e-9 vs brute-force) for zero and non-zero ignoreEntity.
+	shadowed := 0
+	for y := 0; y <= 600; y += 8 {
+		for x := 0; x <= 800; x += 8 {
+			rx, ry := float64(x), float64(y)
+			got := ls.PointLightShadowFactor(w, teishoku.Entity{}, rx, ry)
+			want := bruteForcePointLightShadowFactor(ls, teishoku.Entity{}, rx, ry)
+			if math.Abs(got-want) > 1e-9 {
+				t.Fatalf("lightning360 mismatch at (%.0f, %.0f): got %.12f, want %.12f", rx, ry, got, want)
+			}
+			if got < 0.999 {
+				shadowed++
+			}
+		}
+	}
+	if shadowed == 0 {
+		t.Fatal("expected lightning360 scene to produce shadowed points")
+	}
+	for y := 100; y <= 500; y += 16 {
+		for x := 160; x <= 640; x += 16 {
+			rx, ry := float64(x), float64(y)
+			got := ls.PointLightShadowFactor(w, ignoredEnt, rx, ry)
+			want := bruteForcePointLightShadowFactor(ls, ignoredEnt, rx, ry)
+			if math.Abs(got-want) > 1e-9 {
+				t.Fatalf("lightning360 ignoreEntity mismatch at (%.0f, %.0f): got %.12f, want %.12f", rx, ry, got, want)
+			}
+		}
+	}
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = ls.PointLightShadowFactor(w, teishoku.Entity{}, 512, 348)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocations in PointLightShadowFactor (sectorMask), got %.1f", allocs)
+	}
+
+	// 3. Verify seamless fallback when occCount > 64 (70 circle occluders -> useSectorMask == false).
+	for i := 48; i < 70; i++ {
+		ang := float64(i) * (2.0 * math.Pi / 22.0)
+		dist := 140.0 + float64(i%3)*55.0
+		ob.NewEntityWith(
+			TransformComponent{Position: Point{X: 400 + math.Cos(ang)*dist, Y: 300 + math.Sin(ang)*dist}, Scale: Point{X: 1, Y: 1}},
+			NewCircleOccluder(9.0, WithOccluderOpacity(0.9)),
+		)
+	}
+	ls.lightFrameValid = false
+	if !ls.ensureLightFrameValid(w) {
+		t.Fatal("expected ensureLightFrameValid to succeed for 70 occluders")
+	}
+	lt70 := &ls.frameShadowLights[0]
+	if lt70.occCount != 70 || lt70.useSectorMask {
+		t.Fatalf("expected occCount=70 and useSectorMask=false fallback, got occCount=%d useSectorMask=%v",
+			lt70.occCount, lt70.useSectorMask)
+	}
+	for y := 60; y <= 540; y += 24 {
+		for x := 80; x <= 720; x += 24 {
+			rx, ry := float64(x), float64(y)
+			got := ls.PointLightShadowFactor(w, teishoku.Entity{}, rx, ry)
+			want := bruteForcePointLightShadowFactor(ls, teishoku.Entity{}, rx, ry)
+			if math.Abs(got-want) > 1e-9 {
+				t.Fatalf("fallback70 mismatch at (%.0f, %.0f): got %.12f, want %.12f", rx, ry, got, want)
+			}
+		}
+	}
+}
+
+func BenchmarkPointLightShadowFactorLightning360(b *testing.B) {
+	w := teishoku.NewWorld(128)
+	cam := &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		Position:   V(240, 135),
+		ViewBounds: NewRectangle(0, 0, 480, 270),
+	}
+	teishoku.AddResource(w.Resources(), cam)
+
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 12, G: 16, B: 28, A: 255}
+	amb.DaylightFactor = 0.05
+
+	ob := teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w)
+	for i := 0; i < 48; i++ {
+		ang := float64(i) * (2.0 * math.Pi / 48.0)
+		dist := 65.0 + float64(i%5)*32.0
+		cx := 240.0 + math.Cos(ang)*dist
+		cy := 135.0 + math.Sin(ang)*dist
+		ob.NewEntityWith(
+			TransformComponent{Position: Point{X: cx, Y: cy}, Scale: Point{X: 1, Y: 1}},
+			NewCircleOccluder(8.0+float64(i%5), WithOccluderOpacity(0.9)),
+		)
+	}
+
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 135}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(420, color.RGBA{R: 220, G: 235, B: 255, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(2.0),
+		),
+	)
+
+	ls := NewLightingSystem(WithLightingDownsample(0.5), WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	// Warm up frame caches.
+	_ = ls.PointLightShadowFactor(w, teishoku.Entity{}, 280, 140)
+	var sink float64
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		rx := 30.0 + float64((i*13)%420)
+		ry := 20.0 + float64((i*17)%230)
+		sink += ls.PointLightShadowFactor(w, teishoku.Entity{}, rx, ry)
+	}
+	if sink < 0 {
+		b.Fatalf("impossible negative sink: %v", sink)
 	}
 }

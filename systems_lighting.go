@@ -5,6 +5,7 @@ import (
 	"image"
 	"image/color"
 	"math"
+	"math/bits"
 	"sync"
 
 	"github.com/edwinsyarief/teishoku"
@@ -35,6 +36,14 @@ const (
 	defaultLightingBloomStrength    = 0.24
 	defaultLightingMaxVisibleLights = 48
 	defaultOccluderCullMargin       = 380.0
+	chainOccluderBlockSize          = 16
+	groundOccPenSlope               = 0.09
+	groundOccRadiusExtraMul         = 1.28*1.38 - 1.0
+	groundOccMinPad                 = 2.5
+	groundOccPadEps                 = 1e-3
+	lightSectorTan22_5              = 0.41421356237309503 // math.Tan(math.Pi / 8)
+	lightSectorTan67_5              = 2.414213562373095   // math.Tan(3 * math.Pi / 8)
+	invLightSectorRad               = 8.0 / math.Pi
 	circlePenumbraRadians           = 2.0 * math.Pi / 180.0
 	polygonPenumbraRadians          = 2.4 * math.Pi / 180.0
 	chainPenumbraRadians            = 2.2 * math.Pi / 180.0
@@ -116,11 +125,38 @@ func WithLightingMaxVisibleLights(maxLights int) LightingOption {
 	}
 }
 
+// ShadowLightBounds holds the tight world-space axis-aligned bounding box of an
+// active shadow-casting light (clamped to its radius and, for spotlights, its outer cone).
+type ShadowLightBounds struct {
+	MinX, MinY, MaxX, MaxY float64
+}
+
+type chainBlockAABB struct {
+	minX, minY    float64
+	maxX, maxY    float64
+	shadowPadBase float64
+	segStart      int
+	segEnd        int
+}
+
+func groundOccPadBase(maxR float64) float64 {
+	base := groundOccMinPad
+	if maxR > 0.5 {
+		if extra := maxR * groundOccRadiusExtraMul; extra > base {
+			base = extra
+		}
+	}
+	return base + groundOccPadEps
+}
+
 type collectedOccluder struct {
 	entity            teishoku.Entity
 	shape             LightOccluderShape
 	cx, cy            float64
 	baseY             float64
+	minX, minY        float64
+	maxX, maxY        float64
+	shadowPadBase     float64
 	radius            float64
 	opacity           float64
 	selfShadowPadding float64
@@ -131,6 +167,8 @@ type collectedOccluder struct {
 	polyCount         int
 	chainStart        int
 	chainCount        int
+	chainBlockStart   int
+	chainBlockCount   int
 	area2             float64
 	canopyOccluder    bool
 	blocksObjectLight bool
@@ -142,21 +180,62 @@ type hidingCanopyEntry struct {
 }
 
 type cachedShadowLight struct {
-	posX, posY      float64
-	radius          float64
-	invRadius       float64
-	radiusSq        float64
-	intensity       float64
-	falloff         float64
-	elevation       float64
-	isSpot          bool
-	spotDirX        float64
-	spotDirY        float64
-	cosOuter        float64
-	cosInner        float64
-	invConeSpan     float64
-	hasIgnoreEntity bool
-	ignoreEntity    teishoku.Entity
+	posX, posY         float64
+	aabbMinX, aabbMinY float64
+	aabbMaxX, aabbMaxY float64
+	radius             float64
+	invRadius          float64
+	radiusSq           float64
+	intensity          float64
+	falloff            float64
+	elevation          float64
+	isSpot             bool
+	spotDirX           float64
+	spotDirY           float64
+	cosOuter           float64
+	cosInner           float64
+	invConeSpan        float64
+	hasIgnoreEntity    bool
+	ignoreEntity       teishoku.Entity
+	occStart           int
+	occCount           int
+	sectorMask         [16]uint64
+	useSectorMask      bool
+}
+
+// lightSector16 maps a non-zero direction (ux, uy) to its 22.5-degree angular sector index
+// in [0..15] matching [s*pi/8, (s+1)*pi/8) CCW from +X without atan2.
+func lightSector16(ux, uy float64) int {
+	ax := ux
+	if ax < 0 {
+		ax = -ax
+	}
+	ay := uy
+	if ay < 0 {
+		ay = -ay
+	}
+	var sub int
+	if ay <= ax {
+		if ay >= ax*lightSectorTan22_5 {
+			sub = 1
+		}
+	} else {
+		if ay < ax*lightSectorTan67_5 {
+			sub = 2
+		} else {
+			sub = 3
+		}
+	}
+	if uy >= 0 {
+		if ux >= 0 {
+			return sub
+		}
+		return 7 - sub
+	}
+	if ux < 0 {
+		return 8 + sub
+	}
+	return 15 - sub
 }
 
 func resolveOccluderSoftness(softness float64) float64 {
@@ -238,11 +317,13 @@ type LightingSystem struct {
 	canopyMaskDrawers    []CanopyMaskDrawer
 	frameShadowLights    []cachedShadowLight
 	exportedShadowLights []ShadowLightInfo
+	lightOccIndices      []int
 	frameAmbientLum      float64
-	lightFrameValid    bool
-	polyVertsBuf       []Vector
-	chainVertsBuf      []Vector
-	chainRadiiBuf      []float64
+	lightFrameValid      bool
+	polyVertsBuf         []Vector
+	chainVertsBuf        []Vector
+	chainRadiiBuf        []float64
+	chainBlocksBuf       []chainBlockAABB
 	shadowVerts        []ebiten.Vertex
 	shadowInds         []uint16
 	objShadowVerts     []ebiten.Vertex
@@ -291,9 +372,11 @@ func NewLightingSystem(opts ...LightingOption) *LightingSystem {
 		occludersBuf:         make([]collectedOccluder, 0, 128),
 		frameShadowLights:    make([]cachedShadowLight, 0, 16),
 		exportedShadowLights: make([]ShadowLightInfo, 0, 16),
-		polyVertsBuf:      make([]Vector, 0, 512),
-		chainVertsBuf:     make([]Vector, 0, 256),
-		chainRadiiBuf:     make([]float64, 0, 256),
+		lightOccIndices:      make([]int, 0, 256),
+		polyVertsBuf:         make([]Vector, 0, 512),
+		chainVertsBuf:        make([]Vector, 0, 256),
+		chainRadiiBuf:        make([]float64, 0, 256),
+		chainBlocksBuf:       make([]chainBlockAABB, 0, 64),
 		shadowVerts:       make([]ebiten.Vertex, 0, 1024),
 		shadowInds:        make([]uint16, 0, 1536),
 		objShadowVerts:    make([]ebiten.Vertex, 0, 512),
@@ -519,6 +602,8 @@ func (s *LightingSystem) Dispose() {
 	s.lightFrameValid = false
 	s.frameShadowLights = s.frameShadowLights[:0]
 	s.exportedShadowLights = s.exportedShadowLights[:0]
+	s.lightOccIndices = s.lightOccIndices[:0]
+	s.chainBlocksBuf = s.chainBlocksBuf[:0]
 }
 
 // Initialize binds the system's ECS filters and world resource handles.
@@ -654,6 +739,7 @@ func (s *LightingSystem) collectOccluders(cam *ActiveCamera) {
 	s.polyVertsBuf = s.polyVertsBuf[:0]
 	s.chainVertsBuf = s.chainVertsBuf[:0]
 	s.chainRadiiBuf = s.chainRadiiBuf[:0]
+	s.chainBlocksBuf = s.chainBlocksBuf[:0]
 
 	useCull := cam != nil && cam.HasCamera
 	chunks := s.occluderFilter.Chunks()
@@ -712,9 +798,11 @@ func (s *LightingSystem) appendCollectedChainOccluder(ent teishoku.Entity, t *Tr
 		baseY += t.Position.Y
 	}
 
-	// Compute tight bounding circle (cx, cy, boundRadius) in a single pass before committing buffers.
+	// Compute tight world AABB (including per-vertex radii) and bounding circle before committing buffers.
 	minX, minY := math.Inf(1), math.Inf(1)
 	maxX, maxY := math.Inf(-1), math.Inf(-1)
+	aabbMinX, aabbMinY := math.Inf(1), math.Inf(1)
+	aabbMaxX, aabbMaxY := math.Inf(-1), math.Inf(-1)
 	maxR := 0.0
 	hasRadii := len(occ.ChainRadii)
 	defaultR := math.Max(0.0, occ.Radius)
@@ -756,15 +844,33 @@ func (s *LightingSystem) appendCollectedChainOccluder(ent teishoku.Entity, t *Tr
 		if r > maxR {
 			maxR = r
 		}
+		if wx-r < aabbMinX {
+			aabbMinX = wx - r
+		}
+		if wx+r > aabbMaxX {
+			aabbMaxX = wx + r
+		}
+		if wy-r < aabbMinY {
+			aabbMinY = wy - r
+		}
+		if wy+r > aabbMaxY {
+			aabbMaxY = wy + r
+		}
+	}
+
+	if useCull {
+		vb := cam.ViewBounds
+		if aabbMaxX < vb.Min.X-defaultOccluderCullMargin ||
+			aabbMinX > vb.Max.X+defaultOccluderCullMargin ||
+			aabbMaxY < vb.Min.Y-defaultOccluderCullMargin ||
+			aabbMinY > vb.Max.Y+defaultOccluderCullMargin {
+			return
+		}
 	}
 
 	cx := (minX + maxX) * 0.5
 	cy := (minY + maxY) * 0.5
 	boundRadius := math.Hypot(maxX-cx, maxY-cy) + maxR
-
-	if useCull && !cam.IsPointVisible(V(cx, cy), defaultOccluderCullMargin+boundRadius) {
-		return
-	}
 
 	start := len(s.chainVertsBuf)
 	for j := 0; j < n; j++ {
@@ -793,11 +899,58 @@ func (s *LightingSystem) appendCollectedChainOccluder(ent teishoku.Entity, t *Tr
 		s.chainRadiiBuf = append(s.chainRadiiBuf, r)
 	}
 
+	blockStart := len(s.chainBlocksBuf)
+	pts := s.chainVertsBuf[start : start+n]
+	radii := s.chainRadiiBuf[start : start+n]
+	for segStart := 0; segStart < n-1; segStart += chainOccluderBlockSize {
+		segEnd := segStart + chainOccluderBlockSize
+		if segEnd > n-1 {
+			segEnd = n - 1
+		}
+		bMinX, bMinY := math.Inf(1), math.Inf(1)
+		bMaxX, bMaxY := math.Inf(-1), math.Inf(-1)
+		bMaxR := 0.0
+		for k := segStart; k <= segEnd; k++ {
+			p := pts[k]
+			r := radii[k]
+			if p.X-r < bMinX {
+				bMinX = p.X - r
+			}
+			if p.X+r > bMaxX {
+				bMaxX = p.X + r
+			}
+			if p.Y-r < bMinY {
+				bMinY = p.Y - r
+			}
+			if p.Y+r > bMaxY {
+				bMaxY = p.Y + r
+			}
+			if r > bMaxR {
+				bMaxR = r
+			}
+		}
+		s.chainBlocksBuf = append(s.chainBlocksBuf, chainBlockAABB{
+			minX:          bMinX,
+			minY:          bMinY,
+			maxX:          bMaxX,
+			maxY:          bMaxY,
+			shadowPadBase: groundOccPadBase(bMaxR),
+			segStart:      segStart,
+			segEnd:        segEnd,
+		})
+	}
+	blockCount := len(s.chainBlocksBuf) - blockStart
+
 	s.occludersBuf = append(s.occludersBuf, collectedOccluder{
 		entity:            ent,
 		shape:             OccluderChain,
 		cx:                cx,
 		cy:                cy,
+		minX:              aabbMinX,
+		minY:              aabbMinY,
+		maxX:              aabbMaxX,
+		maxY:              aabbMaxY,
+		shadowPadBase:     groundOccPadBase(maxR),
 		radius:            boundRadius,
 		opacity:           Clamp(occ.Opacity, 0.0, 1.0),
 		selfShadowPadding: occ.SelfShadowPadding,
@@ -806,6 +959,8 @@ func (s *LightingSystem) appendCollectedChainOccluder(ent teishoku.Entity, t *Tr
 		maxElevation:      math.Max(0.0, occ.MaxElevation),
 		chainStart:        start,
 		chainCount:        n,
+		chainBlockStart:   blockStart,
+		chainBlockCount:   blockCount,
 		blocksObjectLight: occ.BlocksObjectLight,
 	})
 }
@@ -844,6 +999,11 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 			cx:                baseX,
 			cy:                baseY,
 			baseY:             t.Position.Y,
+			minX:              baseX - effR,
+			minY:              baseY - effR,
+			maxX:              baseX + effR,
+			maxY:              baseY + effR,
+			shadowPadBase:     groundOccPadBase(effR),
 			radius:            effR,
 			opacity:           opacity,
 			selfShadowPadding: occ.SelfShadowPadding,
@@ -866,6 +1026,8 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 			sinR, cosR = math.Sincos(t.Rotation)
 		}
 		var sumX, sumY float64
+		minX, minY := math.Inf(1), math.Inf(1)
+		maxX, maxY := math.Inf(-1), math.Inf(-1)
 		for j := 0; j < n; j++ {
 			lx := occ.Vertices[j].X * sx
 			ly := occ.Vertices[j].Y * sy
@@ -880,6 +1042,18 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 			s.polyVertsBuf = append(s.polyVertsBuf, Vector{X: wx, Y: wy})
 			sumX += wx
 			sumY += wy
+			if wx < minX {
+				minX = wx
+			}
+			if wx > maxX {
+				maxX = wx
+			}
+			if wy < minY {
+				minY = wy
+			}
+			if wy > maxY {
+				maxY = wy
+			}
 		}
 		invN := 1.0 / float64(n)
 		cx := sumX * invN
@@ -907,6 +1081,11 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 			cx:                cx,
 			cy:                cy,
 			baseY:             t.Position.Y,
+			minX:              minX,
+			minY:              minY,
+			maxX:              maxX,
+			maxY:              maxY,
+			shadowPadBase:     groundOccPadBase(0),
 			radius:            math.Sqrt(maxDistSq),
 			opacity:           opacity,
 			selfShadowPadding: occ.SelfShadowPadding,
@@ -1103,6 +1282,55 @@ func buildShadowLightInfo(
 	}
 }
 
+func computeShadowLightAABB(posX, posY, radius float64, isSpot bool, spotDirX, spotDirY, cosOuter float64) (minX, minY, maxX, maxY float64) {
+	if !isSpot {
+		return posX - radius, posY - radius, posX + radius, posY + radius
+	}
+	minX, maxX = posX, posX
+	minY, maxY = posY, posY
+	sinHalf := math.Sqrt(math.Max(0.0, 1.0-cosOuter*cosOuter))
+	// Cone edge unit vectors: spotDir rotated by +halfCone and -halfCone.
+	e1x := spotDirX*cosOuter - spotDirY*sinHalf
+	e1y := spotDirX*sinHalf + spotDirY*cosOuter
+	e2x := spotDirX*cosOuter + spotDirY*sinHalf
+	e2y := -spotDirX*sinHalf + spotDirY*cosOuter
+	x1, y1 := posX+e1x*radius, posY+e1y*radius
+	x2, y2 := posX+e2x*radius, posY+e2y*radius
+	if x1 < minX {
+		minX = x1
+	} else if x1 > maxX {
+		maxX = x1
+	}
+	if y1 < minY {
+		minY = y1
+	} else if y1 > maxY {
+		maxY = y1
+	}
+	if x2 < minX {
+		minX = x2
+	} else if x2 > maxX {
+		maxX = x2
+	}
+	if y2 < minY {
+		minY = y2
+	} else if y2 > maxY {
+		maxY = y2
+	}
+	if spotDirX >= cosOuter {
+		maxX = posX + radius
+	}
+	if -spotDirX >= cosOuter {
+		minX = posX - radius
+	}
+	if spotDirY >= cosOuter {
+		maxY = posY + radius
+	}
+	if -spotDirY >= cosOuter {
+		minY = posY - radius
+	}
+	return minX, minY, maxX, maxY
+}
+
 func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComponent, intensity, falloff float64) {
 	if l == nil || !l.Enabled || !l.CastShadows || l.Radius <= 0.5 || intensity <= 0.001 {
 		return
@@ -1110,9 +1338,99 @@ func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComp
 	radius := l.Radius
 	invRadius := 1.0 / radius
 	isSpot, spotDirX, spotDirY, cosOuter, cosInner, invConeSpan := resolveSpotConeParams(l)
+	aabbMinX, aabbMinY, aabbMaxX, aabbMaxY := computeShadowLightAABB(
+		lightPos.X, lightPos.Y, radius, isSpot, spotDirX, spotDirY, cosOuter,
+	)
+
+	occStart := len(s.lightOccIndices)
+	var sectorMask [16]uint64
+	const aabbEps = 1e-4
+	ltMinX, ltMinY := aabbMinX-aabbEps, aabbMinY-aabbEps
+	ltMaxX, ltMaxY := aabbMaxX+aabbEps, aabbMaxY+aabbEps
+	for i := range s.occludersBuf {
+		occ := &s.occludersBuf[i]
+		if l.HasIgnoreEntity && occ.entity == l.IgnoreEntity {
+			continue
+		}
+		if occ.maxElevation > 0 && l.Elevation >= occ.maxElevation {
+			continue
+		}
+		bMax := radius
+		if occ.shadowLength > 0 && occ.shadowLength < bMax {
+			bMax = occ.shadowLength
+		}
+		pad := occ.shadowPadBase + bMax*groundOccPenSlope
+		if occ.maxX+pad < ltMinX || occ.minX-pad > ltMaxX || occ.maxY+pad < ltMinY || occ.minY-pad > ltMaxY {
+			continue
+		}
+		toX := occ.cx - lightPos.X
+		toY := occ.cy - lightPos.Y
+		distSq := toX*toX + toY*toY
+		br := occ.radius + pad
+		centerDist := 0.0
+		if isSpot {
+			if distSq > br*br {
+				centerDist = math.Sqrt(distSq)
+				cosT := (toX*spotDirX + toY*spotDirY) / centerDist
+				if cosT < cosOuter {
+					sinA := br / centerDist
+					cosA := math.Sqrt(math.Max(0.0, 1.0-sinA*sinA))
+					if cosT < cosA {
+						sinT := math.Sqrt(math.Max(0.0, 1.0-cosT*cosT))
+						if cosT*cosA+sinT*sinA < cosOuter-1e-9 {
+							continue
+						}
+					}
+				}
+			}
+		}
+		k := len(s.lightOccIndices) - occStart
+		s.lightOccIndices = append(s.lightOccIndices, i)
+		if k < 64 {
+			bit := uint64(1) << uint(k)
+			if distSq <= br*br {
+				for sec := 0; sec < 16; sec++ {
+					sectorMask[sec] |= bit
+				}
+			} else {
+				if centerDist == 0 {
+					centerDist = math.Sqrt(distSq)
+				}
+				centerAng := math.Atan2(toY, toX)
+				halfSpan := math.Asin(math.Min(1.0, br/centerDist)) + 1e-3
+				if halfSpan >= math.Pi {
+					for sec := 0; sec < 16; sec++ {
+						sectorMask[sec] |= bit
+					}
+				} else {
+					s0 := int(math.Floor((centerAng - halfSpan) * invLightSectorRad))
+					s1 := int(math.Floor((centerAng + halfSpan) * invLightSectorRad))
+					if s1-s0 >= 15 {
+						for sec := 0; sec < 16; sec++ {
+							sectorMask[sec] |= bit
+						}
+					} else {
+						for sec := s0; sec <= s1; sec++ {
+							sectorMask[sec&15] |= bit
+						}
+					}
+				}
+			}
+		}
+	}
+	occCount := len(s.lightOccIndices) - occStart
+	useSectorMask := occCount > 0 && occCount <= 64
+	if !useSectorMask {
+		sectorMask = [16]uint64{}
+	}
+
 	s.frameShadowLights = append(s.frameShadowLights, cachedShadowLight{
 		posX:            lightPos.X,
 		posY:            lightPos.Y,
+		aabbMinX:        aabbMinX,
+		aabbMinY:        aabbMinY,
+		aabbMaxX:        aabbMaxX,
+		aabbMaxY:        aabbMaxY,
 		radius:          radius,
 		invRadius:       invRadius,
 		radiusSq:        radius * radius,
@@ -1127,6 +1445,10 @@ func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComp
 		invConeSpan:     invConeSpan,
 		hasIgnoreEntity: l.HasIgnoreEntity,
 		ignoreEntity:    l.IgnoreEntity,
+		occStart:        occStart,
+		occCount:        occCount,
+		sectorMask:      sectorMask,
+		useSectorMask:   useSectorMask,
 	})
 	s.exportedShadowLights = append(s.exportedShadowLights, buildShadowLightInfo(
 		lightPos, l, intensity, falloff, isSpot, spotDirX, spotDirY, cosOuter,
@@ -1136,6 +1458,7 @@ func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComp
 func (s *LightingSystem) collectFrameShadowLights(cam *ActiveCamera) {
 	s.frameShadowLights = s.frameShadowLights[:0]
 	s.exportedShadowLights = s.exportedShadowLights[:0]
+	s.lightOccIndices = s.lightOccIndices[:0]
 	if s.lightFilter == nil {
 		return
 	}
@@ -1218,6 +1541,53 @@ func (s *LightingSystem) CachedShadowLights() []ShadowLightInfo {
 	return s.exportedShadowLights
 }
 
+func (s *LightingSystem) ensureLightFrameValid(w *teishoku.World) bool {
+	if s.lightFrameValid {
+		return true
+	}
+	if w == nil {
+		return false
+	}
+	if !s.initialized {
+		s.Initialize(w)
+	}
+	cam := s.camHandle.Get()
+	if cam == nil {
+		if c := GetActiveCamera(w); c != nil {
+			s.camHandle = teishoku.UseResource[ActiveCamera](w.Resources())
+			cam = c
+		}
+	}
+	ambient, _ := s.resolveAmbientAndDaylight(w, cam)
+	s.frameAmbientLum = ambientLuminanceFloor(ambient)
+	s.collectOccluders(cam)
+	s.collectFrameShadowLights(cam)
+	s.lightFrameValid = true
+	return true
+}
+
+// ActiveShadowLightBounds appends the tight world-space AABB of each active shadow-casting
+// light for the current frame into dst[:0] with zero heap allocations.
+func (s *LightingSystem) ActiveShadowLightBounds(w *teishoku.World, dst []ShadowLightBounds) []ShadowLightBounds {
+	dst = dst[:0]
+	if s == nil || !s.enabled {
+		return dst
+	}
+	if !s.ensureLightFrameValid(w) {
+		return dst
+	}
+	for i := range s.frameShadowLights {
+		lt := &s.frameShadowLights[i]
+		dst = append(dst, ShadowLightBounds{
+			MinX: lt.aabbMinX,
+			MinY: lt.aabbMinY,
+			MaxX: lt.aabbMaxX,
+			MaxY: lt.aabbMaxY,
+		})
+	}
+	return dst
+}
+
 // PointLightShadowFactor evaluates 2.5D ground-root point/spot shadow occlusion at ground position
 // (rx, ry), tracing the 2D ground ray from each active shadow-casting light -> (rx, ry) and skipping
 // ignoreEntity plus each light's IgnoreEntity. Returns 1.0 when unshadowed, or
@@ -1226,34 +1596,21 @@ func (s *LightingSystem) PointLightShadowFactor(w *teishoku.World, ignoreEntity 
 	if s == nil || !s.enabled {
 		return 1.0
 	}
-	if !s.lightFrameValid {
-		if w == nil {
-			return 1.0
-		}
-		if !s.initialized {
-			s.Initialize(w)
-		}
-		cam := s.camHandle.Get()
-		if cam == nil {
-			if c := GetActiveCamera(w); c != nil {
-				s.camHandle = teishoku.UseResource[ActiveCamera](w.Resources())
-				cam = c
-			}
-		}
-		ambient, _ := s.resolveAmbientAndDaylight(w, cam)
-		s.frameAmbientLum = ambientLuminanceFloor(ambient)
-		s.collectOccluders(cam)
-		s.collectFrameShadowLights(cam)
-		s.lightFrameValid = true
+	if !s.ensureLightFrameValid(w) {
+		return 1.0
 	}
 
 	if len(s.frameShadowLights) == 0 {
 		return 1.0
 	}
 
+	const aabbEps = 1e-4
 	var totalLit, visibleLit float64
 	for li := range s.frameShadowLights {
 		lt := &s.frameShadowLights[li]
+		if rx < lt.aabbMinX-aabbEps || rx > lt.aabbMaxX+aabbEps || ry < lt.aabbMinY-aabbEps || ry > lt.aabbMaxY+aabbEps {
+			continue
+		}
 		ldx := rx - lt.posX
 		ldy := ry - lt.posY
 		distSq := ldx*ldx + ldy*ldy
@@ -1283,7 +1640,10 @@ func (s *LightingSystem) PointLightShadowFactor(w *teishoku.World, ignoreEntity 
 		if lit <= 0.001 {
 			continue
 		}
-		vis := s.evalGroundRayVisibility(lt, ignoreEntity, ldx, ldy, dist)
+		vis := 1.0
+		if lt.occCount > 0 {
+			vis = s.evalGroundRayVisibility(lt, ignoreEntity, rx, ry, ldx, ldy, dist)
+		}
 		totalLit += lit
 		visibleLit += lit * vis
 	}
@@ -1297,9 +1657,9 @@ func (s *LightingSystem) PointLightShadowFactor(w *teishoku.World, ignoreEntity 
 func (s *LightingSystem) evalGroundRayVisibility(
 	lt *cachedShadowLight,
 	ignoreEntity teishoku.Entity,
-	ldx, ldy, dist float64,
+	rx, ry, ldx, ldy, dist float64,
 ) float64 {
-	if dist <= 1e-4 || len(s.occludersBuf) == 0 {
+	if dist <= 1e-4 || lt.occCount == 0 {
 		return 1.0
 	}
 	invDist := 1.0 / dist
@@ -1308,16 +1668,54 @@ func (s *LightingSystem) evalGroundRayVisibility(
 	var zeroEnt teishoku.Entity
 	hasIgnoreArg := ignoreEntity != zeroEnt
 
+	rayMinX, rayMaxX := lt.posX, rx
+	if rayMaxX < rayMinX {
+		rayMinX, rayMaxX = rayMaxX, rayMinX
+	}
+	rayMinY, rayMaxY := lt.posY, ry
+	if rayMaxY < rayMinY {
+		rayMinY, rayMaxY = rayMaxY, rayMinY
+	}
+
 	vis := 1.0
-	for i := range s.occludersBuf {
-		occ := &s.occludersBuf[i]
+	var mask uint64
+	var occIndices []int
+	base := lt.occStart
+	if lt.useSectorMask {
+		mask = lt.sectorMask[lightSector16(ux, uy)]
+		if mask == 0 {
+			return 1.0
+		}
+	} else {
+		occIndices = s.lightOccIndices[base : base+lt.occCount]
+	}
+	idx := 0
+	for {
+		var occIdx int
+		if lt.useSectorMask {
+			if mask == 0 {
+				break
+			}
+			k := bits.TrailingZeros64(mask)
+			mask &= mask - 1
+			occIdx = s.lightOccIndices[base+k]
+		} else {
+			if idx >= len(occIndices) {
+				break
+			}
+			occIdx = occIndices[idx]
+			idx++
+		}
+		occ := &s.occludersBuf[occIdx]
 		if hasIgnoreArg && occ.entity == ignoreEntity {
 			continue
 		}
-		if lt.hasIgnoreEntity && occ.entity == lt.ignoreEntity {
-			continue
+		bMax := dist
+		if occ.shadowLength > 0 && occ.shadowLength < bMax {
+			bMax = occ.shadowLength
 		}
-		if occ.maxElevation > 0 && lt.elevation >= occ.maxElevation {
+		pad := occ.shadowPadBase + bMax*groundOccPenSlope
+		if occ.maxX+pad < rayMinX || occ.minX-pad > rayMaxX || occ.maxY+pad < rayMinY || occ.minY-pad > rayMaxY {
 			continue
 		}
 
@@ -1363,16 +1761,24 @@ func (s *LightingSystem) evalGroundRayVisibility(
 			}
 			pts := s.chainVertsBuf[occ.chainStart : occ.chainStart+n]
 			radii := s.chainRadiiBuf[occ.chainStart : occ.chainStart+n]
-			for k := 0; k < n-1; k++ {
-				a := pts[k]
-				b := pts[k+1]
-				segVis := evalGroundRaySegmentVis(
-					lt.posX, lt.posY, ux, uy, dist,
-					a.X, a.Y, b.X, b.Y, radii[k], radii[k+1],
-					occ.shadowLength, occ.opacity,
-				)
-				if segVis < localVis {
-					localVis = segVis
+			blocks := s.chainBlocksBuf[occ.chainBlockStart : occ.chainBlockStart+occ.chainBlockCount]
+			for bi := range blocks {
+				blk := &blocks[bi]
+				blkPad := blk.shadowPadBase + bMax*groundOccPenSlope
+				if blk.maxX+blkPad < rayMinX || blk.minX-blkPad > rayMaxX || blk.maxY+blkPad < rayMinY || blk.minY-blkPad > rayMaxY {
+					continue
+				}
+				for k := blk.segStart; k < blk.segEnd; k++ {
+					a := pts[k]
+					b := pts[k+1]
+					segVis := evalGroundRaySegmentVis(
+						lt.posX, lt.posY, ux, uy, dist,
+						a.X, a.Y, b.X, b.Y, radii[k], radii[k+1],
+						occ.shadowLength, occ.opacity,
+					)
+					if segVis < localVis {
+						localVis = segVis
+					}
 				}
 			}
 		}
@@ -2549,6 +2955,7 @@ func (s *LightingSystem) renderLightmaps(
 	s.collectOccluders(cam)
 	s.frameShadowLights = s.frameShadowLights[:0]
 	s.exportedShadowLights = s.exportedShadowLights[:0]
+	s.lightOccIndices = s.lightOccIndices[:0]
 	s.frameAmbientLum = ambientLuminanceFloor(ambient)
 	s.lightFrameValid = true
 	s.lastCasterCarves = 0
