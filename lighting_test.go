@@ -2264,12 +2264,12 @@ func TestLightingSpatialCullingEquivalenceAndBounds(t *testing.T) {
 	}
 
 	// Verify per-light occluder pre-filtering actually pruned irrelevant occluders
-	// and that every light with 1..64 occluders enabled its 16-sector angular mask.
+	// and that every light with 1..256 occluders enabled its 32-sector angular mask.
 	totalFiltered := 0
 	for i := range ls.frameShadowLights {
 		lt := &ls.frameShadowLights[i]
 		totalFiltered += lt.occCount
-		if lt.occCount > 0 && lt.occCount <= 64 && !lt.useSectorMask {
+		if lt.occCount > 0 && lt.occCount <= maxSectorMaskOccs && !lt.useSectorMask {
 			t.Fatalf("expected light %d (occCount=%d) to enable useSectorMask", i, lt.occCount)
 		}
 	}
@@ -2391,12 +2391,12 @@ func BenchmarkPointLightShadowFactorWithCliffChains(b *testing.B) {
 }
 
 func TestLightingSectorMaskLightning360Equivalence(t *testing.T) {
-	// 1. Verify lightSector16 maps midpoints of all 16 sectors [0..15] accurately.
-	for sec := 0; sec < 16; sec++ {
-		midAng := (float64(sec) + 0.5) * (math.Pi / 8.0)
-		got := lightSector16(math.Cos(midAng), math.Sin(midAng))
+	// 1. Verify lightSector32 maps midpoints of all 32 sectors [0..31] accurately.
+	for sec := 0; sec < lightSectorCount; sec++ {
+		midAng := (float64(sec) + 0.5) * (math.Pi / 16.0)
+		got := lightSector32(math.Cos(midAng), math.Sin(midAng))
 		if got != sec {
-			t.Fatalf("lightSector16(sector %d midpoint %.4f rad) = %d, want %d", sec, midAng, got, sec)
+			t.Fatalf("lightSector32(sector %d midpoint %.4f rad) = %d, want %d", sec, midAng, got, sec)
 		}
 	}
 
@@ -2464,14 +2464,16 @@ func TestLightingSectorMaskLightning360Equivalence(t *testing.T) {
 			lt.occCount, lt.useSectorMask)
 	}
 	totalBits := 0
-	for sec := 0; sec < 16; sec++ {
-		totalBits += bits.OnesCount64(lt.sectorMask[sec])
+	for sec := 0; sec < lightSectorCount; sec++ {
+		for wIdx := uint8(0); wIdx < lt.sectorWordCount; wIdx++ {
+			totalBits += bits.OnesCount64(lt.sectorMask[sec][wIdx])
+		}
 	}
-	avgBits := float64(totalBits) / 16.0
+	avgBits := float64(totalBits) / float64(lightSectorCount)
 	if avgBits >= 32.0 {
-		t.Fatalf("expected 16-sector mask to prune lightning occluders well below 48/sector, got avg %.2f", avgBits)
+		t.Fatalf("expected 32-sector mask to prune lightning occluders well below 48/sector, got avg %.2f", avgBits)
 	}
-	t.Logf("360 lightning 16-sector mask: avg %.2f / 48 occluders per sector", avgBits)
+	t.Logf("360 lightning 32-sector mask: avg %.2f / 48 occluders per sector", avgBits)
 
 	// Dense viewport equivalence sweep (< 1e-9 vs brute-force) for zero and non-zero ignoreEntity.
 	shadowed := 0
@@ -2508,7 +2510,7 @@ func TestLightingSectorMaskLightning360Equivalence(t *testing.T) {
 		t.Fatalf("expected 0 allocations in PointLightShadowFactor (sectorMask), got %.1f", allocs)
 	}
 
-	// 3. Verify seamless fallback when occCount > 64 (70 circle occluders -> useSectorMask == false).
+	// 3. Verify 70 occluders stays on the 32x256 mask (2 words), and > 256 falls back cleanly.
 	for i := 48; i < 70; i++ {
 		ang := float64(i) * (2.0 * math.Pi / 22.0)
 		dist := 140.0 + float64(i%3)*55.0
@@ -2522,9 +2524,9 @@ func TestLightingSectorMaskLightning360Equivalence(t *testing.T) {
 		t.Fatal("expected ensureLightFrameValid to succeed for 70 occluders")
 	}
 	lt70 := &ls.frameShadowLights[0]
-	if lt70.occCount != 70 || lt70.useSectorMask {
-		t.Fatalf("expected occCount=70 and useSectorMask=false fallback, got occCount=%d useSectorMask=%v",
-			lt70.occCount, lt70.useSectorMask)
+	if lt70.occCount != 70 || !lt70.useSectorMask || lt70.sectorWordCount != 2 {
+		t.Fatalf("expected occCount=70, useSectorMask=true, sectorWordCount=2; got occCount=%d useSectorMask=%v words=%d",
+			lt70.occCount, lt70.useSectorMask, lt70.sectorWordCount)
 	}
 	for y := 60; y <= 540; y += 24 {
 		for x := 80; x <= 720; x += 24 {
@@ -2532,7 +2534,34 @@ func TestLightingSectorMaskLightning360Equivalence(t *testing.T) {
 			got := ls.PointLightShadowFactor(w, teishoku.Entity{}, rx, ry)
 			want := bruteForcePointLightShadowFactor(ls, teishoku.Entity{}, rx, ry)
 			if math.Abs(got-want) > 1e-9 {
-				t.Fatalf("fallback70 mismatch at (%.0f, %.0f): got %.12f, want %.12f", rx, ry, got, want)
+				t.Fatalf("mask70 mismatch at (%.0f, %.0f): got %.12f, want %.12f", rx, ry, got, want)
+			}
+		}
+	}
+	for i := 70; i < 265; i++ {
+		ang := float64(i) * 2.399963229728653
+		dist := 110.0 + float64((i*37)%260)
+		ob.NewEntityWith(
+			TransformComponent{Position: Point{X: 400 + math.Cos(ang)*dist, Y: 300 + math.Sin(ang)*dist}, Scale: Point{X: 1, Y: 1}},
+			NewCircleOccluder(9.0, WithOccluderOpacity(0.9)),
+		)
+	}
+	ls.lightFrameValid = false
+	if !ls.ensureLightFrameValid(w) {
+		t.Fatal("expected ensureLightFrameValid to succeed for 265 occluders")
+	}
+	lt265 := &ls.frameShadowLights[0]
+	if lt265.occCount != 265 || lt265.useSectorMask {
+		t.Fatalf("expected occCount=265 and useSectorMask=false fallback, got occCount=%d useSectorMask=%v",
+			lt265.occCount, lt265.useSectorMask)
+	}
+	for y := 60; y <= 540; y += 24 {
+		for x := 80; x <= 720; x += 24 {
+			rx, ry := float64(x), float64(y)
+			got := ls.PointLightShadowFactor(w, teishoku.Entity{}, rx, ry)
+			want := bruteForcePointLightShadowFactor(ls, teishoku.Entity{}, rx, ry)
+			if math.Abs(got-want) > 1e-9 {
+				t.Fatalf("fallback265 mismatch at (%.0f, %.0f): got %.12f, want %.12f", rx, ry, got, want)
 			}
 		}
 	}

@@ -41,9 +41,17 @@ const (
 	groundOccRadiusExtraMul         = 1.28*1.38 - 1.0
 	groundOccMinPad                 = 2.5
 	groundOccPadEps                 = 1e-3
-	lightSectorTan22_5              = 0.41421356237309503 // math.Tan(math.Pi / 8)
-	lightSectorTan67_5              = 2.414213562373095   // math.Tan(3 * math.Pi / 8)
-	invLightSectorRad               = 8.0 / math.Pi
+	lightSectorCount                = 32
+	lightSectorMaskWords            = 4
+	maxSectorMaskOccs               = lightSectorMaskWords * 64 // 256
+	lightSectorTan11_25             = 0.198912367379658         // math.Tan(math.Pi / 16)
+	lightSectorTan22_5              = 0.41421356237309503       // math.Tan(math.Pi / 8)
+	lightSectorTan33_75             = 0.6681786379192989        // math.Tan(3 * math.Pi / 16)
+	lightSectorTan56_25             = 1.496605762665489         // math.Tan(5 * math.Pi / 16)
+	lightSectorTan67_5              = 2.414213562373095         // math.Tan(3 * math.Pi / 8)
+	lightSectorTan78_75             = 5.027339492125848         // math.Tan(7 * math.Pi / 16)
+	invLightSectorRad               = 32.0 / (2.0 * math.Pi)    // 16.0 / math.Pi
+	shadowViewportCullMargin        = 32.0
 	circlePenumbraRadians           = 2.0 * math.Pi / 180.0
 	polygonPenumbraRadians          = 2.4 * math.Pi / 180.0
 	chainPenumbraRadians            = 2.2 * math.Pi / 180.0
@@ -188,6 +196,7 @@ type cachedShadowLight struct {
 	radiusSq           float64
 	intensity          float64
 	falloff            float64
+	falloffExp         float64
 	elevation          float64
 	isSpot             bool
 	spotDirX           float64
@@ -199,13 +208,14 @@ type cachedShadowLight struct {
 	ignoreEntity       teishoku.Entity
 	occStart           int
 	occCount           int
-	sectorMask         [16]uint64
+	sectorMask         [lightSectorCount][lightSectorMaskWords]uint64
+	sectorWordCount    uint8
 	useSectorMask      bool
 }
 
-// lightSector16 maps a non-zero direction (ux, uy) to its 22.5-degree angular sector index
-// in [0..15] matching [s*pi/8, (s+1)*pi/8) CCW from +X without atan2.
-func lightSector16(ux, uy float64) int {
+// lightSector32 maps a non-zero direction (ux, uy) to its 11.25-degree angular sector index
+// in [0..31] matching [s*pi/16, (s+1)*pi/16) CCW from +X without atan2.
+func lightSector32(ux, uy float64) int {
 	ax := ux
 	if ax < 0 {
 		ax = -ax
@@ -216,26 +226,42 @@ func lightSector16(ux, uy float64) int {
 	}
 	var sub int
 	if ay <= ax {
-		if ay >= ax*lightSectorTan22_5 {
-			sub = 1
+		if ay < ax*lightSectorTan22_5 {
+			if ay >= ax*lightSectorTan11_25 {
+				sub = 1
+			}
+		} else {
+			if ay < ax*lightSectorTan33_75 {
+				sub = 2
+			} else {
+				sub = 3
+			}
 		}
 	} else {
 		if ay < ax*lightSectorTan67_5 {
-			sub = 2
+			if ay < ax*lightSectorTan56_25 {
+				sub = 4
+			} else {
+				sub = 5
+			}
 		} else {
-			sub = 3
+			if ay < ax*lightSectorTan78_75 {
+				sub = 6
+			} else {
+				sub = 7
+			}
 		}
 	}
 	if uy >= 0 {
 		if ux >= 0 {
 			return sub
 		}
-		return 7 - sub
+		return 15 - sub
 	}
 	if ux < 0 {
-		return 8 + sub
+		return 16 + sub
 	}
-	return 15 - sub
+	return 31 - sub
 }
 
 func resolveOccluderSoftness(softness float64) float64 {
@@ -320,6 +346,11 @@ type LightingSystem struct {
 	lightOccIndices      []int
 	frameAmbientLum      float64
 	lightFrameValid      bool
+	clipWorldMinX        float64
+	clipWorldMinY        float64
+	clipWorldMaxX        float64
+	clipWorldMaxY        float64
+	hasClipWorld         bool
 	polyVertsBuf         []Vector
 	chainVertsBuf        []Vector
 	chainRadiiBuf        []float64
@@ -1104,6 +1135,53 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 	}
 }
 
+func isCircleShadowOutsideViewport(
+	occ *collectedOccluder,
+	lightPos Vector,
+	dx, dy, dist, extrudeLen float64,
+	clipMinX, clipMinY, clipMaxX, clipMaxY float64,
+) bool {
+	if occ.radius <= 0.5 || dist <= occ.radius*0.5 {
+		return true
+	}
+	soft := resolveOccluderSoftness(occ.shadowSoftness)
+	pad := occ.selfShadowPadding * occ.radius
+	absPad := math.Abs(pad)
+	capBulge := occ.radius * 0.42
+	rootFeather := occ.radius * Clamp(0.55+0.28*soft, 0.48, 1.30)
+	sideFeather := occ.radius * Clamp(0.12+0.06*soft, 0.10, 0.28)
+	rootReach := occ.radius + sideFeather + absPad + capBulge + rootFeather
+	dRimMin := dist + pad - capBulge
+	if dRimMin <= occ.radius*1.5 {
+		return false
+	}
+	maxFar := extrudeLen
+	if occ.shadowLength > 0 {
+		if f := dist + occ.shadowLength; f < maxFar {
+			maxFar = f
+		}
+	}
+	if minFar := dist + rootReach + 1.0; maxFar < minFar {
+		maxFar = minFar
+	}
+	penAng := circlePenumbraRadians * soft
+	sinMax := occ.radius/dRimMin + penAng
+	if sinMax >= 1.0 {
+		return false
+	}
+	rOuter := occ.radius + sideFeather
+	latPad := rOuter + (maxFar-dRimMin)*sinMax
+	boxPad := math.Max(rootReach, latPad)
+	invDist := 1.0 / dist
+	endX := lightPos.X + dx*invDist*maxFar
+	endY := lightPos.Y + dy*invDist*maxFar
+	sMinX := math.Min(occ.cx, endX) - boxPad
+	sMinY := math.Min(occ.cy, endY) - boxPad
+	sMaxX := math.Max(occ.cx, endX) + boxPad
+	sMaxY := math.Max(occ.cy, endY) + boxPad
+	return sMaxX < clipMinX || sMinX > clipMaxX || sMaxY < clipMinY || sMinY > clipMaxY
+}
+
 // buildLightShadows populates s.shadowVerts/s.shadowInds (ground-only occluders),
 // s.objShadowVerts/s.objShadowInds (solid-wall BlocksObjectLight occluders), and optionally
 // s.dayShadowVerts/s.dayShadowInds for a single light with zero heap allocations.
@@ -1144,6 +1222,12 @@ func (s *LightingSystem) buildLightShadows(
 			Clamp(light.DaylightVisible, 0.0, 1.0) *
 			Clamp(daylightFactor, 0.0, 1.0) * 0.55
 	}
+
+	useViewportCull := s.hasClipWorld && s.clipWorldMaxX > s.clipWorldMinX && s.clipWorldMaxY > s.clipWorldMinY
+	clipMinX := s.clipWorldMinX - shadowViewportCullMargin
+	clipMinY := s.clipWorldMinY - shadowViewportCullMargin
+	clipMaxX := s.clipWorldMaxX + shadowViewportCullMargin
+	clipMaxY := s.clipWorldMaxY + shadowViewportCullMargin
 
 	for i := range s.occludersBuf {
 		occ := &s.occludersBuf[i]
@@ -1189,6 +1273,9 @@ func (s *LightingSystem) buildLightShadows(
 
 		switch occ.shape {
 		case OccluderCircle:
+			if useViewportCull && isCircleShadowOutsideViewport(occ, lightPos, dx, dy, dist, extrudeLen, clipMinX, clipMinY, clipMaxX, clipMaxY) {
+				continue
+			}
 			s.appendCircleShadow(
 				dstVerts, dstInds,
 				occ.cx, occ.cy, occ.radius,
@@ -1343,7 +1430,7 @@ func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComp
 	)
 
 	occStart := len(s.lightOccIndices)
-	var sectorMask [16]uint64
+	var sectorMask [lightSectorCount][lightSectorMaskWords]uint64
 	const aabbEps = 1e-4
 	ltMinX, ltMinY := aabbMinX-aabbEps, aabbMinY-aabbEps
 	ltMaxX, ltMaxY := aabbMaxX+aabbEps, aabbMaxY+aabbEps
@@ -1386,11 +1473,12 @@ func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComp
 		}
 		k := len(s.lightOccIndices) - occStart
 		s.lightOccIndices = append(s.lightOccIndices, i)
-		if k < 64 {
-			bit := uint64(1) << uint(k)
+		if k < maxSectorMaskOccs {
+			word := k >> 6
+			bit := uint64(1) << uint(k&63)
 			if distSq <= br*br {
-				for sec := 0; sec < 16; sec++ {
-					sectorMask[sec] |= bit
+				for sec := 0; sec < lightSectorCount; sec++ {
+					sectorMask[sec][word] |= bit
 				}
 			} else {
 				if centerDist == 0 {
@@ -1399,19 +1487,19 @@ func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComp
 				centerAng := math.Atan2(toY, toX)
 				halfSpan := math.Asin(math.Min(1.0, br/centerDist)) + 1e-3
 				if halfSpan >= math.Pi {
-					for sec := 0; sec < 16; sec++ {
-						sectorMask[sec] |= bit
+					for sec := 0; sec < lightSectorCount; sec++ {
+						sectorMask[sec][word] |= bit
 					}
 				} else {
 					s0 := int(math.Floor((centerAng - halfSpan) * invLightSectorRad))
 					s1 := int(math.Floor((centerAng + halfSpan) * invLightSectorRad))
-					if s1-s0 >= 15 {
-						for sec := 0; sec < 16; sec++ {
-							sectorMask[sec] |= bit
+					if s1-s0 >= lightSectorCount-1 {
+						for sec := 0; sec < lightSectorCount; sec++ {
+							sectorMask[sec][word] |= bit
 						}
 					} else {
 						for sec := s0; sec <= s1; sec++ {
-							sectorMask[sec&15] |= bit
+							sectorMask[sec&(lightSectorCount-1)][word] |= bit
 						}
 					}
 				}
@@ -1419,9 +1507,17 @@ func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComp
 		}
 	}
 	occCount := len(s.lightOccIndices) - occStart
-	useSectorMask := occCount > 0 && occCount <= 64
-	if !useSectorMask {
-		sectorMask = [16]uint64{}
+	useSectorMask := occCount > 0 && occCount <= maxSectorMaskOccs
+	var sectorWordCount uint8
+	if useSectorMask {
+		sectorWordCount = uint8((occCount + 63) >> 6)
+	} else {
+		sectorMask = [lightSectorCount][lightSectorMaskWords]uint64{}
+	}
+
+	var falloffExp float64
+	if falloff > 1.05 {
+		falloffExp = math.Min(falloff*0.75, 2.2)
 	}
 
 	s.frameShadowLights = append(s.frameShadowLights, cachedShadowLight{
@@ -1436,6 +1532,7 @@ func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComp
 		radiusSq:        radius * radius,
 		intensity:       intensity,
 		falloff:         falloff,
+		falloffExp:      falloffExp,
 		elevation:       l.Elevation,
 		isSpot:          isSpot,
 		spotDirX:        spotDirX,
@@ -1448,6 +1545,7 @@ func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComp
 		occStart:        occStart,
 		occCount:        occCount,
 		sectorMask:      sectorMask,
+		sectorWordCount: sectorWordCount,
 		useSectorMask:   useSectorMask,
 	})
 	s.exportedShadowLights = append(s.exportedShadowLights, buildShadowLightInfo(
@@ -1622,10 +1720,6 @@ func (s *LightingSystem) PointLightShadowFactor(w *teishoku.World, ignoreEntity 
 		if u <= 0 {
 			continue
 		}
-		att := u * u * (3.0 - 2.0*u)
-		if lt.falloff > 1.05 {
-			att = math.Pow(att, math.Min(lt.falloff*0.75, 2.2))
-		}
 		coneW := 1.0
 		if lt.isSpot && dist > 1e-4 {
 			invDist := 1.0 / dist
@@ -1635,6 +1729,16 @@ func (s *LightingSystem) PointLightShadowFactor(w *teishoku.World, ignoreEntity 
 			}
 			t := Clamp((cosTheta-lt.cosOuter)*lt.invConeSpan, 0.0, 1.0)
 			coneW = t * t * (3.0 - 2.0*t)
+		}
+		att := u * u * (3.0 - 2.0*u)
+		if exp := lt.falloffExp; exp > 0 {
+			if exp == 1.5 {
+				att = att * math.Sqrt(att)
+			} else if exp == 2.0 {
+				att = att * att
+			} else if exp != 1.0 {
+				att = math.Pow(att, exp)
+			}
 		}
 		lit := lt.intensity * att * coneW
 		if lit <= 0.001 {
@@ -1678,14 +1782,22 @@ func (s *LightingSystem) evalGroundRayVisibility(
 	}
 
 	vis := 1.0
+	var words *[lightSectorMaskWords]uint64
 	var mask uint64
+	var wIdx uint8
+	wc := lt.sectorWordCount
 	var occIndices []int
 	base := lt.occStart
 	if lt.useSectorMask {
-		mask = lt.sectorMask[lightSector16(ux, uy)]
-		if mask == 0 {
+		words = &lt.sectorMask[lightSector32(ux, uy)]
+		var orAll uint64
+		for i := uint8(0); i < wc; i++ {
+			orAll |= words[i]
+		}
+		if orAll == 0 {
 			return 1.0
 		}
+		mask = words[0]
 	} else {
 		occIndices = s.lightOccIndices[base : base+lt.occCount]
 	}
@@ -1693,10 +1805,14 @@ func (s *LightingSystem) evalGroundRayVisibility(
 	for {
 		var occIdx int
 		if lt.useSectorMask {
-			if mask == 0 {
-				break
+			for mask == 0 {
+				wIdx++
+				if wIdx >= wc {
+					return vis
+				}
+				mask = words[wIdx]
 			}
-			k := bits.TrailingZeros64(mask)
+			k := (int(wIdx) << 6) + bits.TrailingZeros64(mask)
 			mask &= mask - 1
 			occIdx = s.lightOccIndices[base+k]
 		} else {
@@ -2965,6 +3081,32 @@ func (s *LightingSystem) renderLightmaps(
 	whiteDot := defaultWhiteImage()
 	useCull := cam != nil && cam.HasCamera
 
+	s.hasClipWorld = false
+	if cam != nil && cam.HasCamera && sw > 0 && sh > 0 {
+		if det := lm.va*lm.vd - lm.vb*lm.vc; math.Abs(det) > 1e-12 {
+			invDet := 1.0 / det
+			sx0 := float64(screenBounds.Min.X) - lm.vtx
+			sy0 := float64(screenBounds.Min.Y) - lm.vty
+			sx1 := float64(screenBounds.Max.X) - lm.vtx
+			sy1 := float64(screenBounds.Max.Y) - lm.vty
+			w0x, w0y := (lm.vd*sx0-lm.vb*sy0)*invDet, (-lm.vc*sx0+lm.va*sy0)*invDet
+			w1x, w1y := (lm.vd*sx1-lm.vb*sy0)*invDet, (-lm.vc*sx1+lm.va*sy0)*invDet
+			w2x, w2y := (lm.vd*sx1-lm.vb*sy1)*invDet, (-lm.vc*sx1+lm.va*sy1)*invDet
+			w3x, w3y := (lm.vd*sx0-lm.vb*sy1)*invDet, (-lm.vc*sx0+lm.va*sy1)*invDet
+			minX := math.Min(math.Min(w0x, w1x), math.Min(w2x, w3x))
+			minY := math.Min(math.Min(w0y, w1y), math.Min(w2y, w3y))
+			maxX := math.Max(math.Max(w0x, w1x), math.Max(w2x, w3x))
+			maxY := math.Max(math.Max(w0y, w1y), math.Max(w2y, w3y))
+			if maxX > minX && maxY > minY {
+				s.clipWorldMinX = minX
+				s.clipWorldMinY = minY
+				s.clipWorldMaxX = maxX
+				s.clipWorldMaxY = maxY
+				s.hasClipWorld = true
+			}
+		}
+	}
+
 	renderedLights := 0
 
 	chunks := s.lightFilter.Chunks()
@@ -3220,6 +3362,7 @@ func (s *LightingSystem) renderLightmaps(
 		}
 	}
 
+	s.hasClipWorld = false
 	return lw, lh, hasDaylightShadows, hasAdditive
 }
 
