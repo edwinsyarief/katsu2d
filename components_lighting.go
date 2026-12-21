@@ -41,7 +41,8 @@ type Light2DComponent struct {
 	FlickerSpeed           float64
 	FlickerPhase           float64
 	Offset                 Vector
-	CastShadows            bool
+	CastShadows               bool
+	SkipRadialProjectedShadow bool
 	DaylightVisible        float64         // [0..1], e.g. 0.0 for subtle torches, 0.65 for strong flashlight
 	DaylightShadowStrength float64         // [0..1], directional shadow strength cast in daylight
 	IgnoreEntity           teishoku.Entity // Optional occluder entity ignored by this light (e.g. flashlight owner)
@@ -62,8 +63,9 @@ type ShadowLightInfo struct {
 	SpotDir                Vector
 	CosHalfCone            float64
 	DaylightVisible        float64
-	DaylightShadowStrength float64
-	IgnoreEntity           teishoku.Entity
+	DaylightShadowStrength    float64
+	IgnoreEntity              teishoku.Entity
+	SkipRadialProjectedShadow bool
 }
 
 // Light2DOption configures a Light2DComponent during construction.
@@ -171,6 +173,14 @@ func WithLightOffset(offset Vector) Light2DOption {
 func WithLightCastShadows(cast bool) Light2DOption {
 	return func(l *Light2DComponent) {
 		l.CastShadows = cast
+	}
+}
+
+// WithLightSkipRadialProjectedShadow skips ShadowRenderSystem radial projected silhouette
+// shadows for this light while keeping LightingSystem analytical occluder shadows active.
+func WithLightSkipRadialProjectedShadow(skip bool) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.SkipRadialProjectedShadow = skip
 	}
 }
 

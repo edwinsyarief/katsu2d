@@ -847,6 +847,36 @@ func TestShadowVertexBuildersAndLight(t *testing.T) {
 		if !approxEqual32(verts[0].DstX, 94, 1e-5) || !approxEqual32(verts[0].DstY, 210, 1e-5) {
 			t.Fatalf("expected elevation base shift (+10, +10) -> (94, 210), got (%f, %f)", verts[0].DstX, verts[0].DstY)
 		}
+
+		// Non-square / bottom-trimmed sprite with sh.Scale.Y < 1 preserves exact sun ray ratio skewX/projY == angle/length
+		// and grounds base at ly == 0 when Offset.Y == Height - BottomTrim.
+		spTrim := NewSpriteComponent(0, 112, 112)
+		trTrim := TransformComponent{
+			Position: Point{X: 200, Y: 300},
+			Scale:    Point{X: 0.5, Y: 0.5},
+			Offset:   Point{X: 56, Y: 104},
+		}
+		shTrim := NewProjectedShadow(0.55, -0.68, WithShadowBottomTrim(8))
+		shTrim.Scale = V(1.0, 0.76)
+		frame := resolveProjectedShadowFrame(&trTrim, &spTrim, &shTrim, 0, 0, 112, 112)
+		if !approxEqual(frame.ly, 0, 1e-9) {
+			t.Fatalf("expected grounded local base ly=0 with BottomTrim=8 and Offset.Y=104, got %f", frame.ly)
+		}
+		buildProjectedShadowVerticesOffset(
+			&verts, &trTrim, &spTrim, &shTrim, Vector{},
+			shTrim.Angle, shTrim.Length,
+			0, 0, 112, 112,
+			shTrim.Color, shTrim.Opacity, false,
+		)
+		if !approxEqual32(verts[0].DstY, 300, 1e-4) || !approxEqual32(verts[1].DstY, 300, 1e-4) {
+			t.Fatalf("expected trimmed projected shadow base Y=300, got v0=%f v1=%f", verts[0].DstY, verts[1].DstY)
+		}
+		skewX := float64(verts[3].DstX - verts[0].DstX)
+		projY := float64(verts[3].DstY - verts[0].DstY)
+		wantRatio := shTrim.Angle / shTrim.Length
+		if !approxEqual(skewX/projY, wantRatio, 1e-4) {
+			t.Fatalf("expected skewX/projY == angle/length (%.6f), got %.6f (skewX=%.4f projY=%.4f)", wantRatio, skewX/projY, skewX, projY)
+		}
 	})
 
 	t.Run("DropShadowVertices", func(t *testing.T) {
@@ -930,6 +960,128 @@ func TestShadowVertexBuildersAndLight(t *testing.T) {
 		zeroSp := NewSpriteComponent(0, 0, 0)
 		if buildContactShadowVertices(&verts, &tr, &zeroSp, &zeroSh, 0, 0, 64, 64, zeroSh.Color, 0.6) {
 			t.Fatal("expected zero-area contact shadow with zero-size sprite to return false")
+		}
+	})
+
+	t.Run("ContactShadowMaskAndNightOpacity", func(t *testing.T) {
+		cases := []struct {
+			name            string
+			opacity         float64
+			globalOpacity   float64
+			contactMin      float64
+			sunMaskScale    float64
+			toMask          bool
+			deferredRescale bool
+			wantDrawOpacity float64
+			wantToMask      bool
+		}{
+			{
+				name:            "DayMaskHonorsAuthoredOpacity",
+				opacity:         0.28,
+				globalOpacity:   0.76,
+				contactMin:      0.24,
+				sunMaskScale:    1.0,
+				toMask:          true,
+				wantDrawOpacity: 0.28 / 0.76,
+				wantToMask:      true,
+			},
+			{
+				name:            "NightUsesContactMinWithoutInflatingProp",
+				opacity:         0.28,
+				globalOpacity:   0.10,
+				contactMin:      0.24,
+				sunMaskScale:    1.0,
+				toMask:          true,
+				wantDrawOpacity: 0.24,
+				wantToMask:      false,
+			},
+			{
+				name:            "NightNeverInflatesSoftProp",
+				opacity:         0.18,
+				globalOpacity:   0.10,
+				contactMin:      0.24,
+				sunMaskScale:    1.0,
+				toMask:          true,
+				wantDrawOpacity: 0.18,
+				wantToMask:      false,
+			},
+			{
+				name:            "DuskStaysMaskedWhenGlobalExceedsNightTarget",
+				opacity:         0.18,
+				globalOpacity:   0.20,
+				contactMin:      0.24,
+				sunMaskScale:    1.0,
+				toMask:          true,
+				wantDrawOpacity: 0.18 / 0.20,
+				wantToMask:      true,
+			},
+			{
+				name:            "MaskAlphaClampedToOne",
+				opacity:         0.90,
+				globalOpacity:   0.50,
+				contactMin:      0.24,
+				sunMaskScale:    1.0,
+				toMask:          true,
+				wantDrawOpacity: 1.0,
+				wantToMask:      true,
+			},
+			{
+				name:            "ImmediateSunMaskScaleApplied",
+				opacity:         0.28,
+				globalOpacity:   0.76,
+				contactMin:      0.24,
+				sunMaskScale:    0.60,
+				toMask:          true,
+				deferredRescale: false,
+				wantDrawOpacity: (0.28 / 0.76) * 0.60,
+				wantToMask:      true,
+			},
+			{
+				name:            "DeferredSunRescaleLeavesMaskAlphaUnscaled",
+				opacity:         0.28,
+				globalOpacity:   0.76,
+				contactMin:      0.24,
+				sunMaskScale:    0.60,
+				toMask:          true,
+				deferredRescale: true,
+				wantDrawOpacity: 0.28 / 0.76,
+				wantToMask:      true,
+			},
+			{
+				name:            "DirectModePassesOpacityUnchanged",
+				opacity:         0.28,
+				globalOpacity:   0.76,
+				contactMin:      0.24,
+				sunMaskScale:    0.50,
+				toMask:          false,
+				wantDrawOpacity: 0.28,
+				wantToMask:      false,
+			},
+			{
+				name:            "ZeroContactMinStaysMaskedAtNight",
+				opacity:         0.28,
+				globalOpacity:   0.10,
+				contactMin:      0.0,
+				sunMaskScale:    1.0,
+				toMask:          true,
+				wantDrawOpacity: 1.0,
+				wantToMask:      true,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				gotOpacity, gotToMask := resolveContactShadowMode(
+					tc.opacity, tc.globalOpacity, tc.contactMin, tc.sunMaskScale,
+					tc.toMask, tc.deferredRescale,
+				)
+				if gotToMask != tc.wantToMask {
+					t.Fatalf("toMask: got %v, want %v", gotToMask, tc.wantToMask)
+				}
+				if !approxEqual(gotOpacity, tc.wantDrawOpacity, 1e-6) {
+					t.Fatalf("drawOpacity: got %.6f, want %.6f", gotOpacity, tc.wantDrawOpacity)
+				}
+			})
 		}
 	})
 
@@ -1272,18 +1424,55 @@ func TestComputeRadialShadowProjection(t *testing.T) {
 		t.Fatalf("expected soft cone-edge fade (< centerStr=%f), got ok=%v str=%f", centerStr, okConeEdge, coneEdgeStr)
 	}
 
-	// Radial vertex builder produces valid non-zero area quads in all 4 cardinal directions.
+	// Radial vertex builder produces valid non-zero area quads with a fixed horizontal base
+	// in all 8 directions (4 cardinal + 4 diagonal), aligned radial skew, and distance-driven length.
 	tr := TransformComponent{Position: Point{X: 100, Y: 100}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 16, Y: 32}}
 	sp := NewSpriteComponent(0, 32, 48)
 	sh := NewProjectedShadow(0, 0.8)
-	for _, tc := range dirs[:4] {
+	for _, tc := range dirs {
 		ang, length, str, _ := ComputeRadialShadowProjection(tc.pos, light, 0.8)
 		var v [4]ebiten.Vertex
 		buildRadialProjectedShadowVerticesOffset(&v, &tr, &sp, &sh, Vector{}, ang, length, 0, 0, 32, 48, color.RGBA{A: 255}, str)
+		width := float64(v[1].DstX - v[0].DstX)
+		if width <= 0 {
+			t.Fatalf("%s radial shadow base flipped horizontally: v0=%+v v1=%+v", tc.name, v[0], v[1])
+		}
+		if baseDY := math.Abs(float64(v[1].DstY - v[0].DstY)); baseDY > 0.35*width {
+			t.Fatalf("%s radial shadow base tilted too steeply (|dy|=%.2f > 0.35*%.2f): v0=%+v v1=%+v", tc.name, baseDY, width, v[0], v[1])
+		}
 		area := math.Abs(float64((v[1].DstX-v[0].DstX)*(v[3].DstY-v[0].DstY) - (v[1].DstY-v[0].DstY)*(v[3].DstX-v[0].DstX)))
-		if area < 50.0 {
+		if area <= 50.0 {
 			t.Fatalf("%s radial shadow quad collapsed (area=%.2f): %+v", tc.name, area, v)
 		}
+	}
+
+	// Radial skewX / projY matches angle / length even when ShadowComponent.Scale.Y != 1.0.
+	shFlat := NewProjectedShadow(0, 0.8)
+	shFlat.Scale = V(1.0, 0.45)
+	for _, tc := range dirs[4:] {
+		ang, length, str, ok := ComputeRadialShadowProjection(tc.pos, light, 0.8)
+		if !ok {
+			t.Fatalf("%s: expected ok=true for non-unit Scale.Y check", tc.name)
+		}
+		var v [4]ebiten.Vertex
+		buildRadialProjectedShadowVerticesOffset(&v, &tr, &sp, &shFlat, Vector{}, ang, length, 0, 0, 32, 48, color.RGBA{A: 255}, str)
+		skewX := float64(v[3].DstX - v[0].DstX)
+		projY := float64(v[3].DstY - v[0].DstY)
+		if !approxEqual(skewX/projY, ang/length, 1e-5) {
+			t.Fatalf("%s: radial skewX/projY=%.6f != angle/length=%.6f (skewX=%.4f projY=%.4f)", tc.name, skewX/projY, ang/length, skewX, projY)
+		}
+	}
+
+	// Closer distance produces strictly larger projection magnitude than farther distance.
+	nearAng, nearLen, _, okNearDist := ComputeRadialShadowProjection(V(140, 100), light, 0.8)
+	farAng, farLen, _, okFarDist := ComputeRadialShadowProjection(V(260, 100), light, 0.8)
+	if !okNearDist || !okFarDist {
+		t.Fatalf("expected ok=true for distance attenuation check: near=%v far=%v", okNearDist, okFarDist)
+	}
+	nearMag := math.Hypot(nearAng, nearLen)
+	farMag := math.Hypot(farAng, farLen)
+	if nearMag <= farMag {
+		t.Fatalf("expected closer shadow projection (dist=40, mag=%.4f) > farther (dist=160, mag=%.4f)", nearMag, farMag)
 	}
 }
 
@@ -1458,5 +1647,68 @@ func TestShadowRenderSystemRadialLightsAndDrawers(t *testing.T) {
 	shadowSys.Draw(w, rdr)
 	if shadowSys.shadowTarget != nil {
 		t.Fatal("expected ignoredPlayer entity alone not to begin radial shadow mask pass")
+	}
+}
+
+func TestSkipRadialProjectedShadow(t *testing.T) {
+	w := teishoku.NewWorld(32)
+	cam := &ActiveCamera{
+		ViewBounds: NewRectangle(0, 0, 480, 270),
+		HasCamera:  true,
+	}
+
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 135}, Scale: Point{X: 1, Y: 1}},
+		NewSpotLight2D(320, math.Pi/3.0, color.RGBA{R: 255, G: 248, B: 224, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.35),
+			WithLightDaylightVisible(0.62),
+			WithLightDaylightShadowStrength(0.38),
+			WithLightSkipRadialProjectedShadow(true),
+		),
+	)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 280, Y: 135}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(220, color.RGBA{R: 255, G: 200, B: 120, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.3),
+		),
+	)
+
+	ls := NewLightingSystem(WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	collected := ls.CollectFrameShadowLights(w, cam)
+	if len(collected) != 2 {
+		t.Fatalf("expected CollectFrameShadowLights to retain both lights (analytical shadows), got %d", len(collected))
+	}
+	if !collected[0].IsSpot || !collected[0].SkipRadialProjectedShadow {
+		t.Fatalf("expected spotlight to have SkipRadialProjectedShadow=true, got %+v", collected[0])
+	}
+	if collected[1].IsSpot || collected[1].SkipRadialProjectedShadow {
+		t.Fatalf("expected default point light to have SkipRadialProjectedShadow=false, got %+v", collected[1])
+	}
+
+	shadowSys := NewShadowRenderSystem(
+		WithShadowComposited(true),
+		WithShadowGlobalOpacity(0.0),
+	)
+	shadowSys.SetLightingSystem(ls)
+	shadowSys.Initialize(w)
+	defer shadowSys.Dispose()
+
+	maxStr := shadowSys.collectRadialShadowLights(w, cam)
+	if maxStr <= 0 {
+		t.Fatalf("expected non-zero radial shadow strength from unflagged point light, got %f", maxStr)
+	}
+	if len(shadowSys.radialLightsBuf) != 1 {
+		t.Fatalf("expected exactly 1 radial shadow light (spotlight skipped), got %d: %+v",
+			len(shadowSys.radialLightsBuf), shadowSys.radialLightsBuf)
+	}
+	if shadowSys.radialLightsBuf[0].IsSpot || shadowSys.radialLightsBuf[0].Pos != V(280, 135) {
+		t.Fatalf("expected only the default point light at (280, 135) in radialLightsBuf, got %+v",
+			shadowSys.radialLightsBuf[0])
 	}
 }

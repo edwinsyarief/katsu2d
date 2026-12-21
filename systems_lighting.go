@@ -1364,8 +1364,9 @@ func buildShadowLightInfo(
 		SpotDir:                Vector{X: spotDirX, Y: spotDirY},
 		CosHalfCone:            cosOuter,
 		DaylightVisible:        Clamp(l.DaylightVisible, 0.0, 1.0),
-		DaylightShadowStrength: Clamp(l.DaylightShadowStrength, 0.0, 1.0),
-		IgnoreEntity:           ignoreEnt,
+		DaylightShadowStrength:    Clamp(l.DaylightShadowStrength, 0.0, 1.0),
+		IgnoreEntity:              ignoreEnt,
+		SkipRadialProjectedShadow: l.SkipRadialProjectedShadow,
 	}
 }
 

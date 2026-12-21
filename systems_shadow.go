@@ -110,7 +110,7 @@ func ComputeRadialShadowProjection(objPos Vector, light RadialShadowLight, baseL
 		return 0, 0, 0, false
 	}
 
-	projMag := baseLength * (0.75 + 0.50*u)
+	projMag := baseLength * (0.55 + 0.70*u)
 	angle = ux * projMag
 	length = uy * projMag
 	return angle, length, strength, true
@@ -623,6 +623,9 @@ func (s *ShadowRenderSystem) collectRadialShadowLights(w *teishoku.World, cam *A
 	maxStrength := 0.0
 	for i := range lights {
 		lt := &lights[i]
+		if lt.SkipRadialProjectedShadow {
+			continue
+		}
 		if lt.DaylightShadowStrength <= 0.01 && (lt.Intensity < 0.45 || lt.Radius < 90.0) {
 			continue
 		}
@@ -855,21 +858,26 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 
 			toMask := useComposited && !sh.PreserveColor
 			// Keep grounded ambient-occlusion contact shadows visibly dark even when nighttime sun
-			// shadow opacity drops low (e.g. rocks & pebbles illuminated by a flashlight beam).
-			if sh.Type == ShadowTypeContact && toMask && s.contactMinOpacity > s.globalOpacity {
-				toMask = false
-				opacity = math.Max(opacity, s.contactMinOpacity)
+			// shadow opacity drops low (e.g. rocks & pebbles illuminated by a flashlight beam),
+			// without inflating softer contact shadows above their authored opacity.
+			drawOpacity := opacity
+			if sh.Type == ShadowTypeContact {
+				drawOpacity, toMask = resolveContactShadowMode(
+					opacity, s.globalOpacity, s.contactMinOpacity, sunMaskScale,
+					toMask, needDeferredSunRescale,
+				)
 			}
 			if toMask && sunMaskScale <= 0.001 {
 				continue
 			}
 
-			drawOpacity := opacity
 			drawCol := col
 			if toMask {
-				drawOpacity = 1.0
-				if !needDeferredSunRescale {
-					drawOpacity = sunMaskScale
+				if sh.Type != ShadowTypeContact {
+					drawOpacity = 1.0
+					if !needDeferredSunRescale {
+						drawOpacity = sunMaskScale
+					}
 				}
 				if s.hasGlobalColor {
 					drawCol = color.RGBA{R: 255, G: 255, B: 255, A: 255}
@@ -1017,6 +1025,10 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 			objPos := Vector{
 				X: c.t.Position.X + c.sh.Offset.X,
 				Y: c.t.Position.Y + c.sh.Offset.Y,
+			}
+			if c.sh.BottomTrim > 0 && c.sh.BottomTrim < float64(c.sp.Height) {
+				ly := (float64(c.sp.Height) - c.sh.BottomTrim - c.t.Offset.Y) * c.t.Scale.Y
+				objPos.Y += ly
 			}
 			baseLen := 0.80
 			if !c.sh.UseGlobalLight && math.Abs(c.sh.Length) > 0.01 {
@@ -1401,7 +1413,7 @@ func buildProjectedShadowVerticesOffset(
 		bx0 = midX - halfW
 		bx1 = midX + halfW
 	}
-	skewX := f.dstW * angle * f.absESX * f.shScaleX
+	skewX := f.effH * angle * f.absESY * f.shScaleY
 	projY := f.effH * length * f.absESY * f.shScaleY
 	finalizeProjectedShadowQuad(
 		dst, t, sh, extraOffset, angle,
@@ -1432,11 +1444,11 @@ func buildRadialProjectedShadowVerticesOffset(
 		inv := 1.0 / mag
 		dirX, dirY = angle*inv, length*inv
 	}
-	perpX := -dirY * halfW
-	perpY := dirX * halfW * 0.55
+	perpX := halfW
+	perpY := dirX * (1.0 - math.Abs(dirY)) * halfW * 0.16
 
 	projScale := f.effH * f.absESY
-	skewX := projScale * angle * f.shScaleX
+	skewX := projScale * angle * f.shScaleY
 	projY := projScale * length * f.shScaleY
 	finalizeProjectedShadowQuad(
 		dst, t, sh, extraOffset, angle,
@@ -1550,6 +1562,29 @@ func buildContactShadowVertices(
 		srcMinX, srcMinY, srcMaxX, srcMaxY,
 		col, opacity,
 	)
+}
+
+func resolveContactShadowMode(
+	opacity, globalOpacity, contactMinOpacity, sunMaskScale float64,
+	toMask, needDeferredSunRescale bool,
+) (drawOpacity float64, outToMask bool) {
+	if toMask && contactMinOpacity > 0 {
+		nightTarget := math.Min(opacity, contactMinOpacity)
+		if nightTarget > globalOpacity {
+			return nightTarget, false
+		}
+	}
+	if !toMask {
+		return opacity, false
+	}
+	maskAlpha := 1.0
+	if globalOpacity > 0.001 {
+		maskAlpha = Clamp(opacity/globalOpacity, 0.0, 1.0)
+	}
+	if !needDeferredSunRescale {
+		maskAlpha *= sunMaskScale
+	}
+	return maskAlpha, true
 }
 
 func buildContactShadowVerticesOffset(
