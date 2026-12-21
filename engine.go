@@ -6,6 +6,7 @@ import (
 	"image/color"
 	"io/fs"
 	"math"
+	"runtime"
 	"sync/atomic"
 
 	_ "github.com/silbinarywolf/preferdiscretegpu"
@@ -56,6 +57,18 @@ type Engine struct {
 	layoutHasChanged bool
 	running          bool
 	quitRequested    atomic.Bool
+
+	// Optional final-frame CRT Lottes post-process (zero overhead when disabled)
+	crtLottesEnabled bool
+	crtTargetW       int
+	crtTargetH       int
+	crtBuf           *ebiten.Image
+	crtVerts         [4]ebiten.Vertex
+	crtInds          [6]uint16
+	crtScreenSize    [2]float32
+	crtTexSize       [2]float32
+	crtShaderOpts    ebiten.DrawTrianglesShaderOptions
+	crtResourcesInit bool
 }
 
 // Option is a functional option for configuring the Engine.
@@ -88,6 +101,22 @@ func WithFullScreen(full bool) Option {
 	return func(e *Engine) {
 		e.fullScreen = full
 	}
+}
+
+// SetFullScreen sets fullscreen mode, applying it immediately to the window when running.
+func (e *Engine) SetFullScreen(full bool) {
+	if e == nil {
+		return
+	}
+	e.fullScreen = full
+	if e.running && runtime.GOOS != "js" {
+		ebiten.SetFullscreen(full)
+	}
+}
+
+// IsFullScreen reports whether fullscreen mode is enabled.
+func (e *Engine) IsFullScreen() bool {
+	return e != nil && e.fullScreen
 }
 
 // WithVsyncEnabled enables or disables vertical synchronization.
@@ -295,11 +324,12 @@ func (e *Engine) CancelTransition() {
 	e.scm.CancelTransition()
 }
 
-// Dispose releases engine resources held by scene transitions.
+// Dispose releases engine resources held by scene transitions and post-processing.
 func (e *Engine) Dispose() {
 	if e.scm != nil {
 		e.scm.Dispose()
 	}
+	e.disposeCRT()
 }
 
 // AddScene registers a scene with the scene manager by name.
@@ -419,7 +449,11 @@ func (e *Engine) Update() error {
 func (e *Engine) Draw(screen *ebiten.Image) {
 	tr := e.scm.transitions
 	if tr == nil || !tr.isTransitioning() {
-		e.drawBackgroundAndScene(screen)
+		if e.crtLottesEnabled {
+			e.drawSceneWithCRT(screen, nil)
+		} else {
+			e.drawBackgroundAndScene(screen)
+		}
 		e.drawOverlays(screen)
 		return
 	}
@@ -444,17 +478,30 @@ func (e *Engine) Draw(screen *ebiten.Image) {
 			cur.Update(0)
 		}
 		if !tr.isTransitioning() {
-			e.drawBackgroundAndScene(screen)
+			if e.crtLottesEnabled {
+				e.drawSceneWithCRT(screen, nil)
+			} else {
+				e.drawBackgroundAndScene(screen)
+			}
 			e.drawOverlays(screen)
 			return
 		}
 	}
 
-	e.drawBackgroundAndScene(screen)
 	if tr.belowOverlay() {
-		tr.draw(screen)
+		if e.crtLottesEnabled {
+			e.drawSceneWithCRT(screen, tr)
+		} else {
+			e.drawBackgroundAndScene(screen)
+			tr.draw(screen)
+		}
 		e.drawOverlays(screen)
 	} else {
+		if e.crtLottesEnabled {
+			e.drawSceneWithCRT(screen, nil)
+		} else {
+			e.drawBackgroundAndScene(screen)
+		}
 		e.drawOverlays(screen)
 		tr.draw(screen)
 	}
