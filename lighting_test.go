@@ -8,6 +8,7 @@ import (
 	"math/bits"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -2750,7 +2751,139 @@ func (g *casterSplitGPURunner) Layout(_, _ int) (int, int) {
 	return 480, 270
 }
 
+func TestSpotlightCasterSplitContract(t *testing.T) {
+	const sw, sh = 480, 270
+	w := teishoku.NewWorld(64)
+	tm := NewTextureManager(WithAtlas(false))
+	solidImg := ebiten.NewImage(64, 64)
+	defer solidImg.Deallocate()
+	solidImg.Fill(color.RGBA{R: 220, G: 220, B: 220, A: 255})
+	solidTexID := tm.Add(solidImg)
+	teishoku.AddResource(w.Resources(), tm)
+
+	cam := &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		Position:   V(240, 135),
+		ViewBounds: NewRectangle(0, 0, sw, sh),
+	}
+	teishoku.AddResource(w.Resources(), cam)
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 16, G: 20, B: 32, A: 255}
+	amb.DaylightFactor = 0.0
+
+	spriteB := teishoku.NewBuilder3[TransformComponent, SpriteComponent, OrderableComponent](w)
+	// Caster sprite at sortY=140.
+	casterEnt := teishoku.NewBuilder4[TransformComponent, SpriteComponent, LightOccluderComponent, OrderableComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 230, Y: 140}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 10, Y: 44}, Z: 1},
+		NewSpriteComponent(solidTexID, 20, 48),
+		NewCircleOccluder(7.0, WithOccluderOpacity(0.95)),
+		OrderableComponent{AutoSortY: true},
+	)
+	// Foreground boulder strictly in front of caster (Y > casterEnt.Y).
+	spriteB.NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 160}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 50, Y: 30}, Z: 1},
+		NewSpriteComponent(solidTexID, 100, 40),
+		OrderableComponent{AutoSortY: true},
+	)
+	// External occluder to exercise shadowed spotlight path.
+	teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 305, Y: 175}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(8.0, WithOccluderOpacity(0.95)),
+	)
+
+	lightB := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	spotEnt := lightB.NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 140}, Scale: Point{X: 1, Y: 1}, Z: 1},
+		NewSpotLight2D(220, 120.0*math.Pi/180.0, color.RGBA{R: 255, G: 255, B: 255, A: 255},
+			WithLightDirection(math.Pi*0.5),
+			WithLightOffset(V(0, -38)),
+			WithLightSoftEdge(0.25),
+			WithLightIntensity(1.6),
+			WithLightCastShadows(true),
+			WithLightIgnoreEntity(casterEnt),
+		),
+	)
+
+	ls := NewLightingSystem(WithLightingDownsample(1.0), WithLightingSyncAmbient(true), WithLightingBloomStrength(0.0))
+	ls.Initialize(w)
+
+	ordSys := NewOrderedSpriteSystem()
+	ordSys.SetLightingSystem(ls)
+	ordSys.Initialize(w)
+	ordSys.Update(w, 1.0/60.0)
+
+	screen := ebiten.NewImage(sw, sh)
+	defer screen.Deallocate()
+
+	spAccess := teishoku.NewBuilder[SpriteComponent](w)
+	_, spotLight := lightB.Get(spotEnt)
+	rdr := NewBatchRenderer()
+
+	verifyDir := func(name string, dir float64, offset Vector) {
+		t.Helper()
+		spotLight.Direction = dir
+		spotLight.Offset = offset
+		spAccess.Get(casterEnt).Opacity = 1.0
+
+		ls.Update(w, 1.0/60.0)
+		rdr.Begin(screen)
+		ls.DrawGround(w, rdr)
+
+		gotEnt, active := ls.ActiveCasterSplit()
+		if !active || gotEnt != casterEnt {
+			t.Fatalf("%s: expected ActiveCasterSplit() == (%+v, true) after DrawGround, got (%+v, %v)", name, casterEnt, gotEnt, active)
+		}
+		if ls.lastCasterCarves != 1 {
+			t.Fatalf("%s: expected lastCasterCarves == 1, got %d", name, ls.lastCasterCarves)
+		}
+		if ls.casterLightmapBuf == nil || ls.objectLightmapBuf == nil {
+			t.Fatalf("%s: expected non-nil casterLightmapBuf and objectLightmapBuf", name)
+		}
+
+		ordSys.Draw(w, rdr)
+		if !ls.casterSplitDone {
+			t.Fatalf("%s: expected casterSplitDone == true after OrderedSpriteSystem.Draw", name)
+		}
+		if gotAfter, activeAfter := ls.ActiveCasterSplit(); activeAfter || gotAfter != (teishoku.Entity{}) {
+			t.Fatalf("%s: expected ActiveCasterSplit() == (zero, false) after OrderedSpriteSystem.Draw, got (%+v, %v)", name, gotAfter, activeAfter)
+		}
+
+		ls.DrawObjects(w, rdr)
+		rdr.Flush()
+	}
+
+	verifyDir("South", math.Pi*0.5, V(0, -38))
+	verifyDir("North", -math.Pi*0.5, V(0, 4))
+
+	// Opacity=0 caster must skip carving completely.
+	spAccess.Get(casterEnt).Opacity = 0.0
+	ls.Update(w, 1.0/60.0)
+	rdr.Begin(screen)
+	ls.DrawGround(w, rdr)
+	if ls.hasCasterSplit || ls.lastCasterCarves != 0 {
+		t.Fatalf("expected Opacity=0 caster to skip carving, got hasCasterSplit=%v lastCasterCarves=%d", ls.hasCasterSplit, ls.lastCasterCarves)
+	}
+	if gotZero, activeZero := ls.ActiveCasterSplit(); activeZero || gotZero != (teishoku.Entity{}) {
+		t.Fatalf("expected ActiveCasterSplit() == (zero, false) when Opacity=0, got (%+v, %v)", gotZero, activeZero)
+	}
+	ordSys.Draw(w, rdr)
+	ls.DrawObjects(w, rdr)
+	rdr.Flush()
+
+	// Dispose must clean up casterLightmapBuf and reset split flags.
+	ls.Dispose()
+	if ls.casterLightmapBuf != nil || ls.hasCasterSplit || ls.casterSplitDone || ls.splitActive || ls.casterSplitEnt != (teishoku.Entity{}) {
+		t.Fatalf("expected Dispose() to nil casterLightmapBuf and reset split flags, got buf=%v has=%v done=%v active=%v",
+			ls.casterLightmapBuf != nil, ls.hasCasterSplit, ls.casterSplitDone, ls.splitActive)
+	}
+}
+
 func TestSpotlightCasterSplitNoForegroundXRayBleed(t *testing.T) {
+	if os.Getenv("CI") != "" || (runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "") {
+		t.Skip("skipping live ebiten.RunGame GPU pixel-readback probe in headless CI (covered headlessly by TestSpotlightCasterSplitContract)")
+	}
 	// Run ebiten.RunGame in a child process so Ebitengine does not permanently shut down
 	// NewImage for subsequent tests in the same `go test ./...` binary.
 	const subEnv = "KATSU2D_CASTER_SPLIT_GPU_CHILD"
