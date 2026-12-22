@@ -259,6 +259,7 @@ type LightOccluderComponent struct {
 	ShadowLength      float64 // world px; <= 0 = infinite/full light radius, > 0 = finite smooth-fading shadow length
 	ShadowSoftness    float64 // penumbra softness multiplier; <= 0 defaults to 1.0 (e.g. 2.2 = ~8.8 deg feathered edge)
 	MaxElevation      float64 // <= 0 = infinite height (blocks lights at all elevations); > 0 = blocks only lights with Elevation < MaxElevation
+	Height            float64 // > 0 = physical height in world pixels for height-aware shadow queries (PointLightShadowFactorAtHeight); 0 = unbounded/full height
 	CanopyOccluder    bool    // tall overhanging sprite (tree/pillar) whose silhouette occludes YSorted lights hidden behind it
 	BlocksObjectLight bool    // when true, shadows also carve objectLightmapBuf (for solid cave/cliff/building walls)
 	Enabled           bool
@@ -455,6 +456,15 @@ func WithOccluderCanopy(enabled bool) OccluderOption {
 func WithOccluderMaxElevation(maxElevation float64) OccluderOption {
 	return func(o *LightOccluderComponent) {
 		o.MaxElevation = math.Max(0.0, maxElevation)
+	}
+}
+
+// WithOccluderHeight sets the physical height of the occluder in world pixels for
+// height-aware shadow queries (PointLightShadowFactorAtHeight). Negative values
+// are clamped to 0 (unbounded/full height — always occludes).
+func WithOccluderHeight(px float64) OccluderOption {
+	return func(o *LightOccluderComponent) {
+		o.Height = math.Max(0.0, px)
 	}
 }
 

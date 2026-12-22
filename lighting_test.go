@@ -6,6 +6,8 @@ import (
 	"image/color"
 	"math"
 	"math/bits"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -564,11 +566,11 @@ func TestLightingSplitLayerGroundAndObjectPass(t *testing.T) {
 		t.Fatal("expected disabled ObjectPass to keep BatchRenderer untouched")
 	}
 
-	// 5. Dispose must cleanly deallocate and nil all GPU buffers including objectBuf & objectLightmapBuf.
+	// 5. Dispose must cleanly deallocate and nil all GPU buffers including objectBuf, objectLightmapBuf & casterLightmapBuf.
 	ls.Dispose()
-	if ls.lightmapBuf != nil || ls.objectLightmapBuf != nil || ls.objectBuf != nil ||
+	if ls.lightmapBuf != nil || ls.objectLightmapBuf != nil || ls.casterLightmapBuf != nil || ls.objectBuf != nil ||
 		ls.singleLightBuf != nil || ls.additiveBuf != nil || ls.daylightShadowBuf != nil ||
-		ls.savedScreen != nil || ls.splitActive {
+		ls.savedScreen != nil || ls.splitActive || ls.hasCasterSplit || ls.casterSplitDone {
 		t.Fatal("expected Dispose() to release and nil all GPU buffers and clear split state")
 	}
 }
@@ -2620,5 +2622,365 @@ func BenchmarkPointLightShadowFactorLightning360(b *testing.B) {
 	}
 	if sink < 0 {
 		b.Fatalf("impossible negative sink: %v", sink)
+	}
+}
+
+func TestPointLightShadowFactorAtHeight(t *testing.T) {
+	defOcc := NewCircleOccluder(10)
+	if defOcc.Height != 0 {
+		t.Fatalf("expected default Height=0, got %v", defOcc.Height)
+	}
+	negOcc := NewCircleOccluder(10, WithOccluderHeight(-5.0))
+	if negOcc.Height != 0 {
+		t.Fatalf("expected negative WithOccluderHeight to clamp to 0, got %v", negOcc.Height)
+	}
+
+	w := teishoku.NewWorld(64)
+	cam := &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		Position:   V(200, 150),
+		ViewBounds: NewRectangle(0, 0, 400, 300),
+	}
+	teishoku.AddResource(w.Resources(), cam)
+
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 10, G: 12, B: 20, A: 255}
+	amb.DaylightFactor = 0.05
+
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 150}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(320, color.RGBA{R: 255, G: 230, B: 180, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(2.0),
+		),
+	)
+
+	ob := teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w)
+	// Five well-separated rays (minimum angular separation 45 deg) from light at (200, 150).
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 260, Y: 150}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(10.0, WithOccluderOpacity(0.95), WithOccluderHeight(8.0)),
+	)
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 140, Y: 150}, Scale: Point{X: 1, Y: 1}},
+		NewBoxOccluder(16.0, 20.0, WithOccluderOpacity(0.95), WithOccluderHeight(8.0)),
+	)
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 210}, Scale: Point{X: 1, Y: 1}},
+		NewChainOccluder([]Vector{{X: 186, Y: 210}, {X: 214, Y: 210}}, 6.0, WithOccluderOpacity(0.95), WithOccluderHeight(8.0)),
+	)
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 90}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(10.0, WithOccluderOpacity(0.95), WithOccluderHeight(30.0)),
+	)
+	ob.NewEntityWith(
+		TransformComponent{Position: Point{X: 242, Y: 192}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(10.0, WithOccluderOpacity(0.95)),
+	)
+
+	ls := NewLightingSystem(WithLightingDownsample(0.5), WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	shortProbes := []struct {
+		name string
+		x, y float64
+	}{
+		{"shortCircle", 320, 150},
+		{"shortBox", 80, 150},
+		{"shortChain", 200, 270},
+	}
+	for _, p := range shortProbes {
+		fGround := ls.PointLightShadowFactor(w, teishoku.Entity{}, p.x, p.y)
+		f0 := ls.PointLightShadowFactorAtHeight(w, teishoku.Entity{}, p.x, p.y, 0.0)
+		f6 := ls.PointLightShadowFactorAtHeight(w, teishoku.Entity{}, p.x, p.y, 6.0)
+		f18 := ls.PointLightShadowFactorAtHeight(w, teishoku.Entity{}, p.x, p.y, 18.0)
+		if math.Abs(fGround-f0) > 1e-12 {
+			t.Fatalf("%s: expected PointLightShadowFactor (%.6f) == PointLightShadowFactorAtHeight(0) (%.6f)", p.name, fGround, f0)
+		}
+		if f0 >= 0.35 {
+			t.Fatalf("%s: expected occlusion at receiverHeight=0.0 (< 0.35), got %.3f", p.name, f0)
+		}
+		if f6 >= 0.35 {
+			t.Fatalf("%s: expected occlusion at receiverHeight=6.0 (< 0.35), got %.3f", p.name, f6)
+		}
+		if math.Abs(f18-1.0) > 1e-6 {
+			t.Fatalf("%s: expected no occlusion at receiverHeight=18.0 (== 1.0), got %.6f", p.name, f18)
+		}
+	}
+
+	if fTall := ls.PointLightShadowFactorAtHeight(w, teishoku.Entity{}, 200, 30, 18.0); fTall >= 0.35 {
+		t.Fatalf("expected tall occluder (Height=30.0) to still occlude at receiverHeight=18.0 (< 0.35), got %.3f", fTall)
+	}
+	if fUnbounded := ls.PointLightShadowFactorAtHeight(w, teishoku.Entity{}, 284, 234, 18.0); fUnbounded >= 0.35 {
+		t.Fatalf("expected unbounded occluder (Height=0.0) to still occlude at receiverHeight=18.0 (< 0.35), got %.3f", fUnbounded)
+	}
+
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = ls.PointLightShadowFactorAtHeight(w, teishoku.Entity{}, 320, 150, 6.0)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocations in PointLightShadowFactorAtHeight, got %.1f", allocs)
+	}
+}
+
+type casterSplitGPURunner struct {
+	frame int
+	probe func(screen *ebiten.Image)
+}
+
+func (g *casterSplitGPURunner) Update() error {
+	if g.frame >= 2 {
+		return ebiten.Termination
+	}
+	return nil
+}
+
+func (g *casterSplitGPURunner) Draw(screen *ebiten.Image) {
+	if g.frame == 0 {
+		g.frame++
+		g.probe(screen)
+	}
+	g.frame++
+}
+
+func (g *casterSplitGPURunner) Layout(_, _ int) (int, int) {
+	return 480, 270
+}
+
+func TestSpotlightCasterSplitNoForegroundXRayBleed(t *testing.T) {
+	// Run ebiten.RunGame in a child process so Ebitengine does not permanently shut down
+	// NewImage for subsequent tests in the same `go test ./...` binary.
+	const subEnv = "KATSU2D_CASTER_SPLIT_GPU_CHILD"
+	if os.Getenv(subEnv) != "1" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		cmd := exec.Command(exe, "-test.v", "-test.run=^TestSpotlightCasterSplitNoForegroundXRayBleed$")
+		cmd.Env = append(os.Environ(), subEnv+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("GPU subprocess failed: %v\n%s", err, out)
+		}
+		return
+	}
+	absDiffU8 := func(a, b uint8) int {
+		if a > b {
+			return int(a - b)
+		}
+		return int(b - a)
+	}
+	maxRGBDiff := func(a, b color.RGBA) int {
+		d := absDiffU8(a.R, b.R)
+		if dg := absDiffU8(a.G, b.G); dg > d {
+			d = dg
+		}
+		if db := absDiffU8(a.B, b.B); db > d {
+			d = db
+		}
+		return d
+	}
+	pxAt := func(buf []byte, w, x, y int) color.RGBA {
+		i := (y*w + x) * 4
+		return color.RGBA{R: buf[i], G: buf[i+1], B: buf[i+2], A: buf[i+3]}
+	}
+
+	runner := &casterSplitGPURunner{
+		probe: func(screen *ebiten.Image) {
+			const sw, sh = 480, 270
+			w := teishoku.NewWorld(64)
+			tm := NewTextureManager(WithAtlas(false))
+			solidImg := ebiten.NewImage(128, 128)
+			defer solidImg.Deallocate()
+			solidImg.Fill(color.RGBA{R: 220, G: 220, B: 220, A: 255})
+			solidTexID := tm.Add(solidImg)
+			teishoku.AddResource(w.Resources(), tm)
+
+			cam := &ActiveCamera{
+				HasCamera:  true,
+				Zoom:       1.0,
+				Position:   V(240, 135),
+				ViewBounds: NewRectangle(0, 0, sw, sh),
+			}
+			teishoku.AddResource(w.Resources(), cam)
+			amb := EnsureAmbientLight(w)
+			amb.Active = true
+			amb.Color = color.RGBA{R: 16, G: 20, B: 32, A: 255}
+			amb.DaylightFactor = 0.0
+
+			// Backdrop sprite strictly behind caster (Y=90) covering X=[180..300], Y=[80..150].
+			spriteB := teishoku.NewBuilder3[TransformComponent, SpriteComponent, OrderableComponent](w)
+			spriteB.NewEntityWith(
+				TransformComponent{Position: Point{X: 240, Y: 90}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 60, Y: 10}, Z: 1},
+				NewSpriteComponent(solidTexID, 120, 70),
+				OrderableComponent{AutoSortY: true},
+			)
+
+			// Caster sprite centered at X=230 (X=[220..240], Y=[96..144], sortY=140) so symmetric X=250
+			// receives identical beam intensity from the spotlight centered at X=240.
+			casterEnt := teishoku.NewBuilder4[TransformComponent, SpriteComponent, LightOccluderComponent, OrderableComponent](w).NewEntityWith(
+				TransformComponent{Position: Point{X: 230, Y: 140}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 10, Y: 44}, Z: 1},
+				NewSpriteComponent(solidTexID, 20, 48),
+				NewCircleOccluder(7.0, WithOccluderOpacity(0.95)),
+				OrderableComponent{AutoSortY: true},
+			)
+
+			// Solid opaque bright foreground boulder overlapping caster's lower body (X=[190..290], Y=[130..170], sortY=160).
+			spriteB.NewEntityWith(
+				TransformComponent{Position: Point{X: 240, Y: 160}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 50, Y: 30}, Z: 1},
+				NewSpriteComponent(solidTexID, 100, 40),
+				OrderableComponent{AutoSortY: true},
+			)
+
+			// External occluder off to the right (far from X=[220..260]) so spotlight uses the shadowed path.
+			teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w).NewEntityWith(
+				TransformComponent{Position: Point{X: 305, Y: 175}, Scale: Point{X: 1, Y: 1}},
+				NewCircleOccluder(8.0, WithOccluderOpacity(0.95)),
+			)
+
+			lightB := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+			spotEnt := lightB.NewEntityWith(
+				TransformComponent{Position: Point{X: 240, Y: 140}, Scale: Point{X: 1, Y: 1}, Z: 1},
+				NewSpotLight2D(220, 120.0*math.Pi/180.0, color.RGBA{R: 255, G: 255, B: 255, A: 255},
+					WithLightDirection(math.Pi*0.5),
+					WithLightOffset(V(0, -38)),
+					WithLightSoftEdge(0.25),
+					WithLightIntensity(1.6),
+					WithLightCastShadows(true),
+					WithLightIgnoreEntity(casterEnt),
+				),
+			)
+
+			ls := NewLightingSystem(WithLightingDownsample(1.0), WithLightingSyncAmbient(true), WithLightingBloomStrength(0.0))
+			ls.Initialize(w)
+			defer ls.Dispose()
+
+			ordSys := NewOrderedSpriteSystem()
+			ordSys.SetLightingSystem(ls)
+			ordSys.Initialize(w)
+			ordSys.Update(w, 1.0/60.0)
+
+			spAccess := teishoku.NewBuilder[SpriteComponent](w)
+			_, spotLight := lightB.Get(spotEnt)
+			rdr := NewBatchRenderer()
+			pixBuf := make([]byte, sw*sh*4)
+			refBuf := make([]byte, sw*sh*4)
+
+			renderFrame := func(dst []byte) {
+				screen.Fill(color.RGBA{R: 80, G: 80, B: 80, A: 255})
+				ls.Update(w, 1.0/60.0)
+				rdr.Begin(screen)
+				ls.GroundPass().Draw(w, rdr)
+				ordSys.Draw(w, rdr)
+				ls.ObjectPass().Draw(w, rdr)
+				rdr.Flush()
+				screen.ReadPixels(dst)
+			}
+
+			// 1. South-aiming spotlight with foreground boulder overlapping caster's lower body.
+			spAccess.Get(casterEnt).Opacity = 0.0
+			renderFrame(refBuf)
+			if ls.lastCasterCarves != 0 {
+				t.Fatalf("expected Opacity=0 caster to skip carving, got lastCasterCarves=%d", ls.lastCasterCarves)
+			}
+			spAccess.Get(casterEnt).Opacity = 1.0
+			renderFrame(pixBuf)
+			if ls.lastCasterCarves != 1 {
+				t.Fatalf("expected South spotlight lastCasterCarves=1, got %d", ls.lastCasterCarves)
+			}
+			boulderOver := pxAt(pixBuf, sw, 230, 138)
+			boulderAdj := pxAt(pixBuf, sw, 250, 138)
+			boulderRef := pxAt(refBuf, sw, 230, 138)
+			if boulderOver.R < 160 {
+				t.Fatalf("expected brightly lit foreground boulder over hidden caster, got %+v", boulderOver)
+			}
+			if d := maxRGBDiff(boulderOver, boulderAdj); d > 2 {
+				t.Fatalf("South spotlight X-ray bleed on boulder: over=%+v adj=%+v diff=%d", boulderOver, boulderAdj, d)
+			}
+			if d := maxRGBDiff(boulderOver, boulderRef); d > 2 {
+				t.Fatalf("South spotlight boulder differs from uncarved ref: over=%+v ref=%+v diff=%d", boulderOver, boulderRef, d)
+			}
+			casterVis := pxAt(pixBuf, sw, 230, 118)
+			bgVis := pxAt(pixBuf, sw, 250, 118)
+			if int(casterVis.R)+80 >= int(bgVis.R) {
+				t.Fatalf("expected visible upper caster carved under South spotlight: caster=%+v bg=%+v", casterVis, bgVis)
+			}
+
+			// 2. North-aiming spotlight with foreground boulder overlapping caster's lower body.
+			spotLight.Direction = -math.Pi * 0.5
+			spotLight.Offset = V(0, 4)
+			spAccess.Get(casterEnt).Opacity = 0.0
+			renderFrame(refBuf)
+			spAccess.Get(casterEnt).Opacity = 1.0
+			renderFrame(pixBuf)
+			if ls.lastCasterCarves != 1 {
+				t.Fatalf("expected North spotlight lastCasterCarves=1, got %d", ls.lastCasterCarves)
+			}
+			boulderOverN := pxAt(pixBuf, sw, 230, 136)
+			// Mirror around X=240.0 pixel center: 240.0 - 230.5 = 9.5 = 249.5 - 240.0.
+			boulderAdjN := pxAt(pixBuf, sw, 249, 136)
+			boulderRefN := pxAt(refBuf, sw, 230, 136)
+			if boulderOverN.R < 160 {
+				t.Fatalf("expected brightly lit foreground boulder under North spotlight, got %+v", boulderOverN)
+			}
+			if d := maxRGBDiff(boulderOverN, boulderAdjN); d > 2 {
+				t.Fatalf("North spotlight X-ray bleed on boulder: over=%+v adj=%+v diff=%d", boulderOverN, boulderAdjN, d)
+			}
+			if d := maxRGBDiff(boulderOverN, boulderRefN); d > 2 {
+				t.Fatalf("North spotlight boulder differs from uncarved ref: over=%+v ref=%+v diff=%d", boulderOverN, boulderRefN, d)
+			}
+			casterVisN := pxAt(pixBuf, sw, 230, 112)
+			bgVisN := pxAt(pixBuf, sw, 250, 112)
+			if casterVisN.R > 30 || bgVisN.R < 160 {
+				t.Fatalf("expected visible upper caster fully back-masked under North spotlight: caster=%+v bg=%+v", casterVisN, bgVisN)
+			}
+
+			// 3. Campfire PointLight2D added AFTER spotlight must still illuminate caster across
+			//    (a) unshadowed direct path, (b) shadowed path, and (c) YSorted custom canopy-drawer path.
+			campEnt := lightB.NewEntityWith(
+				TransformComponent{Position: Point{X: 240, Y: 112}, Scale: Point{X: 1, Y: 1}, Z: 1},
+				NewPointLight2D(180, color.RGBA{R: 255, G: 160, B: 60, A: 255},
+					WithLightIntensity(1.4),
+					WithLightCastShadows(false),
+				),
+			)
+			_, campLight := lightB.Get(campEnt)
+			// (a) Unshadowed fast path.
+			renderFrame(pixBuf)
+			casterCamp := pxAt(pixBuf, sw, 230, 112)
+			if casterCamp.R < 120 || casterCamp.R <= casterCamp.G || casterCamp.G <= casterCamp.B {
+				t.Fatalf("expected unshadowed post-spotlight campfire to warmly light caster, got %+v", casterCamp)
+			}
+			if d := maxRGBDiff(pxAt(pixBuf, sw, 230, 136), pxAt(pixBuf, sw, 249, 136)); d > 2 {
+				t.Fatalf("North+campfire X-ray bleed on boulder (unshadowed): diff=%d", d)
+			}
+			// (b) Shadowed path (!needCustomObjCarve).
+			campLight.CastShadows = true
+			renderFrame(pixBuf)
+			casterCampSh := pxAt(pixBuf, sw, 230, 112)
+			if casterCampSh.R < 120 || casterCampSh.R <= casterCampSh.G {
+				t.Fatalf("expected shadowed post-spotlight campfire to warmly light caster, got %+v", casterCampSh)
+			}
+			// (c) Custom object carve path (YSorted campfire + canopy mask drawer).
+			campLight.YSorted = true
+			ls.AddCanopyMaskDrawer(func(_ *teishoku.World, _ *ebiten.Image, _ ebiten.GeoM, _ *TextureManager, _ Vector, _ float64, _ Rectangle) bool {
+				return false
+			})
+			renderFrame(pixBuf)
+			ls.ClearCanopyMaskDrawers()
+			casterCampCustom := pxAt(pixBuf, sw, 230, 112)
+			if casterCampCustom.R < 120 || casterCampCustom.R <= casterCampCustom.G {
+				t.Fatalf("expected custom-carve post-spotlight campfire to warmly light caster, got %+v", casterCampCustom)
+			}
+		},
+	}
+
+	ebiten.SetWindowSize(480, 270)
+	ebiten.SetWindowTitle("SpotlightCasterSplit GPU Probe")
+	if err := ebiten.RunGame(runner); err != nil && err != ebiten.Termination {
+		t.Fatalf("ebiten.RunGame: %v", err)
 	}
 }

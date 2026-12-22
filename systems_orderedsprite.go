@@ -446,6 +446,11 @@ func (s *OrderedSpriteSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 		return
 	}
 	tm := s.tmHandle.Get()
+	var casterSplitEnt teishoku.Entity
+	var hasCasterSplit bool
+	if s.lightingSys != nil {
+		casterSplitEnt, hasCasterSplit = s.lightingSys.ActiveCasterSplit()
+	}
 	for i := range s.entries {
 		entry := s.entries[i]
 		switch entry.kind {
@@ -554,6 +559,10 @@ func (s *OrderedSpriteSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				continue
 			}
 			cd.Draw(w, entry.entity, rdr)
+		}
+		if hasCasterSplit && entry.entity == casterSplitEnt && (entry.kind != orderKindLineSegment || entry.isLast) {
+			s.lightingSys.FlushCasterSplit(rdr)
+			hasCasterSplit = false
 		}
 	}
 }

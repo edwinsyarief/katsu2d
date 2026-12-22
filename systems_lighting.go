@@ -171,6 +171,7 @@ type collectedOccluder struct {
 	shadowLength      float64
 	shadowSoftness    float64
 	maxElevation      float64
+	height            float64
 	polyStart         int
 	polyCount         int
 	chainStart        int
@@ -322,6 +323,7 @@ type LightingSystem struct {
 	// Offscreen GPU buffers (downsampled to lw x lh, except objectBuf at sw x sh).
 	lightmapBuf       *ebiten.Image
 	objectLightmapBuf *ebiten.Image
+	casterLightmapBuf *ebiten.Image
 	objectBuf         *ebiten.Image
 	singleLightBuf    *ebiten.Image
 	additiveBuf       *ebiten.Image
@@ -333,6 +335,9 @@ type LightingSystem struct {
 	savedVM           Matrix
 	savedHasVM        bool
 	splitActive       bool
+	hasCasterSplit    bool
+	casterSplitEnt    teishoku.Entity
+	casterSplitDone   bool
 	groundPass        lightingGroundPass
 	objectPass        lightingObjectPass
 
@@ -612,6 +617,10 @@ func (s *LightingSystem) Dispose() {
 		s.objectLightmapBuf.Deallocate()
 		s.objectLightmapBuf = nil
 	}
+	if s.casterLightmapBuf != nil {
+		s.casterLightmapBuf.Deallocate()
+		s.casterLightmapBuf = nil
+	}
 	if s.objectBuf != nil {
 		s.objectBuf.Deallocate()
 		s.objectBuf = nil
@@ -630,6 +639,9 @@ func (s *LightingSystem) Dispose() {
 	}
 	s.savedScreen = nil
 	s.splitActive = false
+	s.hasCasterSplit = false
+	s.casterSplitEnt = teishoku.Entity{}
+	s.casterSplitDone = false
 	s.lightFrameValid = false
 	s.frameShadowLights = s.frameShadowLights[:0]
 	s.exportedShadowLights = s.exportedShadowLights[:0]
@@ -673,6 +685,7 @@ func (s *LightingSystem) ensureTargets(screenW, screenH int, needObjectBuffers b
 	s.additiveBuf = ensureOffscreenImage(s.additiveBuf, lw, lh)
 	if needObjectBuffers {
 		s.objectLightmapBuf = ensureOffscreenImage(s.objectLightmapBuf, lw, lh)
+		s.casterLightmapBuf = ensureOffscreenImage(s.casterLightmapBuf, lw, lh)
 		s.objectBuf = ensureOffscreenImage(s.objectBuf, screenW, screenH)
 	}
 	return lw, lh
@@ -988,6 +1001,7 @@ func (s *LightingSystem) appendCollectedChainOccluder(ent teishoku.Entity, t *Tr
 		shadowLength:      math.Max(0.0, occ.ShadowLength),
 		shadowSoftness:    resolveOccluderSoftness(occ.ShadowSoftness),
 		maxElevation:      math.Max(0.0, occ.MaxElevation),
+		height:            math.Max(0.0, occ.Height),
 		chainStart:        start,
 		chainCount:        n,
 		chainBlockStart:   blockStart,
@@ -1014,6 +1028,7 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 	shadowLength := math.Max(0.0, occ.ShadowLength)
 	shadowSoftness := resolveOccluderSoftness(occ.ShadowSoftness)
 	maxElevation := math.Max(0.0, occ.MaxElevation)
+	height := math.Max(0.0, occ.Height)
 
 	switch occ.Shape {
 	case OccluderCircle:
@@ -1041,6 +1056,7 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 			shadowLength:      shadowLength,
 			shadowSoftness:    shadowSoftness,
 			maxElevation:      maxElevation,
+			height:            height,
 			canopyOccluder:    occ.CanopyOccluder,
 			blocksObjectLight: occ.BlocksObjectLight,
 		})
@@ -1123,6 +1139,7 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 			shadowLength:      shadowLength,
 			shadowSoftness:    shadowSoftness,
 			maxElevation:      maxElevation,
+			height:            height,
 			polyStart:         start,
 			polyCount:         n,
 			area2:             area2,
@@ -1692,6 +1709,15 @@ func (s *LightingSystem) ActiveShadowLightBounds(w *teishoku.World, dst []Shadow
 // ignoreEntity plus each light's IgnoreEntity. Returns 1.0 when unshadowed, or
 // Clamp((ambient + sum(lit*vis)) / (ambient + sum(lit)), 0.0, 1.0) when occluded. Zero allocations.
 func (s *LightingSystem) PointLightShadowFactor(w *teishoku.World, ignoreEntity teishoku.Entity, rx, ry float64) float64 {
+	return s.PointLightShadowFactorAtHeight(w, ignoreEntity, rx, ry, 0.0)
+}
+
+// PointLightShadowFactorAtHeight evaluates 2.5D point/spot shadow occlusion at world position
+// (rx, ry) and vertical height receiverHeight (in world pixels), tracing the 2D ground ray from
+// each active shadow-casting light -> (rx, ry) and skipping ignoreEntity plus each light's
+// IgnoreEntity. When receiverHeight > 0, occluders with Height > 0 and Height < receiverHeight
+// are skipped; occluders with Height == 0 remain unbounded and always occlude. Zero allocations.
+func (s *LightingSystem) PointLightShadowFactorAtHeight(w *teishoku.World, ignoreEntity teishoku.Entity, rx, ry, receiverHeight float64) float64 {
 	if s == nil || !s.enabled {
 		return 1.0
 	}
@@ -1747,7 +1773,7 @@ func (s *LightingSystem) PointLightShadowFactor(w *teishoku.World, ignoreEntity 
 		}
 		vis := 1.0
 		if lt.occCount > 0 {
-			vis = s.evalGroundRayVisibility(lt, ignoreEntity, rx, ry, ldx, ldy, dist)
+			vis = s.evalGroundRayVisibility(lt, ignoreEntity, rx, ry, ldx, ldy, dist, receiverHeight)
 		}
 		totalLit += lit
 		visibleLit += lit * vis
@@ -1762,7 +1788,7 @@ func (s *LightingSystem) PointLightShadowFactor(w *teishoku.World, ignoreEntity 
 func (s *LightingSystem) evalGroundRayVisibility(
 	lt *cachedShadowLight,
 	ignoreEntity teishoku.Entity,
-	rx, ry, ldx, ldy, dist float64,
+	rx, ry, ldx, ldy, dist, minOccluderHeight float64,
 ) float64 {
 	if dist <= 1e-4 || lt.occCount == 0 {
 		return 1.0
@@ -1825,6 +1851,9 @@ func (s *LightingSystem) evalGroundRayVisibility(
 		}
 		occ := &s.occludersBuf[occIdx]
 		if hasIgnoreArg && occ.entity == ignoreEntity {
+			continue
+		}
+		if minOccluderHeight > 0 && occ.height > 0 && occ.height < minOccluderHeight {
 			continue
 		}
 		bMax := dist
@@ -3069,6 +3098,9 @@ func (s *LightingSystem) renderLightmaps(
 	if buildObjectLightmap {
 		s.objectLightmapBuf.Fill(ambient)
 	}
+	s.hasCasterSplit = false
+	s.casterSplitEnt = teishoku.Entity{}
+	s.casterSplitDone = false
 	s.collectOccluders(cam)
 	s.frameShadowLights = s.frameShadowLights[:0]
 	s.exportedShadowLights = s.exportedShadowLights[:0]
@@ -3269,7 +3301,11 @@ func (s *LightingSystem) renderLightmaps(
 				if buildObjectLightmap {
 					if !needCustomObjCarve {
 						s.objectLightmapBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
+						if s.hasCasterSplit && s.casterLightmapBuf != nil {
+							s.casterLightmapBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
+						}
 					} else {
+						s.ensureCasterSplit(hasCasterCarve, l.IgnoreEntity)
 						clipRect := image.Rect(int(rx0), int(ry0), int(rx1), int(ry1))
 						subLight := s.singleLightBuf.SubImage(clipRect).(*ebiten.Image)
 						subLight.Clear()
@@ -3321,6 +3357,9 @@ func (s *LightingSystem) renderLightmaps(
 				s.imgOpts.Blend = ebiten.BlendLighter
 				s.imgOpts.Filter = ebiten.FilterNearest
 				s.objectLightmapBuf.DrawImage(subLight, &s.imgOpts)
+				if s.hasCasterSplit && s.casterLightmapBuf != nil {
+					s.casterLightmapBuf.DrawImage(subLight, &s.imgOpts)
+				}
 			}
 
 			// 4. Carve remaining ground-only dynamic 2D shadows in 1 DrawTriangles call.
@@ -3354,6 +3393,7 @@ func (s *LightingSystem) renderLightmaps(
 			// 7. Per-canopy silhouette occlusion for YSorted lights (plus caster silhouette carving
 			//    for directional spotlights with IgnoreEntity) before accumulating into objectLightmapBuf.
 			if needCustomObjCarve {
+				s.ensureCasterSplit(hasCasterCarve, l.IgnoreEntity)
 				s.compositeCustomObjectLight(
 					w, subLight, clipRect, shader, whiteDot, &lm, cam, lightPos, l.Radius,
 					hasHidingCanopy, hasCanopyDrawers, hasCasterCarve,
@@ -3440,6 +3480,9 @@ func (s *LightingSystem) DrawGround(w *teishoku.World, rdr *BatchRenderer) {
 		return
 	}
 	s.splitActive = false
+	s.hasCasterSplit = false
+	s.casterSplitEnt = teishoku.Entity{}
+	s.casterSplitDone = false
 	s.savedScreen = nil
 	if !s.enabled || w == nil || rdr == nil {
 		return
@@ -3470,18 +3513,7 @@ func (s *LightingSystem) DrawGround(w *teishoku.World, rdr *BatchRenderer) {
 
 	// Prepare offscreen object buffer and redirect rdr into it.
 	s.objectBuf.Clear()
-	rdr.Begin(s.objectBuf)
-	if s.savedHasVM {
-		vm := s.savedVM
-		if screenBounds.Min.X != 0 || screenBounds.Min.Y != 0 {
-			vm.Translate(-float64(screenBounds.Min.X), -float64(screenBounds.Min.Y))
-		}
-		rdr.SetViewMatrix(vm)
-	} else if screenBounds.Min.X != 0 || screenBounds.Min.Y != 0 {
-		var offsetVM Matrix
-		offsetVM.Translate(-float64(screenBounds.Min.X), -float64(screenBounds.Min.Y))
-		rdr.SetViewMatrix(offsetVM)
-	}
+	s.bindObjectTarget(rdr)
 
 	s.splitActive = true
 }
@@ -3600,7 +3632,7 @@ func (s *LightingSystem) resolveCarvableIgnoreSprite(
 		return nil, nil, nil, 0, false
 	}
 	t, sp := s.tsBuilder.Get(l.IgnoreEntity)
-	if t == nil || sp == nil || sp.Width <= 0 || sp.Height <= 0 {
+	if t == nil || sp == nil || sp.Width <= 0 || sp.Height <= 0 || sp.Opacity <= 0.01 {
 		return nil, nil, nil, 0, false
 	}
 	tm := s.resolveTextureManager(w)
@@ -3699,6 +3731,85 @@ func (s *LightingSystem) carveEntitySprite(
 	return true
 }
 
+func (s *LightingSystem) ensureCasterSplit(hasCasterCarve bool, ignoreEnt teishoku.Entity) {
+	if !hasCasterCarve || s.hasCasterSplit || s.casterLightmapBuf == nil || s.objectLightmapBuf == nil {
+		return
+	}
+	s.imgOpts.GeoM.Reset()
+	s.imgOpts.ColorScale.Reset()
+	s.imgOpts.Blend = ebiten.BlendCopy
+	s.imgOpts.Filter = ebiten.FilterNearest
+	s.casterLightmapBuf.DrawImage(s.objectLightmapBuf, &s.imgOpts)
+	s.hasCasterSplit = true
+	s.casterSplitEnt = ignoreEnt
+}
+
+func (s *LightingSystem) bindObjectTarget(rdr *BatchRenderer) {
+	rdr.Begin(s.objectBuf)
+	if s.savedHasVM {
+		vm := s.savedVM
+		if s.savedScreenBounds.Min.X != 0 || s.savedScreenBounds.Min.Y != 0 {
+			vm.Translate(-float64(s.savedScreenBounds.Min.X), -float64(s.savedScreenBounds.Min.Y))
+		}
+		rdr.SetViewMatrix(vm)
+	} else if s.savedScreenBounds.Min.X != 0 || s.savedScreenBounds.Min.Y != 0 {
+		var offsetVM Matrix
+		offsetVM.Translate(-float64(s.savedScreenBounds.Min.X), -float64(s.savedScreenBounds.Min.Y))
+		rdr.SetViewMatrix(offsetVM)
+	}
+}
+
+func (s *LightingSystem) compositeObjectBuf(savedScreen, lmBuf *ebiten.Image) {
+	if lmBuf != nil {
+		ob := s.objectBuf.Bounds()
+		lb := lmBuf.Bounds()
+		if ob.Dx() > 0 && ob.Dy() > 0 && lb.Dx() > 0 && lb.Dy() > 0 {
+			s.imgOpts.GeoM.Reset()
+			s.imgOpts.GeoM.Scale(float64(ob.Dx())/float64(lb.Dx()), float64(ob.Dy())/float64(lb.Dy()))
+			s.imgOpts.ColorScale.Reset()
+			s.imgOpts.Blend = lightingMultiplyBlend
+			s.imgOpts.Filter = ebiten.FilterLinear
+			s.objectBuf.DrawImage(lmBuf, &s.imgOpts)
+		}
+	}
+
+	// Composite lit objects cleanly over the shadowed ground layer.
+	s.imgOpts.GeoM.Reset()
+	if s.savedScreenBounds.Min.X != 0 || s.savedScreenBounds.Min.Y != 0 {
+		s.imgOpts.GeoM.Translate(float64(s.savedScreenBounds.Min.X), float64(s.savedScreenBounds.Min.Y))
+	}
+	s.imgOpts.ColorScale.Reset()
+	s.imgOpts.Blend = ebiten.BlendSourceOver
+	s.imgOpts.Filter = ebiten.FilterNearest
+	savedScreen.DrawImage(s.objectBuf, &s.imgOpts)
+}
+
+// ActiveCasterSplit returns the entity whose spotlight silhouette carved casterLightmapBuf
+// and true when split-layer rendering should flush casterLightmapBuf immediately after
+// drawing that entity so foreground objects remain uncarved.
+func (s *LightingSystem) ActiveCasterSplit() (teishoku.Entity, bool) {
+	if s == nil || !s.splitActive || !s.hasCasterSplit || s.casterSplitDone || s.casterLightmapBuf == nil {
+		return teishoku.Entity{}, false
+	}
+	return s.casterSplitEnt, true
+}
+
+// FlushCasterSplit flushes all sprites drawn up to and including the spotlight caster,
+// multiplies them by casterLightmapBuf (with the caster's silhouette carved), composites
+// them onto the saved screen target, clears objectBuf, and keeps rdr bound to objectBuf
+// with the active view matrix so foreground objects receive uncarved objectLightmapBuf.
+func (s *LightingSystem) FlushCasterSplit(rdr *BatchRenderer) {
+	if s == nil || !s.splitActive || !s.hasCasterSplit || s.casterSplitDone || rdr == nil ||
+		s.savedScreen == nil || s.objectBuf == nil || s.casterLightmapBuf == nil {
+		return
+	}
+	rdr.Flush()
+	s.compositeObjectBuf(s.savedScreen, s.casterLightmapBuf)
+	s.objectBuf.Clear()
+	s.bindObjectTarget(rdr)
+	s.casterSplitDone = true
+}
+
 func (s *LightingSystem) compositeCustomObjectLight(
 	w *teishoku.World,
 	subLight *ebiten.Image,
@@ -3727,17 +3838,22 @@ func (s *LightingSystem) compositeCustomObjectLight(
 	if hasCanopyDrawers {
 		s.runCanopyMaskDrawers(w, subLight, lm, cam, lightPos, lightRadius)
 	}
-	if hasCasterCarve {
-		if s.carveEntitySprite(subLight, casterT, casterSP, casterImg, lm, casterCarveAlpha) {
-			s.lastCasterCarves++
-		}
-	}
 	s.imgOpts.GeoM.Reset()
 	s.imgOpts.GeoM.Translate(float64(clipRect.Min.X), float64(clipRect.Min.Y))
 	s.imgOpts.ColorScale.Reset()
 	s.imgOpts.Blend = ebiten.BlendLighter
 	s.imgOpts.Filter = ebiten.FilterNearest
+	// FIRST accumulate subLight uncarved by IgnoreEntity so foreground objects show zero X-ray cutout.
 	s.objectLightmapBuf.DrawImage(subLight, &s.imgOpts)
+	// THEN carve the caster silhouette into subLight and accumulate into casterLightmapBuf.
+	if hasCasterCarve {
+		if s.carveEntitySprite(subLight, casterT, casterSP, casterImg, lm, casterCarveAlpha) {
+			s.lastCasterCarves++
+		}
+	}
+	if s.hasCasterSplit && s.casterLightmapBuf != nil {
+		s.casterLightmapBuf.DrawImage(subLight, &s.imgOpts)
+	}
 }
 
 func (s *LightingSystem) runCanopyMaskDrawers(
@@ -3846,6 +3962,13 @@ func (s *LightingSystem) DrawObjects(w *teishoku.World, rdr *BatchRenderer) {
 		return
 	}
 	s.splitActive = false
+	lmBuf := s.objectLightmapBuf
+	if s.hasCasterSplit && !s.casterSplitDone && s.casterLightmapBuf != nil {
+		lmBuf = s.casterLightmapBuf
+	}
+	s.hasCasterSplit = false
+	s.casterSplitDone = false
+	s.casterSplitEnt = teishoku.Entity{}
 	savedScreen := s.savedScreen
 	s.savedScreen = nil
 	if savedScreen == nil || s.objectBuf == nil {
@@ -3855,29 +3978,8 @@ func (s *LightingSystem) DrawObjects(w *teishoku.World, rdr *BatchRenderer) {
 	// Finish all vertical sprites/meshes/3D lines drawn into s.objectBuf.
 	rdr.Flush()
 
-	// Multiply s.objectBuf in-place by s.objectLightmapBuf using lightingMultiplyBlend.
-	if s.objectLightmapBuf != nil {
-		ob := s.objectBuf.Bounds()
-		lb := s.objectLightmapBuf.Bounds()
-		if ob.Dx() > 0 && ob.Dy() > 0 && lb.Dx() > 0 && lb.Dy() > 0 {
-			s.imgOpts.GeoM.Reset()
-			s.imgOpts.GeoM.Scale(float64(ob.Dx())/float64(lb.Dx()), float64(ob.Dy())/float64(lb.Dy()))
-			s.imgOpts.ColorScale.Reset()
-			s.imgOpts.Blend = lightingMultiplyBlend
-			s.imgOpts.Filter = ebiten.FilterLinear
-			s.objectBuf.DrawImage(s.objectLightmapBuf, &s.imgOpts)
-		}
-	}
-
-	// Composite lit objects cleanly over the shadowed ground layer.
-	s.imgOpts.GeoM.Reset()
-	if s.savedScreenBounds.Min.X != 0 || s.savedScreenBounds.Min.Y != 0 {
-		s.imgOpts.GeoM.Translate(float64(s.savedScreenBounds.Min.X), float64(s.savedScreenBounds.Min.Y))
-	}
-	s.imgOpts.ColorScale.Reset()
-	s.imgOpts.Blend = ebiten.BlendSourceOver
-	s.imgOpts.Filter = ebiten.FilterNearest
-	savedScreen.DrawImage(s.objectBuf, &s.imgOpts)
+	// Multiply s.objectBuf in-place by the active object/caster lightmap and composite over ground.
+	s.compositeObjectBuf(savedScreen, lmBuf)
 
 	// Restore BatchRenderer target and exact ViewMatrix.
 	rdr.Begin(savedScreen)
