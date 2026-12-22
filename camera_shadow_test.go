@@ -1795,3 +1795,122 @@ func TestBuildContactShadowVerticesRotation(t *testing.T) {
 		t.Fatalf("expected orthogonal edges (dot=0), got dot=%.5f", dot)
 	}
 }
+
+func TestSplitBottomTrimProjectedShadow(t *testing.T) {
+	pos := Point{X: 300, Y: 220}
+	sp := NewSpriteComponent(0, 112, 112)
+	sh := NewProjectedShadow(
+		1.8, -0.8,
+		WithShadowBottomTrim(8),
+		WithShadowSplitBottomTrim(15, 52.0/112.0, 56.0/112.0),
+	)
+	if !hasSplitBottomTrim(&sh, float64(sp.Height)) {
+		t.Fatal("expected hasSplitBottomTrim == true for configured split trim")
+	}
+
+	// Unflipped SE: left boot grounded at pos.Y (SrcY=104), right boot lifted 3.5px (SrcY=97).
+	trSE := TransformComponent{
+		Position: pos,
+		Scale:    Point{X: 0.5, Y: 0.5},
+		Offset:   Point{X: 56, Y: 104},
+	}
+	var vertsSE [8]ebiten.Vertex
+	buildSplitProjectedShadowVerticesOffset(
+		&vertsSE, &trSE, &sp, &sh, Vector{},
+		sh.Angle, sh.Length, 0, 0, 112, 112,
+		color.RGBA{A: 255}, 0.5, false, false,
+	)
+	if !approxEqual32(vertsSE[0].DstY, float32(pos.Y), 1e-4) || !approxEqual32(vertsSE[1].DstY, float32(pos.Y), 1e-4) ||
+		!approxEqual32(vertsSE[0].SrcY, 104, 1e-4) || !approxEqual32(vertsSE[1].SrcY, 104, 1e-4) {
+		t.Fatalf("SE left bottom mismatch: v0=%+v v1=%+v", vertsSE[0], vertsSE[1])
+	}
+	if !approxEqual32(vertsSE[2].DstY, float32(pos.Y-3.5), 1e-4) || !approxEqual32(vertsSE[3].DstY, float32(pos.Y-3.5), 1e-4) ||
+		!approxEqual32(vertsSE[2].SrcY, 97, 1e-4) || !approxEqual32(vertsSE[3].SrcY, 97, 1e-4) {
+		t.Fatalf("SE right bottom mismatch: v2=%+v v3=%+v", vertsSE[2], vertsSE[3])
+	}
+	for i := range 3 {
+		if !(vertsSE[i].DstX < vertsSE[i+1].DstX) {
+			t.Fatalf("SE bottom DstX not strictly monotonic at %d: %+v >= %+v", i, vertsSE[i].DstX, vertsSE[i+1].DstX)
+		}
+		if !(vertsSE[4+i].DstX < vertsSE[5+i].DstX) {
+			t.Fatalf("SE top DstX not strictly monotonic at %d: %+v >= %+v", i, vertsSE[4+i].DstX, vertsSE[5+i].DstX)
+		}
+	}
+
+	// Horizontally flipped SW: left-on-screen (back boot) lifted 3.5px (SrcY=97), right-on-screen (front boot) at pos.Y (SrcY=104).
+	trSW := TransformComponent{
+		Position: pos,
+		Scale:    Point{X: -0.5, Y: 0.5},
+		Offset:   Point{X: 56, Y: 104},
+	}
+	var vertsSW [8]ebiten.Vertex
+	buildSplitProjectedShadowVerticesOffset(
+		&vertsSW, &trSW, &sp, &sh, Vector{},
+		sh.Angle, sh.Length, 0, 0, 112, 112,
+		color.RGBA{A: 255}, 0.5, false, false,
+	)
+	if !approxEqual32(vertsSW[0].DstY, float32(pos.Y-3.5), 1e-4) || !approxEqual32(vertsSW[1].DstY, float32(pos.Y-3.5), 1e-4) ||
+		!approxEqual32(vertsSW[0].SrcY, 97, 1e-4) || !approxEqual32(vertsSW[1].SrcY, 97, 1e-4) {
+		t.Fatalf("SW left-on-screen bottom mismatch: v0=%+v v1=%+v", vertsSW[0], vertsSW[1])
+	}
+	if !approxEqual32(vertsSW[2].DstY, float32(pos.Y), 1e-4) || !approxEqual32(vertsSW[3].DstY, float32(pos.Y), 1e-4) ||
+		!approxEqual32(vertsSW[2].SrcY, 104, 1e-4) || !approxEqual32(vertsSW[3].SrcY, 104, 1e-4) {
+		t.Fatalf("SW right-on-screen bottom mismatch: v2=%+v v3=%+v", vertsSW[2], vertsSW[3])
+	}
+	for i := range 3 {
+		if !(vertsSW[i].DstX < vertsSW[i+1].DstX) {
+			t.Fatalf("SW bottom DstX not strictly monotonic at %d: %+v >= %+v", i, vertsSW[i].DstX, vertsSW[i+1].DstX)
+		}
+		if !(vertsSW[4+i].DstX < vertsSW[5+i].DstX) {
+			t.Fatalf("SW top DstX not strictly monotonic at %d: %+v >= %+v", i, vertsSW[4+i].DstX, vertsSW[5+i].DstX)
+		}
+	}
+
+	// Radial split shadow: strictly monotonic X on both rows and grounded split base Y.
+	var vertsRadial [8]ebiten.Vertex
+	buildSplitProjectedShadowVerticesOffset(
+		&vertsRadial, &trSE, &sp, &sh, Vector{},
+		1.2, -0.4, 0, 0, 112, 112,
+		color.RGBA{A: 255}, 0.6, false, true,
+	)
+	for i := range 3 {
+		if !(vertsRadial[i].DstX < vertsRadial[i+1].DstX) {
+			t.Fatalf("radial bottom DstX not strictly monotonic at %d: %+v >= %+v", i, vertsRadial[i].DstX, vertsRadial[i+1].DstX)
+		}
+		if !(vertsRadial[4+i].DstX < vertsRadial[5+i].DstX) {
+			t.Fatalf("radial top DstX not strictly monotonic at %d: %+v >= %+v", i, vertsRadial[4+i].DstX, vertsRadial[5+i].DstX)
+		}
+	}
+	if vertsRadial[2].DstY >= vertsRadial[1].DstY {
+		t.Fatalf("expected radial right side lifted above left side: v1.Y=%f v2.Y=%f", vertsRadial[1].DstY, vertsRadial[2].DstY)
+	}
+	// Right-side SrcY stays anchored at 97 while left-side stays at 104.
+	if !approxEqual32(vertsRadial[0].SrcY, 104, 1e-4) || !approxEqual32(vertsRadial[3].SrcY, 97, 1e-4) {
+		t.Fatalf("radial SrcY mismatch: v0.SrcY=%f v3.SrcY=%f", vertsRadial[0].SrcY, vertsRadial[3].SrcY)
+	}
+
+	// Disabled when SplitBottomTrim <= 0, invalid range, or equal to BottomTrim.
+	shZero := NewProjectedShadow(0.5, -0.5, WithShadowBottomTrim(8))
+	if hasSplitBottomTrim(&shZero, 112) {
+		t.Fatal("expected hasSplitBottomTrim == false when SplitBottomTrim is 0")
+	}
+	shDisabled := NewProjectedShadow(0.5, -0.5, WithShadowBottomTrim(8), WithShadowSplitBottomTrim(15, 0.6, 0.4))
+	if shDisabled.SplitBottomTrim != 0 || hasSplitBottomTrim(&shDisabled, 112) {
+		t.Fatalf("expected invalid split bounds to disable SplitBottomTrim, got %+v", shDisabled)
+	}
+	shEqual := NewProjectedShadow(0.5, -0.5, WithShadowBottomTrim(8), WithShadowSplitBottomTrim(8, 0.4, 0.5))
+	if hasSplitBottomTrim(&shEqual, 112) {
+		t.Fatal("expected hasSplitBottomTrim == false when SplitBottomTrim equals BottomTrim")
+	}
+
+	// Zero heap allocations in buildSplitProjectedShadowVerticesOffset.
+	if allocs := testing.AllocsPerRun(50, func() {
+		buildSplitProjectedShadowVerticesOffset(
+			&vertsSE, &trSE, &sp, &sh, Vector{},
+			sh.Angle, sh.Length, 0, 0, 112, 112,
+			color.RGBA{A: 255}, 0.5, false, false,
+		)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocations in buildSplitProjectedShadowVerticesOffset, got %.1f", allocs)
+	}
+}

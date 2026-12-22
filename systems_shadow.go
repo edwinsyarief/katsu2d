@@ -275,6 +275,8 @@ type ShadowRenderSystem struct {
 
 	quadVerts          [4]ebiten.Vertex
 	quadIndices        [6]uint16
+	splitVerts         [8]ebiten.Vertex
+	splitIndices       [18]uint16
 	screenVerts        [4]ebiten.Vertex
 	contactMaskVerts   []ebiten.Vertex
 	contactMaskInds    []uint16
@@ -364,6 +366,7 @@ func NewShadowRenderSystem(opts ...ShadowOption) *ShadowRenderSystem {
 		globalColor:        color.RGBA{R: 255, G: 255, B: 255, A: 255},
 		frustumMargin:      defaultShadowCullMargin,
 		quadIndices:        [6]uint16{0, 1, 2, 0, 2, 3},
+		splitIndices:       [18]uint16{0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6},
 		contactMaskVerts:   make([]ebiten.Vertex, 0, 512),
 		contactMaskInds:    make([]uint16, 0, 768),
 		contactDirectVerts: make([]ebiten.Vertex, 0, 512),
@@ -674,6 +677,10 @@ func (s *ShadowRenderSystem) collectRadialShadowLights(w *teishoku.World, cam *A
 }
 
 func scaleQuadVertexColor(verts *[4]ebiten.Vertex, k float32) {
+	scaleSliceVertexColor(verts[:], k)
+}
+
+func scaleSliceVertexColor(verts []ebiten.Vertex, k float32) {
 	for i := range verts {
 		verts[i].ColorR *= k
 		verts[i].ColorG *= k
@@ -683,14 +690,40 @@ func scaleQuadVertexColor(verts *[4]ebiten.Vertex, k float32) {
 }
 
 func quadVertexBounds(verts *[4]ebiten.Vertex, margin float64) Rectangle {
-	minX := float64(min(min(verts[0].DstX, verts[1].DstX), min(verts[2].DstX, verts[3].DstX)))
-	maxX := float64(max(max(verts[0].DstX, verts[1].DstX), max(verts[2].DstX, verts[3].DstX)))
-	minY := float64(min(min(verts[0].DstY, verts[1].DstY), min(verts[2].DstY, verts[3].DstY)))
-	maxY := float64(max(max(verts[0].DstY, verts[1].DstY), max(verts[2].DstY, verts[3].DstY)))
-	return Rectangle{
-		Min: Vector{X: minX - margin, Y: minY - margin},
-		Max: Vector{X: maxX + margin, Y: maxY + margin},
+	return sliceVertexBounds(verts[:], margin)
+}
+
+func sliceVertexBounds(verts []ebiten.Vertex, margin float64) Rectangle {
+	if len(verts) == 0 {
+		return Rectangle{}
 	}
+	minX := verts[0].DstX
+	maxX := minX
+	minY := verts[0].DstY
+	maxY := minY
+	for i := 1; i < len(verts); i++ {
+		v := verts[i]
+		if v.DstX < minX {
+			minX = v.DstX
+		} else if v.DstX > maxX {
+			maxX = v.DstX
+		}
+		if v.DstY < minY {
+			minY = v.DstY
+		} else if v.DstY > maxY {
+			maxY = v.DstY
+		}
+	}
+	return Rectangle{
+		Min: Vector{X: float64(minX) - margin, Y: float64(minY) - margin},
+		Max: Vector{X: float64(maxX) + margin, Y: float64(maxY) + margin},
+	}
+}
+
+func hasSplitBottomTrim(sh *ShadowComponent, dstH float64) bool {
+	return sh != nil && sh.SplitBottomTrim > 0 && sh.SplitBottomTrim < dstH &&
+		sh.SplitEndFrac > sh.SplitStartFrac && sh.SplitStartFrac >= 0 && sh.SplitEndFrac <= 1 &&
+		math.Abs(sh.SplitBottomTrim-sh.BottomTrim) > 1e-4
 }
 
 // Draw renders all enabled ShadowComponents in the world.
@@ -888,6 +921,7 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				}
 			}
 
+			useSplit := false
 			switch sh.Type {
 			case ShadowTypeContact:
 				tex = contactShadowTexture()
@@ -910,13 +944,25 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 					}
 					srcMinX, srcMinY, srcMaxX, srcMaxY = resolveSpriteSourceBounds(sp, tex)
 				}
-				buildProjectedShadowVerticesOffset(
-					&s.quadVerts, t, sp, sh, extraOffset, angle, length,
-					srcMinX, srcMinY, srcMaxX, srcMaxY,
-					drawCol, drawOpacity, toMask,
-				)
-				if toMask && drawOpacity < 0.999 {
-					scaleQuadVertexColor(&s.quadVerts, float32(drawOpacity))
+				useSplit = hasSplitBottomTrim(sh, float64(sp.Height))
+				if useSplit {
+					buildSplitProjectedShadowVerticesOffset(
+						&s.splitVerts, t, sp, sh, extraOffset, angle, length,
+						srcMinX, srcMinY, srcMaxX, srcMaxY,
+						drawCol, drawOpacity, toMask, false,
+					)
+					if toMask && drawOpacity < 0.999 {
+						scaleSliceVertexColor(s.splitVerts[:], float32(drawOpacity))
+					}
+				} else {
+					buildProjectedShadowVerticesOffset(
+						&s.quadVerts, t, sp, sh, extraOffset, angle, length,
+						srcMinX, srcMinY, srcMaxX, srcMaxY,
+						drawCol, drawOpacity, toMask,
+					)
+					if toMask && drawOpacity < 0.999 {
+						scaleQuadVertexColor(&s.quadVerts, float32(drawOpacity))
+					}
 				}
 			case ShadowTypeDrop:
 				if sp == nil || sp.Width <= 0 || sp.Height <= 0 {
@@ -936,8 +982,15 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				continue
 			}
 
+			verts := s.quadVerts[:]
+			inds := s.quadIndices[:]
+			if useSplit {
+				verts = s.splitVerts[:]
+				inds = s.splitIndices[:]
+			}
+
 			if useCull {
-				bounds := quadVertexBounds(&s.quadVerts, s.frustumMargin)
+				bounds := sliceVertexBounds(verts, s.frustumMargin)
 				if !cam.IsVisible(bounds) {
 					continue
 				}
@@ -974,9 +1027,9 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 						continue
 					}
 				}
-				s.shadowBatch.AddCustomMeshesWithBlend(s.quadVerts[:], s.quadIndices[:], tex, shadowMaskBlend)
+				s.shadowBatch.AddCustomMeshesWithBlend(verts, inds, tex, shadowMaskBlend)
 			} else {
-				rdr.AddCustomMeshes(s.quadVerts[:], s.quadIndices[:], tex)
+				rdr.AddCustomMeshes(verts, inds, tex)
 			}
 		}
 	}
@@ -1030,8 +1083,13 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				X: c.t.Position.X + c.sh.Offset.X,
 				Y: c.t.Position.Y + c.sh.Offset.Y,
 			}
-			if c.sh.BottomTrim > 0 && c.sh.BottomTrim < float64(c.sp.Height) {
-				ly := (float64(c.sp.Height) - c.sh.BottomTrim - c.t.Offset.Y) * c.t.Scale.Y
+			useSplit := hasSplitBottomTrim(&c.sh, float64(c.sp.Height))
+			refTrim := c.sh.BottomTrim
+			if useSplit {
+				refTrim = math.Min(refTrim, c.sh.SplitBottomTrim)
+			}
+			if refTrim > 0 && refTrim < float64(c.sp.Height) {
+				ly := (float64(c.sp.Height) - refTrim - c.t.Offset.Y) * c.t.Scale.Y
 				objPos.Y += ly
 			}
 			baseLen := 0.80
@@ -1054,13 +1112,25 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				if maskAlpha <= 0.002 {
 					continue
 				}
-				buildRadialProjectedShadowVerticesOffset(
-					&s.quadVerts, &c.t, &c.sp, &c.sh, s.globalOffset,
-					angle, length, c.srcMinX, c.srcMinY, c.srcMaxX, c.srcMaxY,
-					c.col, maskAlpha,
-				)
+				verts := s.quadVerts[:]
+				inds := s.quadIndices[:]
+				if useSplit {
+					buildSplitProjectedShadowVerticesOffset(
+						&s.splitVerts, &c.t, &c.sp, &c.sh, s.globalOffset,
+						angle, length, c.srcMinX, c.srcMinY, c.srcMaxX, c.srcMaxY,
+						c.col, maskAlpha, false, true,
+					)
+					verts = s.splitVerts[:]
+					inds = s.splitIndices[:]
+				} else {
+					buildRadialProjectedShadowVerticesOffset(
+						&s.quadVerts, &c.t, &c.sp, &c.sh, s.globalOffset,
+						angle, length, c.srcMinX, c.srcMinY, c.srcMaxX, c.srcMaxY,
+						c.col, maskAlpha,
+					)
+				}
 				if useCull {
-					bounds := quadVertexBounds(&s.quadVerts, s.frustumMargin)
+					bounds := sliceVertexBounds(verts, s.frustumMargin)
 					if !cam.IsVisible(bounds) {
 						continue
 					}
@@ -1071,7 +1141,7 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 						continue
 					}
 				}
-				s.shadowBatch.AddCustomMeshesWithBlend(s.quadVerts[:], s.quadIndices[:], c.tex, shadowMaskBlend)
+				s.shadowBatch.AddCustomMeshesWithBlend(verts, inds, c.tex, shadowMaskBlend)
 			}
 		}
 
@@ -1460,6 +1530,123 @@ func buildRadialProjectedShadowVerticesOffset(
 		f.sMinX, srcMinY, f.sMaxX, f.effSrcMaxY,
 		col, opacity, false,
 	)
+}
+
+func buildSplitProjectedShadowVerticesOffset(
+	dst *[8]ebiten.Vertex,
+	t *TransformComponent,
+	sp *SpriteComponent,
+	sh *ShadowComponent,
+	extraOffset Vector,
+	angle, length float64,
+	srcMinX, srcMinY, srcMaxX, srcMaxY float32,
+	col color.RGBA,
+	opacity float64,
+	isMask, radial bool,
+) {
+	if sp == nil || sp.Width <= 0 || sp.Height <= 0 {
+		return
+	}
+	shScaleX := sh.Scale.X
+	if shScaleX == 0 {
+		shScaleX = 1
+	}
+	shScaleY := sh.Scale.Y
+	if shScaleY == 0 {
+		shScaleY = 1
+	}
+
+	dstW := float64(sp.Width)
+	dstH := float64(sp.Height)
+	maxTrim := math.Max(0, dstH-1)
+	leftTrim := Clamp(sh.BottomTrim, 0, maxTrim)
+	rightTrim := Clamp(sh.SplitBottomTrim, 0, maxTrim)
+	uStart := Clamp(sh.SplitStartFrac, 0, 1)
+	uEnd := Clamp(sh.SplitEndFrac, 0, 1)
+	uCols := [4]float64{0.0, uStart, uEnd, 1.0}
+	trims := [4]float64{leftTrim, leftTrim, rightTrim, rightTrim}
+
+	refTrim := math.Min(trims[0], trims[3])
+	effHRef := dstH - refTrim
+	absESY := math.Abs(t.Scale.Y)
+	skewX := effHRef * angle * absESY * shScaleY
+	projY := effHRef * length * absESY * shScaleY
+
+	lx0 := -t.Offset.X * t.Scale.X
+	lx1 := (dstW - t.Offset.X) * t.Scale.X
+	midX := (lx0 + lx1) * 0.5
+	halfW := math.Abs(lx1-lx0) * 0.5 * shScaleX
+
+	var perpY float64
+	if radial {
+		mag := math.Hypot(angle, length)
+		dirX, dirY := 0.0, 1.0
+		if mag > 1e-6 {
+			inv := 1.0 / mag
+			dirX, dirY = angle*inv, length*inv
+		}
+		perpY = dirX * (1.0 - math.Abs(dirY)) * halfW * 0.16
+	}
+
+	var sinRot, cosRot float64
+	if t.Rotation != 0 {
+		sinRot, cosRot = math.Sincos(t.Rotation)
+	}
+	elevX := sh.Elevation * angle
+	elevY := sh.Elevation * 0.5
+	tx := t.Position.X - t.Origin.X + sh.Offset.X + extraOffset.X + elevX
+	ty := t.Position.Y - t.Origin.Y + sh.Offset.Y + extraOffset.Y + elevY
+
+	effMask := isMask && !radial
+	baseAlpha := Clamp(opacity, 0.0, 1.0)
+	if effMask {
+		baseAlpha = 1.0
+	}
+	tipAlpha := baseAlpha
+	if sh.FadeOut {
+		tipAlpha = baseAlpha * Clamp(sh.FadeAlpha, 0.0, 1.0)
+	}
+	preserve := sh.PreserveColor && !isMask && !radial
+	baseR, baseG, baseB, baseA := premultipliedShadowRGBA(col, baseAlpha, preserve)
+	tipR, tipG, tipB, tipA := premultipliedShadowRGBA(col, tipAlpha, preserve)
+
+	srcW := srcMaxX - srcMinX
+	srcH := float64(srcMaxY - srcMinY)
+	flipped := t.Scale.X < 0
+	for c := range 4 {
+		idx := c
+		if flipped {
+			idx = 3 - c
+		}
+		uc := uCols[idx]
+		trim := trims[idx]
+		localX := (uc*dstW - t.Offset.X) * t.Scale.X
+		bx := midX + (localX-midX)*shScaleX
+		effH := dstH - trim
+		by := (effH - t.Offset.Y) * t.Scale.Y
+		if radial && halfW > 1e-6 {
+			by += ((bx - midX) / halfW) * perpY
+		}
+		if t.Rotation != 0 {
+			bx, by = bx*cosRot-by*sinRot, bx*sinRot+by*cosRot
+		}
+		bx += tx
+		by += ty
+		topX := bx + skewX
+		topY := by + projY
+		srcX := srcMinX + float32(uc)*srcW
+		srcYBot := srcMaxY - float32(trim*srcH/dstH)
+		dst[c] = ebiten.Vertex{
+			DstX: float32(bx), DstY: float32(by),
+			SrcX: srcX, SrcY: srcYBot,
+			ColorR: baseR, ColorG: baseG, ColorB: baseB, ColorA: baseA,
+		}
+		dst[4+c] = ebiten.Vertex{
+			DstX: float32(topX), DstY: float32(topY),
+			SrcX: srcX, SrcY: srcMinY,
+			ColorR: tipR, ColorG: tipG, ColorB: tipB, ColorA: tipA,
+		}
+	}
 }
 
 // buildDropShadowVertices populates dst with 4 vertices representing an offset

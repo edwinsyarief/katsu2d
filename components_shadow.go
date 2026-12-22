@@ -26,24 +26,29 @@ const (
 // Offset shifts the shadow anchor in world pixels consistently across Projected, Drop, and Contact shadows
 // (in addition to any global ShadowRenderSystem offset and ShadowLightComponent.Offset when UseGlobalLight is true).
 type ShadowComponent struct {
-	Type           ShadowType
-	Angle          float64
-	Length         float64
-	Offset         Vector
-	Scale          Vector
-	RadiusX        float64
-	RadiusY        float64
+	Type    ShadowType
+	Angle   float64
+	Length  float64
+	Offset  Vector
+	Scale   Vector
+	RadiusX float64
+	RadiusY float64
 	// Rotation rotates ShadowTypeContact elliptical blobs around their anchor in radians (0 = axis-aligned).
-	Rotation       float64
-	Elevation      float64
-	Color          color.RGBA
-	Opacity        float64
-	BottomTrim     float64
-	FadeOut        bool
-	FadeAlpha      float64
-	PreserveColor  bool
-	UseGlobalLight bool
-	Enabled        bool
+	Rotation   float64
+	Elevation  float64
+	Color      color.RGBA
+	Opacity    float64
+	BottomTrim float64
+	// Optional 3-strip split bottom trim for 2.5D diagonal stances where left and right feet
+	// rest at different screen-Y heights (SplitBottomTrim <= 0 keeps the single flat quad path).
+	SplitBottomTrim float64
+	SplitStartFrac  float64
+	SplitEndFrac    float64
+	FadeOut         bool
+	FadeAlpha       float64
+	PreserveColor   bool
+	UseGlobalLight  bool
+	Enabled         bool
 }
 
 // ShadowComponentOption configures a ShadowComponent during construction.
@@ -58,6 +63,30 @@ func WithShadowBottomTrim(px float64) ShadowComponentOption {
 		} else {
 			s.BottomTrim = 0
 		}
+	}
+}
+
+// WithShadowSplitBottomTrim configures a secondary bottom trim (px) for the right side of a
+// projected shadow across normalized source-X transition bounds [startFrac, endFrac].
+func WithShadowSplitBottomTrim(rightTrimPx, startFrac, endFrac float64) ShadowComponentOption {
+	return func(s *ShadowComponent) {
+		if rightTrimPx <= 0 || endFrac <= startFrac {
+			s.SplitBottomTrim = 0
+			s.SplitStartFrac = 0
+			s.SplitEndFrac = 0
+			return
+		}
+		start := Clamp(startFrac, 0, 1)
+		end := Clamp(endFrac, 0, 1)
+		if end <= start {
+			s.SplitBottomTrim = 0
+			s.SplitStartFrac = 0
+			s.SplitEndFrac = 0
+			return
+		}
+		s.SplitBottomTrim = rightTrimPx
+		s.SplitStartFrac = start
+		s.SplitEndFrac = end
 	}
 }
 
