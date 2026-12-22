@@ -1712,3 +1712,86 @@ func TestSkipRadialProjectedShadow(t *testing.T) {
 			shadowSys.radialLightsBuf[0])
 	}
 }
+
+func TestBuildContactShadowVerticesRotation(t *testing.T) {
+	tr := TransformComponent{
+		Position: Point{X: 200, Y: 150},
+		Scale:    Point{X: 1, Y: 1},
+	}
+	const rx, ry = 58.0, 34.0
+	const cx, cy = 197.0, 127.0 // (200 - 3, 150 - 23)
+
+	sh0 := NewContactShadow(rx, ry)
+	sh0.Offset = V(-3, -23)
+	sh0.Opacity = 0.60
+	if sh0.Rotation != 0 {
+		t.Fatalf("expected default Rotation=0, got %v", sh0.Rotation)
+	}
+
+	var v0 [4]ebiten.Vertex
+	if !buildContactShadowVerticesOffset(&v0, &tr, nil, &sh0, Vector{}, 0, 0, 64, 64, sh0.Color, sh0.Opacity) {
+		t.Fatal("expected Rotation=0 contact shadow to return true")
+	}
+	if !approxEqual32(v0[0].DstX, cx-rx, 1e-4) || !approxEqual32(v0[0].DstY, cy-ry, 1e-4) ||
+		!approxEqual32(v0[1].DstX, cx+rx, 1e-4) || !approxEqual32(v0[1].DstY, cy-ry, 1e-4) ||
+		!approxEqual32(v0[2].DstX, cx+rx, 1e-4) || !approxEqual32(v0[2].DstY, cy+ry, 1e-4) ||
+		!approxEqual32(v0[3].DstX, cx-rx, 1e-4) || !approxEqual32(v0[3].DstY, cy+ry, 1e-4) {
+		t.Fatalf("Rotation=0 corners mismatch: %+v", v0)
+	}
+
+	sh90 := NewContactShadow(rx, ry, WithShadowRotation(math.Pi/2))
+	if !approxEqual(sh90.Rotation, math.Pi/2, 1e-12) {
+		t.Fatalf("expected WithShadowRotation to set Rotation=%v, got %v", math.Pi/2, sh90.Rotation)
+	}
+	sh90.Offset = V(-3, -23)
+	var v90 [4]ebiten.Vertex
+	if !buildContactShadowVerticesOffset(&v90, &tr, nil, &sh90, Vector{}, 0, 0, 64, 64, sh90.Color, sh90.Opacity) {
+		t.Fatal("expected Rotation=Pi/2 contact shadow to return true")
+	}
+	minX, maxX := v90[0].DstX, v90[0].DstX
+	minY, maxY := v90[0].DstY, v90[0].DstY
+	for _, v := range v90[1:] {
+		if v.DstX < minX {
+			minX = v.DstX
+		}
+		if v.DstX > maxX {
+			maxX = v.DstX
+		}
+		if v.DstY < minY {
+			minY = v.DstY
+		}
+		if v.DstY > maxY {
+			maxY = v.DstY
+		}
+	}
+	if !approxEqual32(minX, cx-ry, 1e-4) || !approxEqual32(maxX, cx+ry, 1e-4) ||
+		!approxEqual32(minY, cy-rx, 1e-4) || !approxEqual32(maxY, cy+rx, 1e-4) {
+		t.Fatalf("expected Rotation=Pi/2 to swap bounds to [%.1f..%.1f]x[%.1f..%.1f], got [%.3f..%.3f]x[%.3f..%.3f]",
+			cx-ry, cx+ry, cy-rx, cy+rx, minX, maxX, minY, maxY)
+	}
+
+	shTilt := NewContactShadow(rx, ry, WithShadowRotation(-0.45))
+	shTilt.Offset = V(-3, -23)
+	var vTilt [4]ebiten.Vertex
+	if !buildContactShadowVerticesOffset(&vTilt, &tr, nil, &shTilt, Vector{}, 0, 0, 64, 64, shTilt.Color, shTilt.Opacity) {
+		t.Fatal("expected tilted contact shadow to return true")
+	}
+	avgX := float64(vTilt[0].DstX+vTilt[1].DstX+vTilt[2].DstX+vTilt[3].DstX) * 0.25
+	avgY := float64(vTilt[0].DstY+vTilt[1].DstY+vTilt[2].DstY+vTilt[3].DstY) * 0.25
+	if !approxEqual(avgX, cx, 1e-4) || !approxEqual(avgY, cy, 1e-4) {
+		t.Fatalf("expected centroid (%.2f, %.2f), got (%.4f, %.4f)", cx, cy, avgX, avgY)
+	}
+	e01x := float64(vTilt[1].DstX - vTilt[0].DstX)
+	e01y := float64(vTilt[1].DstY - vTilt[0].DstY)
+	e03x := float64(vTilt[3].DstX - vTilt[0].DstX)
+	e03y := float64(vTilt[3].DstY - vTilt[0].DstY)
+	len01 := math.Hypot(e01x, e01y)
+	len03 := math.Hypot(e03x, e03y)
+	dot := e01x*e03x + e01y*e03y
+	if !approxEqual(len01, 2*rx, 1e-3) || !approxEqual(len03, 2*ry, 1e-3) {
+		t.Fatalf("expected edge lengths (%.1f, %.1f), got (%.4f, %.4f)", 2*rx, 2*ry, len01, len03)
+	}
+	if !approxEqual(dot, 0, 1e-3) {
+		t.Fatalf("expected orthogonal edges (dot=0), got dot=%.5f", dot)
+	}
+}

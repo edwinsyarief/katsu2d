@@ -848,6 +848,10 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				}
 				scaleMax := math.Max(1.0, math.Max(math.Abs(t.Scale.X), math.Abs(t.Scale.Y)))
 				ext := math.Max(110.0, math.Max(math.Abs(length), math.Abs(angle))*140.0) * scaleMax
+				if sh.Type == ShadowTypeContact {
+					rMax := math.Max(sh.RadiusX, sh.RadiusY) * math.Max(1.0, math.Max(math.Abs(sh.Scale.X), math.Abs(sh.Scale.Y)))
+					ext = math.Max(ext, rMax*1.42)
+				}
 				coarseMargin := s.frustumMargin + ext +
 					math.Abs(sh.Offset.X+extraOffset.X) + math.Abs(sh.Offset.Y+extraOffset.Y) + math.Abs(sh.Elevation) +
 					math.Abs(t.Origin.X) + math.Abs(t.Origin.Y)
@@ -1641,15 +1645,26 @@ func buildContactShadowVerticesOffset(
 	cx := lx + (t.Position.X - t.Origin.X) + sh.Offset.X + extraOffset.X
 	cy := ly + (t.Position.Y - t.Origin.Y) + sh.Offset.Y + extraOffset.Y
 
-	x0 := float32(cx - rx)
-	y0 := float32(cy - ry)
-	x1 := float32(cx + rx)
-	y1 := float32(cy + ry)
-
 	cr, cg, cb, ca := premultipliedShadowRGBA(col, effOpacity, false)
-	dst[0] = ebiten.Vertex{DstX: x0, DstY: y0, SrcX: srcMinX, SrcY: srcMinY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
-	dst[1] = ebiten.Vertex{DstX: x1, DstY: y0, SrcX: srcMaxX, SrcY: srcMinY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
-	dst[2] = ebiten.Vertex{DstX: x1, DstY: y1, SrcX: srcMaxX, SrcY: srcMaxY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
-	dst[3] = ebiten.Vertex{DstX: x0, DstY: y1, SrcX: srcMinX, SrcY: srcMaxY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
+	if sh.Rotation == 0 {
+		x0 := float32(cx - rx)
+		y0 := float32(cy - ry)
+		x1 := float32(cx + rx)
+		y1 := float32(cy + ry)
+
+		dst[0] = ebiten.Vertex{DstX: x0, DstY: y0, SrcX: srcMinX, SrcY: srcMinY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
+		dst[1] = ebiten.Vertex{DstX: x1, DstY: y0, SrcX: srcMaxX, SrcY: srcMinY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
+		dst[2] = ebiten.Vertex{DstX: x1, DstY: y1, SrcX: srcMaxX, SrcY: srcMaxY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
+		dst[3] = ebiten.Vertex{DstX: x0, DstY: y1, SrcX: srcMinX, SrcY: srcMaxY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
+		return true
+	}
+
+	sin, cos := math.Sincos(sh.Rotation)
+	ux, uy := rx*cos, rx*sin
+	vx, vy := -ry*sin, ry*cos
+	dst[0] = ebiten.Vertex{DstX: float32(cx - ux - vx), DstY: float32(cy - uy - vy), SrcX: srcMinX, SrcY: srcMinY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
+	dst[1] = ebiten.Vertex{DstX: float32(cx + ux - vx), DstY: float32(cy + uy - vy), SrcX: srcMaxX, SrcY: srcMinY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
+	dst[2] = ebiten.Vertex{DstX: float32(cx + ux + vx), DstY: float32(cy + uy + vy), SrcX: srcMaxX, SrcY: srcMaxY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
+	dst[3] = ebiten.Vertex{DstX: float32(cx - ux + vx), DstY: float32(cy - uy + vy), SrcX: srcMinX, SrcY: srcMaxY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
 	return true
 }

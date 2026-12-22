@@ -33,6 +33,8 @@ type ShadowComponent struct {
 	Scale          Vector
 	RadiusX        float64
 	RadiusY        float64
+	// Rotation rotates ShadowTypeContact elliptical blobs around their anchor in radians (0 = axis-aligned).
+	Rotation       float64
 	Elevation      float64
 	Color          color.RGBA
 	Opacity        float64
@@ -56,6 +58,13 @@ func WithShadowBottomTrim(px float64) ShadowComponentOption {
 		} else {
 			s.BottomTrim = 0
 		}
+	}
+}
+
+// WithShadowRotation sets the rotation angle in radians for ShadowTypeContact ovals.
+func WithShadowRotation(radians float64) ShadowComponentOption {
+	return func(s *ShadowComponent) {
+		s.Rotation = radians
 	}
 }
 
