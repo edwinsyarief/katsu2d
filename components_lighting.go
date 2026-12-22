@@ -43,6 +43,11 @@ type Light2DComponent struct {
 	Offset                 Vector
 	CastShadows               bool
 	SkipRadialProjectedShadow bool
+	// SkipAnalyticalShadows skips LightingSystem analytical occluder shadow carving
+	// (buildLightShadows / daylightShadowBuf) for this light while CastShadows still
+	// publishes it to CollectFrameShadowLights so ShadowRenderSystem renders crisp
+	// radial sprite silhouettes only.
+	SkipAnalyticalShadows bool
 	DaylightVisible        float64         // [0..1], e.g. 0.0 for subtle torches, 0.65 for strong flashlight
 	DaylightShadowStrength float64         // [0..1], directional shadow strength cast in daylight
 	IgnoreEntity           teishoku.Entity // Optional occluder entity ignored by this light (e.g. flashlight owner)
@@ -181,6 +186,15 @@ func WithLightCastShadows(cast bool) Light2DOption {
 func WithLightSkipRadialProjectedShadow(skip bool) Light2DOption {
 	return func(l *Light2DComponent) {
 		l.SkipRadialProjectedShadow = skip
+	}
+}
+
+// WithLightSkipAnalyticalShadows skips LightingSystem analytical occluder shadow carving
+// (buildLightShadows / daylightShadowBuf) for this light while CastShadows still publishes
+// it to CollectFrameShadowLights so ShadowRenderSystem renders radial sprite silhouettes only.
+func WithLightSkipAnalyticalShadows(skip bool) Light2DOption {
+	return func(l *Light2DComponent) {
+		l.SkipAnalyticalShadows = skip
 	}
 }
 

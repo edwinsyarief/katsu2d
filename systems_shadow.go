@@ -1519,7 +1519,7 @@ func buildRadialProjectedShadowVerticesOffset(
 		dirX, dirY = angle*inv, length*inv
 	}
 	perpX := halfW
-	perpY := dirX * (1.0 - math.Abs(dirY)) * halfW * 0.16
+	perpY := Clamp(dirX*(1.0-math.Abs(dirY))*halfW*0.10, -2.6, 2.6)
 
 	projScale := f.effH * f.absESY
 	skewX := projScale * angle * f.shScaleY
@@ -1585,7 +1585,7 @@ func buildSplitProjectedShadowVerticesOffset(
 			inv := 1.0 / mag
 			dirX, dirY = angle*inv, length*inv
 		}
-		perpY = dirX * (1.0 - math.Abs(dirY)) * halfW * 0.16
+		perpY = Clamp(dirX*(1.0-math.Abs(dirY))*halfW*0.10, -2.6, 2.6)
 	}
 
 	var sinRot, cosRot float64

@@ -1441,8 +1441,14 @@ func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComp
 		return
 	}
 	radius := l.Radius
-	invRadius := 1.0 / radius
 	isSpot, spotDirX, spotDirY, cosOuter, cosInner, invConeSpan := resolveSpotConeParams(l)
+	if l.SkipAnalyticalShadows {
+		s.exportedShadowLights = append(s.exportedShadowLights, buildShadowLightInfo(
+			lightPos, l, intensity, falloff, isSpot, spotDirX, spotDirY, cosOuter,
+		))
+		return
+	}
+	invRadius := 1.0 / radius
 	aabbMinX, aabbMinY, aabbMaxX, aabbMaxY := computeShadowLightAABB(
 		lightPos.X, lightPos.Y, radius, isSpot, spotDirX, spotDirY, cosOuter,
 	)
@@ -3247,17 +3253,20 @@ func (s *LightingSystem) renderLightmaps(
 			s.lightQuadVerts[3] = ebiten.Vertex{DstX: rx0, DstY: ry1, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1}
 
 			wantDaylightBeam := effDaylight > 0.25 && l.DaylightVisible > 0.01
-			wantDaylightShadow := wantDaylightBeam && l.CastShadows && l.DaylightShadowStrength > 0.01
+			wantDaylightShadow := wantDaylightBeam && l.CastShadows && !l.SkipAnalyticalShadows && l.DaylightShadowStrength > 0.01
 			nightBloom := s.bloomStrength * (1.0 - daylightFactor*0.85) * 0.45
 			dayBeam := 0.0
 			if wantDaylightBeam {
 				dayBeam = l.DaylightVisible * effDaylight * 0.22 * Clamp(intensity, 0.5, 2.4)
 			}
 			addWeight := float32(math.Max(nightBloom, dayBeam))
+			if l.SkipAnalyticalShadows {
+				addWeight = 0
+			}
 
 			hasGroundShadows := false
 			hasObjShadows := false
-			if l.CastShadows && len(s.occludersBuf) > 0 && lmRadius >= 4.0 {
+			if l.CastShadows && !l.SkipAnalyticalShadows && len(s.occludersBuf) > 0 && lmRadius >= 4.0 {
 				s.buildLightShadows(lightPos, l, spotDir, halfCone, &lm, wantDaylightShadow, effDaylight)
 				hasGroundShadows = len(s.shadowInds) > 0
 				hasObjShadows = len(s.objShadowInds) > 0
@@ -3274,6 +3283,8 @@ func (s *LightingSystem) renderLightmaps(
 				s.shadowInds = s.shadowInds[:0]
 				s.objShadowVerts = s.objShadowVerts[:0]
 				s.objShadowInds = s.objShadowInds[:0]
+				s.dayShadowVerts = s.dayShadowVerts[:0]
+				s.dayShadowInds = s.dayShadowInds[:0]
 			}
 			hasCarvedShadows := hasGroundShadows || hasObjShadows
 			if l.CastShadows {
@@ -3323,7 +3334,11 @@ func (s *LightingSystem) renderLightmaps(
 						hasAdditive = true
 					}
 					origIntensity := s.uIntensity[0]
-					s.uIntensity[0] = origIntensity * addWeight
+					clampedIntensity := origIntensity
+					if clampedIntensity > 1.0 {
+						clampedIntensity = 1.0
+					}
+					s.uIntensity[0] = clampedIntensity * addWeight
 					s.additiveBuf.DrawTrianglesShader(s.lightQuadVerts[:], s.lightQuadInds[:], shader, &s.lightShaderOpts)
 					s.uIntensity[0] = origIntensity
 				}

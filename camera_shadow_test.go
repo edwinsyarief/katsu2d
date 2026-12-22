@@ -1713,6 +1713,145 @@ func TestSkipRadialProjectedShadow(t *testing.T) {
 	}
 }
 
+func TestSkipAnalyticalShadows(t *testing.T) {
+	defaultLight := NewPointLight2D(220, color.RGBA{R: 255, G: 255, B: 255, A: 255})
+	if defaultLight.SkipAnalyticalShadows {
+		t.Fatal("expected SkipAnalyticalShadows to default to false")
+	}
+
+	w := teishoku.NewWorld(32)
+	cam := &ActiveCamera{
+		ViewBounds: NewRectangle(0, 0, 480, 270),
+		Zoom:       1.0,
+		HasCamera:  true,
+	}
+	teishoku.AddResource(w.Resources(), cam)
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 20, G: 24, B: 36, A: 255}
+	amb.DaylightFactor = 0.0
+	amb.FlashBoost = 0.85
+	teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 240, Y: 135}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(16, WithOccluderOpacity(0.95), WithOccluderSelfShadowPadding(0.0)),
+	)
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	lightEnt := lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 135}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(320, color.RGBA{R: 220, G: 238, B: 255, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.6),
+			WithLightDaylightVisible(1.0),
+			WithLightDaylightShadowStrength(0.9),
+			WithLightSkipAnalyticalShadows(true),
+		),
+	)
+	_, l := lb.Get(lightEnt)
+	if !l.SkipAnalyticalShadows {
+		t.Fatal("expected WithLightSkipAnalyticalShadows(true) to set SkipAnalyticalShadows=true")
+	}
+
+	ls := NewLightingSystem(WithLightingDownsample(0.5), WithLightingSyncAmbient(true))
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	var viewM Matrix
+	_, _, hasDaySkipped, hasAdditiveSkipped := ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if hasDaySkipped || hasAdditiveSkipped || ls.daylightShadowBuf != nil ||
+		len(ls.shadowInds) != 0 || len(ls.objShadowInds) != 0 || len(ls.dayShadowInds) != 0 ||
+		len(ls.frameShadowLights) != 0 {
+		t.Fatalf("expected SkipAnalyticalShadows=true to skip analytical carving and additive bloom (hasDay=%v hasAdd=%v dayBuf=%v groundInds=%d objInds=%d dayInds=%d frameLights=%d)",
+			hasDaySkipped, hasAdditiveSkipped, ls.daylightShadowBuf != nil, len(ls.shadowInds), len(ls.objShadowInds), len(ls.dayShadowInds), len(ls.frameShadowLights))
+	}
+	if f := ls.PointLightShadowFactor(w, teishoku.Entity{}, 280, 135); math.Abs(f-1.0) > 1e-6 {
+		t.Fatalf("expected PointLightShadowFactor=1.0 behind occluder when SkipAnalyticalShadows=true (post-renderLightmaps), got %.4f", f)
+	}
+	ls.lightFrameValid = false
+	if f := ls.PointLightShadowFactor(w, teishoku.Entity{}, 280, 135); math.Abs(f-1.0) > 1e-6 {
+		t.Fatalf("expected PointLightShadowFactor=1.0 behind occluder when SkipAnalyticalShadows=true (collectFrameShadowLights), got %.4f", f)
+	}
+
+	cached := ls.CachedShadowLights()
+	if len(cached) != 1 || cached[0].Pos != V(200, 135) || cached[0].SkipRadialProjectedShadow {
+		t.Fatalf("expected renderLightmaps to publish SkipAnalyticalShadows light to CachedShadowLights, got %+v", cached)
+	}
+	collected := ls.CollectFrameShadowLights(w, cam)
+	if len(collected) != 1 || collected[0].Pos != V(200, 135) || collected[0].SkipRadialProjectedShadow {
+		t.Fatalf("expected CollectFrameShadowLights to retain SkipAnalyticalShadows light, got %+v", collected)
+	}
+
+	shadowSys := NewShadowRenderSystem(
+		WithShadowComposited(true),
+		WithShadowGlobalOpacity(0.0),
+	)
+	shadowSys.SetLightingSystem(ls)
+	shadowSys.Initialize(w)
+	defer shadowSys.Dispose()
+
+	maxStr := shadowSys.collectRadialShadowLights(w, cam)
+	if maxStr <= 0 || len(shadowSys.radialLightsBuf) != 1 || shadowSys.radialLightsBuf[0].Pos != V(200, 135) {
+		t.Fatalf("expected ShadowRenderSystem to collect radial shadow light, got maxStr=%f buf=%+v",
+			maxStr, shadowSys.radialLightsBuf)
+	}
+
+	// Flipping SkipAnalyticalShadows back to false restores analytical occluder carving and additive bloom.
+	l.SkipAnalyticalShadows = false
+	_, _, hasDayNormal, hasAdditiveNormal := ls.renderLightmaps(w, screenRect480x270(), cam, viewM, true)
+	if !hasDayNormal || !hasAdditiveNormal || ls.daylightShadowBuf == nil || len(ls.dayShadowInds) == 0 || len(ls.frameShadowLights) != 1 {
+		t.Fatalf("expected SkipAnalyticalShadows=false to carve analytical daylight shadows and enable additive bloom (hasDay=%v hasAdd=%v dayBuf=%v dayInds=%d frameLights=%d)",
+			hasDayNormal, hasAdditiveNormal, ls.daylightShadowBuf != nil, len(ls.dayShadowInds), len(ls.frameShadowLights))
+	}
+	if f := ls.PointLightShadowFactor(w, teishoku.Entity{}, 280, 135); f >= 0.5 {
+		t.Fatalf("expected PointLightShadowFactor<0.5 behind occluder when SkipAnalyticalShadows=false, got %.4f", f)
+	}
+}
+
+func TestRadialShadowBaseTiltClampedForWideSprites(t *testing.T) {
+	light := RadialShadowLight{
+		Pos:      V(200, 200),
+		Radius:   240,
+		Strength: 0.9,
+	}
+	tr := TransformComponent{
+		Position: Point{X: 200, Y: 200},
+		Scale:    Point{X: 1, Y: 1},
+		Offset:   Point{X: 55, Y: 82},
+	}
+	sp := NewSpriteComponent(0, 110, 82)
+	sh := NewProjectedShadow(0, 0.8)
+
+	cases := []struct {
+		name string
+		pos  Vector
+	}{
+		{"East", V(260, 200)},
+		{"West", V(140, 200)},
+	}
+	for _, tc := range cases {
+		ang, length, str, ok := ComputeRadialShadowProjection(tc.pos, light, 0.8)
+		if !ok || str <= 0 {
+			t.Fatalf("%s: expected ok=true and str>0, got ok=%v str=%f", tc.name, ok, str)
+		}
+		var v [4]ebiten.Vertex
+		buildRadialProjectedShadowVerticesOffset(&v, &tr, &sp, &sh, Vector{}, ang, length, 0, 0, 110, 82, color.RGBA{A: 255}, str)
+		baseDY := math.Abs(float64(v[1].DstY - v[0].DstY))
+		if baseDY > 5.25 {
+			t.Fatalf("%s wide radial shadow base tilted too far (|v1.Y-v0.Y|=%.3f > 5.25): v0=%+v v1=%+v", tc.name, baseDY, v[0], v[1])
+		}
+		area := math.Abs(float64((v[1].DstX-v[0].DstX)*(v[3].DstY-v[0].DstY) - (v[1].DstY-v[0].DstY)*(v[3].DstX-v[0].DstX)))
+		if area <= 50.0 {
+			t.Fatalf("%s wide radial shadow quad collapsed (area=%.2f): %+v", tc.name, area, v)
+		}
+
+		var vs [8]ebiten.Vertex
+		buildSplitProjectedShadowVerticesOffset(&vs, &tr, &sp, &sh, Vector{}, ang, length, 0, 0, 110, 82, color.RGBA{A: 255}, str, false, true)
+		splitDY := math.Abs(float64(vs[3].DstY - vs[0].DstY))
+		if splitDY > 5.25 {
+			t.Fatalf("%s wide split radial shadow base tilted too far (|v3.Y-v0.Y|=%.3f > 5.25): v0=%+v v3=%+v", tc.name, splitDY, vs[0], vs[3])
+		}
+	}
+}
+
 func TestBuildContactShadowVerticesRotation(t *testing.T) {
 	tr := TransformComponent{
 		Position: Point{X: 200, Y: 150},
