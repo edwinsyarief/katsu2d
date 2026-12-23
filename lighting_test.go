@@ -3961,3 +3961,100 @@ func TestYSortedFullCanopyAndMinObjectAmbient(t *testing.T) {
 		t.Fatalf("expected daytime %+v untouched by floor %+v, got %+v", daytime, floor, got)
 	}
 }
+
+func TestCollectHidingCanopiesOrderableIndexAndTieBreakParity(t *testing.T) {
+	w := teishoku.NewWorld(32)
+	tm := NewTextureManager()
+	texID := tm.Add(ebiten.NewImage(40, 60))
+	teishoku.AddResource(w.Resources(), tm)
+	teishoku.AddResource(w.Resources(), &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		Position:   V(200, 200),
+		ViewBounds: NewRectangle(0, 0, 480, 320),
+	})
+
+	ls := NewLightingSystem()
+	ls.Initialize(w)
+	defer ls.Dispose()
+	ls.SetYSortedFullCanopyOcclusion(true)
+
+	occB := teishoku.NewBuilder4[TransformComponent, SpriteComponent, LightOccluderComponent, OrderableComponent](w)
+	ordB := teishoku.NewBuilder[OrderableComponent](w)
+
+	makeCanopy := func(x, y float64, ord OrderableComponent) teishoku.Entity {
+		tr := NewTransformComponent()
+		tr.Position = Point{X: x, Y: y}
+		tr.Offset = Point{X: 20, Y: 56}
+		return occB.NewEntityWith(
+			tr,
+			NewSpriteComponent(texID, 40, 60),
+			NewCircleOccluder(10.0, WithOccluderCanopy(true)),
+			ord,
+		)
+	}
+
+	// Created before playerEnt -> ID < playerEnt.ID (must NOT carve on exact Y tie).
+	tieBeforeEnt := makeCanopy(210, 200, NewOrderableComponent(200))
+
+	playerEnt := occB.NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 200}, Scale: Point{X: 1, Y: 1}},
+		NewSpriteComponent(texID, 40, 60),
+		NewCircleOccluder(8.0, WithOccluderCanopy(true)),
+		NewOrderableComponent(200),
+	)
+
+	// Created after playerEnt -> ID > playerEnt.ID (MUST carve on exact Y tie).
+	tieAfterEnt := makeCanopy(220, 200, NewOrderableComponent(200))
+
+	// Custom OrderableComponent.Index overrides Transform.Position.Y in both directions.
+	customFgEnt := makeCanopy(190, 190, NewOrderableComponent(210))
+	customBgEnt := makeCanopy(180, 220, NewOrderableComponent(195))
+
+	// AutoSortY resolves fallbackY + YOffset even before OrderedSpriteSystem.Update runs.
+	autoFgEnt := makeCanopy(230, 195, NewYOrderableComponent(10))
+	autoBgEnt := makeCanopy(240, 205, NewYOrderableComponent(-10))
+
+	ls.collectOccluders(nil)
+
+	if !ls.collectHidingCanopiesInRadiusWithIgnore(V(200, 200), V(200, 200), 200, playerEnt) {
+		t.Fatal("expected foreground canopies to be collected")
+	}
+
+	got := make(map[teishoku.Entity]bool, len(ls.hidingCanopies))
+	for _, hc := range ls.hidingCanopies {
+		got[hc.entity] = true
+		if hc.alpha != 1.0 {
+			t.Fatalf("expected alpha=1.0 for %+v, got %v", hc.entity, hc.alpha)
+		}
+	}
+	want := []teishoku.Entity{tieAfterEnt, customFgEnt, autoFgEnt}
+	for _, ent := range want {
+		if !got[ent] {
+			t.Fatalf("expected entity %+v to be carved, got %+v", ent, ls.hidingCanopies)
+		}
+	}
+	notWant := []teishoku.Entity{tieBeforeEnt, playerEnt, customBgEnt, autoBgEnt}
+	for _, ent := range notWant {
+		if got[ent] {
+			t.Fatalf("expected entity %+v NOT to be carved, got %+v", ent, ls.hidingCanopies)
+		}
+	}
+	if len(got) != len(want) {
+		t.Fatalf("expected %d carved entities, got %d (%+v)", len(want), len(got), ls.hidingCanopies)
+	}
+
+	// Raising playerEnt's custom OrderableComponent.Index above all canopies suppresses carving.
+	ordB.Set(playerEnt, NewOrderableComponent(215))
+	if ls.collectHidingCanopiesInRadiusWithIgnore(V(200, 200), V(200, 200), 200, playerEnt) {
+		t.Fatalf("expected no canopies carved when player OrderableComponent.Index=215, got %+v", ls.hidingCanopies)
+	}
+
+	// Restore playerEnt index and verify zero allocations in the hot path.
+	ordB.Set(playerEnt, NewOrderableComponent(200))
+	if allocs := testing.AllocsPerRun(50, func() {
+		_ = ls.collectHidingCanopiesInRadiusWithIgnore(V(200, 200), V(200, 200), 200, playerEnt)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs in collectHidingCanopiesInRadiusWithIgnore, got %.1f", allocs)
+	}
+}

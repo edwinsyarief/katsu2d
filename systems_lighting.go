@@ -309,6 +309,7 @@ type LightingSystem struct {
 	occluderFilter *teishoku.Filter2[TransformComponent, LightOccluderComponent]
 	tsBuilder      *teishoku.Builder2[TransformComponent, SpriteComponent]
 	occAccess      *teishoku.Builder[LightOccluderComponent]
+	orderBuilder   *teishoku.Builder[OrderableComponent]
 	tmHandle       teishoku.ResourceHandle[TextureManager]
 	camHandle      teishoku.ResourceHandle[ActiveCamera]
 	ambientHandle  teishoku.ResourceHandle[AmbientLight]
@@ -749,6 +750,7 @@ func (s *LightingSystem) Initialize(w *teishoku.World) {
 	s.occluderFilter = teishoku.NewFilter2[TransformComponent, LightOccluderComponent](w)
 	s.tsBuilder = teishoku.NewBuilder2[TransformComponent, SpriteComponent](w)
 	s.occAccess = teishoku.NewBuilder[LightOccluderComponent](w)
+	s.orderBuilder = teishoku.NewBuilder[OrderableComponent](w)
 	s.tmHandle = teishoku.UseResource[TextureManager](w.Resources())
 	s.camHandle = teishoku.UseResource[ActiveCamera](w.Resources())
 	s.ambientHandle = teishoku.UseResource[AmbientLight](w.Resources())
@@ -3599,12 +3601,13 @@ func (s *LightingSystem) renderLightmaps(
 				s.dayShadowInds = s.dayShadowInds[:0]
 			}
 			hasCarvedShadows := hasGroundShadows || hasObjShadows
-			canopyCutoffPos := V(lightPos.X, math.Max(lightPos.Y, t.Position.Y))
+			lightAnchorY := math.Max(lightPos.Y, s.resolveEntitySortY(l.IgnoreEntity, t.Position.Y))
+			canopyCutoffPos := V(lightPos.X, lightAnchorY)
 			if l.CastShadows {
 				s.appendCachedShadowLight(lightPos, canopyCutoffPos.Y, l, intensity, falloff)
 			}
 
-			hasHidingCanopy := buildObjectLightmap && l.YSorted && s.collectHidingCanopiesInRadius(Vector(t.Position), lightPos, l.Radius)
+			hasHidingCanopy := buildObjectLightmap && l.YSorted && s.collectHidingCanopiesInRadiusWithIgnore(Vector(t.Position), lightPos, l.Radius, l.IgnoreEntity)
 			hasCanopyDrawers := buildObjectLightmap && l.YSorted && len(s.canopyMaskDrawers) > 0
 			var casterT *TransformComponent
 			var casterSP *SpriteComponent
@@ -3862,24 +3865,49 @@ func pointToRectDistance(px, py, x0, y0, x1, y1 float64) float64 {
 	return math.Hypot(dx, dy)
 }
 
+func (s *LightingSystem) resolveEntitySortY(ent teishoku.Entity, fallbackY float64) float64 {
+	if s.orderBuilder != nil && ent != (teishoku.Entity{}) {
+		if ord := s.orderBuilder.Get(ent); ord != nil {
+			if ord.AutoSortY {
+				return fallbackY + ord.YOffset
+			}
+			return ord.Index
+		}
+	}
+	return fallbackY
+}
+
+func isForegroundOfLight(occSortY, lightSortY float64, occEnt, ignoreEnt teishoku.Entity) bool {
+	return occSortY > lightSortY || (occSortY == lightSortY && ignoreEnt != (teishoku.Entity{}) && occEnt.ID > ignoreEnt.ID)
+}
+
 // collectHidingCanopies finds visible CanopyOccluder sprites standing in front of a YSorted light
-// (baseY > lightEntityPos.Y) whose sprite bounds overlap or closely border the light emitter.
+// (sortY > lightSortY) whose sprite bounds overlap or closely border the light emitter.
 // Returns true if one or more canopies should carve their silhouette from objectLightmapBuf.
 func (s *LightingSystem) collectHidingCanopies(lightEntityPos, lightPos Vector) bool {
-	return s.collectHidingCanopiesInRadius(lightEntityPos, lightPos, 0)
+	return s.collectHidingCanopiesInRadiusWithIgnore(lightEntityPos, lightPos, 0, teishoku.Entity{})
 }
 
 func (s *LightingSystem) collectHidingCanopiesInRadius(lightEntityPos, lightPos Vector, lightRadius float64) bool {
+	return s.collectHidingCanopiesInRadiusWithIgnore(lightEntityPos, lightPos, lightRadius, teishoku.Entity{})
+}
+
+func (s *LightingSystem) collectHidingCanopiesInRadiusWithIgnore(lightEntityPos, lightPos Vector, lightRadius float64, ignoreEnt teishoku.Entity) bool {
 	s.hidingCanopies = s.hidingCanopies[:0]
 	if !s.hasCanopyOccluders || s.tsBuilder == nil {
 		return false
 	}
+	lightSortY := s.resolveEntitySortY(ignoreEnt, lightEntityPos.Y)
 	if s.ySortedFullCanopyOcclusion && lightRadius > 0 {
 		maxR := lightRadius + 90.0
 		maxRSq := maxR * maxR
 		for i := range s.occludersBuf {
 			occ := &s.occludersBuf[i]
-			if !occ.canopyOccluder || occ.baseY <= lightEntityPos.Y {
+			if !occ.canopyOccluder {
+				continue
+			}
+			occSortY := s.resolveEntitySortY(occ.entity, occ.baseY)
+			if !isForegroundOfLight(occSortY, lightSortY, occ.entity, ignoreEnt) {
 				continue
 			}
 			dx := occ.cx - lightPos.X
@@ -3898,7 +3926,11 @@ func (s *LightingSystem) collectHidingCanopiesInRadius(lightEntityPos, lightPos 
 
 	for i := range s.occludersBuf {
 		occ := &s.occludersBuf[i]
-		if !occ.canopyOccluder || occ.baseY <= lightEntityPos.Y {
+		if !occ.canopyOccluder {
+			continue
+		}
+		occSortY := s.resolveEntitySortY(occ.entity, occ.baseY)
+		if !isForegroundOfLight(occSortY, lightSortY, occ.entity, ignoreEnt) {
 			continue
 		}
 		t, sp := s.tsBuilder.Get(occ.entity)
