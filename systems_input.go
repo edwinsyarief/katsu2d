@@ -5,11 +5,22 @@ import (
 	"github.com/hajimehoshi/ebiten/v2"
 )
 
+type activeChordEntry struct {
+	id       int
+	primary  InputCode
+	modCount int
+}
+
 // InputSystem polls device input states for all InputComponent entities.
 type InputSystem struct {
-	filter      *teishoku.Filter[InputComponent]
-	blockHandle teishoku.ResourceHandle[inputBlockState]
-	initialized bool
+	filter       *teishoku.Filter[InputComponent]
+	blockHandle  teishoku.ResourceHandle[inputBlockState]
+	activeChords []activeChordEntry
+	pressedFn    func(id int, code InputCode) bool
+	justPressFn  func(id int, code InputCode) bool
+	justRelFn    func(id int, code InputCode) bool
+	wheelFn      func() (float64, float64)
+	initialized  bool
 }
 
 // NewInputSystem creates a new InputSystem.
@@ -58,8 +69,38 @@ func (s *InputSystem) Update(w *teishoku.World, dt float64) {
 		return
 	}
 
-	wx, wy := ebiten.Wheel()
+	var wx, wy float64
+	if s.wheelFn != nil {
+		wx, wy = s.wheelFn()
+	} else {
+		wx, wy = ebiten.Wheel()
+	}
 
+	s.activeChords = s.activeChords[:0]
+	altMetaDown := s.isAnyAltOrMetaPressed()
+
+	// Pass 1: record the highest active modifier count per (device ID, primary)
+	// across all entities so more-specific chords preempt shorter chords and
+	// unmodified bindings within and across entities.
+	s.filter.EachChunk(func(inputs []InputComponent) {
+		for i := range inputs {
+			inp := &inputs[i]
+			for _, bindings := range inp.Bindings {
+				for j := range bindings {
+					binding := &bindings[j]
+					if len(binding.Modifiers) == 0 {
+						continue
+					}
+					if s.modifiersDown(inp.ID, binding.Modifiers) {
+						s.recordActiveChord(inp.ID, binding.Primary, len(binding.Modifiers))
+					}
+				}
+			}
+		}
+	})
+
+	// Pass 2: evaluate bindings, suppressing shadowed chords and unmodified
+	// keyboard bindings while Alt/Meta is held.
 	s.filter.EachChunk(func(inputs []InputComponent) {
 		for i := range inputs {
 			inp := &inputs[i]
@@ -81,24 +122,17 @@ func (s *InputSystem) Update(w *teishoku.World, dt float64) {
 
 				for j := range bindings {
 					binding := &bindings[j]
-					modsDown := true
-					for _, mod := range binding.Modifiers {
-						if !isPressed(inp.ID, mod) {
-							modsDown = false
-							break
-						}
+					if !s.modifiersDown(inp.ID, binding.Modifiers) || s.chordSuppressed(inp.ID, binding, altMetaDown) {
+						continue
 					}
-
-					if modsDown {
-						if isJustPressed(inp.ID, binding.Primary) {
-							isAnyJustPressed = true
-						}
-						if isPressed(inp.ID, binding.Primary) {
-							isAnyPressed = true
-						}
-						if isJustReleased(inp.ID, binding.Primary) {
-							isAnyJustReleased = true
-						}
+					if s.isCodeJustPressed(inp.ID, binding.Primary) {
+						isAnyJustPressed = true
+					}
+					if s.isCodePressed(inp.ID, binding.Primary) {
+						isAnyPressed = true
+					}
+					if s.isCodeJustReleased(inp.ID, binding.Primary) {
+						isAnyJustReleased = true
 					}
 				}
 
@@ -108,6 +142,89 @@ func (s *InputSystem) Update(w *teishoku.World, dt float64) {
 			}
 		}
 	})
+}
+
+func (s *InputSystem) modifiersDown(id int, modifiers []InputCode) bool {
+	for _, mod := range modifiers {
+		if !s.isCodePressed(id, mod) {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *InputSystem) recordActiveChord(id int, primary InputCode, modCount int) {
+	for i := range s.activeChords {
+		entry := &s.activeChords[i]
+		if entry.id == id && entry.primary == primary {
+			if modCount > entry.modCount {
+				entry.modCount = modCount
+			}
+			return
+		}
+	}
+	s.activeChords = append(s.activeChords, activeChordEntry{
+		id:       id,
+		primary:  primary,
+		modCount: modCount,
+	})
+}
+
+func (s *InputSystem) chordSuppressed(id int, binding *KeyConfig, altMetaDown bool) bool {
+	modCount := len(binding.Modifiers)
+	for i := range s.activeChords {
+		entry := &s.activeChords[i]
+		if entry.id == id && entry.primary == binding.Primary && entry.modCount > modCount {
+			return true
+		}
+	}
+	if modCount == 0 && binding.Primary.Type == InputTypeKeyboard && altMetaDown && !isAltOrMetaKey(ebiten.Key(binding.Primary.Code)) {
+		return true
+	}
+	return false
+}
+
+func (s *InputSystem) isAnyAltOrMetaPressed() bool {
+	return s.isKeyPressed(ebiten.KeyAlt) ||
+		s.isKeyPressed(ebiten.KeyAltLeft) ||
+		s.isKeyPressed(ebiten.KeyAltRight) ||
+		s.isKeyPressed(ebiten.KeyMeta) ||
+		s.isKeyPressed(ebiten.KeyMetaLeft) ||
+		s.isKeyPressed(ebiten.KeyMetaRight)
+}
+
+func (s *InputSystem) isKeyPressed(k ebiten.Key) bool {
+	return s.isCodePressed(0, InputCode{Type: InputTypeKeyboard, Code: int(k)})
+}
+
+func (s *InputSystem) isCodePressed(id int, code InputCode) bool {
+	if s.pressedFn != nil {
+		return s.pressedFn(id, code)
+	}
+	return isPressed(id, code)
+}
+
+func (s *InputSystem) isCodeJustPressed(id int, code InputCode) bool {
+	if s.justPressFn != nil {
+		return s.justPressFn(id, code)
+	}
+	return isJustPressed(id, code)
+}
+
+func (s *InputSystem) isCodeJustReleased(id int, code InputCode) bool {
+	if s.justRelFn != nil {
+		return s.justRelFn(id, code)
+	}
+	return isJustReleased(id, code)
+}
+
+func isAltOrMetaKey(k ebiten.Key) bool {
+	switch k {
+	case ebiten.KeyAlt, ebiten.KeyAltLeft, ebiten.KeyAltRight,
+		ebiten.KeyMeta, ebiten.KeyMetaLeft, ebiten.KeyMetaRight:
+		return true
+	}
+	return false
 }
 
 func ensureInputStateMaps(inp *InputComponent) {
