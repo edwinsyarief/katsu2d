@@ -308,24 +308,26 @@ type LightingSystem struct {
 	lightFilter    *teishoku.Filter2[TransformComponent, Light2DComponent]
 	occluderFilter *teishoku.Filter2[TransformComponent, LightOccluderComponent]
 	tsBuilder      *teishoku.Builder2[TransformComponent, SpriteComponent]
+	occAccess      *teishoku.Builder[LightOccluderComponent]
 	tmHandle       teishoku.ResourceHandle[TextureManager]
 	camHandle      teishoku.ResourceHandle[ActiveCamera]
 	ambientHandle  teishoku.ResourceHandle[AmbientLight]
 
-	ambientColor      color.RGBA
-	hasDaylightFactor bool
-	daylightFactor    float64
-	ambientFlashBoost float64
-	ambientFlashColor color.RGBA
-	downsample        float64
-	syncAmbient       bool
-	bloomStrength        float64
-	backlightStrength    float64
-	canopyBacklightFill  float64
-	minPointShadowFactor float64
-	maxVisibleLights     int
-	enabled           bool
-	elapsed           float64
+	ambientColor               color.RGBA
+	hasDaylightFactor          bool
+	daylightFactor             float64
+	ambientFlashBoost          float64
+	ambientFlashColor          color.RGBA
+	downsample                 float64
+	syncAmbient                bool
+	bloomStrength              float64
+	backlightStrength          float64
+	ySortedFullCanopyOcclusion bool
+	minObjectAmbient           color.RGBA
+	minPointShadowFactor       float64
+	maxVisibleLights           int
+	enabled                    bool
+	elapsed                    float64
 
 	// Offscreen GPU buffers (downsampled to lw x lh, except objectBuf at sw x sh).
 	lightmapBuf       *ebiten.Image
@@ -593,23 +595,56 @@ func (s *LightingSystem) BacklightShadeStrength() float64 {
 	return s.backlightStrength
 }
 
-// SetCanopyBacklightFill configures the fraction [0.0, 0.60] of uncarved YSorted
-// light retained inside carved canopy silhouettes on objectLightmapBuf so backlit
-// foreground canopies stay softly lit instead of clipping to pure ambient.
-// Defaults to 0.0 (unchanged full cutout).
-func (s *LightingSystem) SetCanopyBacklightFill(fill float64) {
+// SetYSortedFullCanopyOcclusion toggles full-radius foreground CanopyOccluder
+// carving for YSorted lights. Defaults to false (18px proximity fade margin).
+func (s *LightingSystem) SetYSortedFullCanopyOcclusion(enabled bool) {
 	if s == nil {
 		return
 	}
-	s.canopyBacklightFill = Clamp(fill, 0.0, 0.60)
+	s.ySortedFullCanopyOcclusion = enabled
 }
 
-// CanopyBacklightFill returns the configured canopy backlight fill fraction.
-func (s *LightingSystem) CanopyBacklightFill() float64 {
+// YSortedFullCanopyOcclusion reports whether full-radius foreground CanopyOccluder
+// carving is enabled for YSorted lights.
+func (s *LightingSystem) YSortedFullCanopyOcclusion() bool {
 	if s == nil {
-		return 0.0
+		return false
 	}
-	return s.canopyBacklightFill
+	return s.ySortedFullCanopyOcclusion
+}
+
+// SetMinObjectAmbient sets an optional per-channel minimum ambient color floor for
+// split-layer vertical objects (objectLightmapBuf and casterLightmapBuf equally).
+// Zero (default) uses the scene ambient unmodified. Has no effect when scene ambient
+// already exceeds the floor (e.g., dawn/day/sunset) and incurs zero extra GPU draws.
+func (s *LightingSystem) SetMinObjectAmbient(col color.RGBA) {
+	if s == nil {
+		return
+	}
+	s.minObjectAmbient = col
+}
+
+// MinObjectAmbient returns the configured minimum ambient color floor for
+// split-layer vertical objects.
+func (s *LightingSystem) MinObjectAmbient() color.RGBA {
+	if s == nil {
+		return color.RGBA{}
+	}
+	return s.minObjectAmbient
+}
+
+func maxAmbientRGBA(base, floor color.RGBA) color.RGBA {
+	if floor.R > base.R {
+		base.R = floor.R
+	}
+	if floor.G > base.G {
+		base.G = floor.G
+	}
+	if floor.B > base.B {
+		base.B = floor.B
+	}
+	base.A = 255
+	return base
 }
 
 // SetMinPointLightShadowFactor sets an optional minimum light multiplier [0.0..0.60]
@@ -713,6 +748,7 @@ func (s *LightingSystem) Initialize(w *teishoku.World) {
 	s.lightFilter = teishoku.NewFilter2[TransformComponent, Light2DComponent](w)
 	s.occluderFilter = teishoku.NewFilter2[TransformComponent, LightOccluderComponent](w)
 	s.tsBuilder = teishoku.NewBuilder2[TransformComponent, SpriteComponent](w)
+	s.occAccess = teishoku.NewBuilder[LightOccluderComponent](w)
 	s.tmHandle = teishoku.UseResource[TextureManager](w.Resources())
 	s.camHandle = teishoku.UseResource[ActiveCamera](w.Resources())
 	s.ambientHandle = teishoku.UseResource[AmbientLight](w.Resources())
@@ -1796,6 +1832,37 @@ func (s *LightingSystem) PointLightShadowFactor(w *teishoku.World, ignoreEntity 
 // IgnoreEntity. When receiverHeight > 0, occluders with Height > 0 and Height < receiverHeight
 // are skipped; occluders with Height == 0 remain unbounded and always occlude. Zero allocations.
 func (s *LightingSystem) PointLightShadowFactorAtHeight(w *teishoku.World, ignoreEntity teishoku.Entity, rx, ry, receiverHeight float64) float64 {
+	return s.pointLightShadowFactorAtHeight(w, ignoreEntity, rx, ry, receiverHeight, false)
+}
+
+// PointLightShadowFactorForCanopy evaluates 2.5D ground-root point/spot shadow occlusion
+// for canopy or tall foreground sprites. When YSortedFullCanopyOcclusion is active,
+// YSorted lights whose Y-sort anchor sits behind the sprite (ry > anchorY) are skipped
+// because those sprites are already 100% carved out of the light's objectLightmapBuf,
+// preventing double-darkening. Zero allocations.
+func (s *LightingSystem) PointLightShadowFactorForCanopy(w *teishoku.World, ignoreEntity teishoku.Entity, rx, ry float64) float64 {
+	return s.pointLightShadowFactorAtHeight(w, ignoreEntity, rx, ry, 0.0, true)
+}
+
+// pointLightShadowFactorForSprite evaluates 2.5D point/spot shadow occlusion for a sprite
+// entity, automatically routing CanopyOccluder sprites through PointLightShadowFactorForCanopy
+// so carved foreground tall stones/gates/props never double-darken. Zero allocations.
+func (s *LightingSystem) pointLightShadowFactorForSprite(w *teishoku.World, entity teishoku.Entity, rx, ry float64) float64 {
+	if s == nil || !s.enabled {
+		return 1.0
+	}
+	if w != nil && !s.initialized {
+		s.Initialize(w)
+	}
+	if s.occAccess != nil && entity != (teishoku.Entity{}) {
+		if occ := s.occAccess.Get(entity); occ != nil && occ.Enabled && occ.CanopyOccluder {
+			return s.PointLightShadowFactorForCanopy(w, entity, rx, ry)
+		}
+	}
+	return s.PointLightShadowFactor(w, entity, rx, ry)
+}
+
+func (s *LightingSystem) pointLightShadowFactorAtHeight(w *teishoku.World, ignoreEntity teishoku.Entity, rx, ry, receiverHeight float64, forCanopy bool) float64 {
 	if s == nil || !s.enabled {
 		return 1.0
 	}
@@ -1815,6 +1882,9 @@ func (s *LightingSystem) PointLightShadowFactorAtHeight(w *teishoku.World, ignor
 	for li := range s.frameShadowLights {
 		lt := &s.frameShadowLights[li]
 		if lt.isSpot && spotDayScale <= 0.001 {
+			continue
+		}
+		if forCanopy && s.ySortedFullCanopyOcclusion && lt.ySorted && ry > lt.anchorY {
 			continue
 		}
 		if rx < lt.aabbMinX-aabbEps || rx > lt.aabbMaxX+aabbEps || ry < lt.aabbMinY-aabbEps || ry > lt.aabbMaxY+aabbEps {
@@ -1884,11 +1954,29 @@ func (s *LightingSystem) DirectionalBacklightFactor(w *teishoku.World, ignoreEnt
 
 // DirectionalBacklightFactorForCanopy evaluates directional backlighting shade for
 // canopy sprites. YSorted lights whose Y-sort anchor sits behind the canopy
-// (ry > anchorY) are skipped whenever canopy occlusion (canopyMaskDrawers, canopy
-// occluders, or canopyBacklightFill) is active so carved foreground trees stay at
-// readable ambient and are never double-darkened. Zero allocations.
+// (ry > anchorY) are skipped whenever canopy occlusion (canopyMaskDrawers or canopy
+// occluders) is active so carved foreground trees stay at readable ambient and are
+// never double-darkened. Zero allocations.
 func (s *LightingSystem) DirectionalBacklightFactorForCanopy(w *teishoku.World, ignoreEntity teishoku.Entity, rx, ry float64) float64 {
 	return s.directionalBacklightFactor(w, ignoreEntity, rx, ry, true)
+}
+
+// directionalBacklightFactorForSprite evaluates directional backlighting for a sprite entity,
+// automatically routing CanopyOccluder sprites through DirectionalBacklightFactorForCanopy so
+// carved foreground tall stones/gates/props never double-darken below ambient.
+func (s *LightingSystem) directionalBacklightFactorForSprite(w *teishoku.World, entity teishoku.Entity, rx, ry float64) float64 {
+	if s == nil || !s.enabled || s.backlightStrength <= 0.001 {
+		return 1.0
+	}
+	if w != nil && !s.initialized {
+		s.Initialize(w)
+	}
+	if s.occAccess != nil && entity != (teishoku.Entity{}) {
+		if occ := s.occAccess.Get(entity); occ != nil && occ.Enabled && occ.CanopyOccluder {
+			return s.DirectionalBacklightFactorForCanopy(w, entity, rx, ry)
+		}
+	}
+	return s.DirectionalBacklightFactor(w, entity, rx, ry)
 }
 
 func (s *LightingSystem) directionalBacklightFactor(w *teishoku.World, ignoreEntity teishoku.Entity, rx, ry float64, forCanopy bool) float64 {
@@ -1913,7 +2001,7 @@ func (s *LightingSystem) directionalBacklightFactor(w *teishoku.World, ignoreEnt
 	const aabbEps = 1e-4
 	var zeroEnt teishoku.Entity
 	hasIgnoreArg := ignoreEntity != zeroEnt
-	skipYSortedCanopy := forCanopy && (s.canopyBacklightFill > 0.001 || len(s.canopyMaskDrawers) > 0 || s.hasCanopyOccluders)
+	skipYSortedCanopy := forCanopy && (len(s.canopyMaskDrawers) > 0 || s.hasCanopyOccluders)
 	var totalLit, visibleLit float64
 	for li := range s.frameShadowLights {
 		lt := &s.frameShadowLights[li]
@@ -3321,7 +3409,11 @@ func (s *LightingSystem) renderLightmaps(
 
 	s.lightmapBuf.Fill(ambient)
 	if buildObjectLightmap {
-		s.objectLightmapBuf.Fill(ambient)
+		objAmbient := ambient
+		if s.minObjectAmbient.R > 0 || s.minObjectAmbient.G > 0 || s.minObjectAmbient.B > 0 {
+			objAmbient = maxAmbientRGBA(ambient, s.minObjectAmbient)
+		}
+		s.objectLightmapBuf.Fill(objAmbient)
 	}
 	s.hasCasterSplit = false
 	s.casterSplitEnt = teishoku.Entity{}
@@ -3512,7 +3604,7 @@ func (s *LightingSystem) renderLightmaps(
 				s.appendCachedShadowLight(lightPos, canopyCutoffPos.Y, l, intensity, falloff)
 			}
 
-			hasHidingCanopy := buildObjectLightmap && l.YSorted && s.collectHidingCanopies(Vector(t.Position), lightPos)
+			hasHidingCanopy := buildObjectLightmap && l.YSorted && s.collectHidingCanopiesInRadius(Vector(t.Position), lightPos, l.Radius)
 			hasCanopyDrawers := buildObjectLightmap && l.YSorted && len(s.canopyMaskDrawers) > 0
 			var casterT *TransformComponent
 			var casterSP *SpriteComponent
@@ -3774,9 +3866,32 @@ func pointToRectDistance(px, py, x0, y0, x1, y1 float64) float64 {
 // (baseY > lightEntityPos.Y) whose sprite bounds overlap or closely border the light emitter.
 // Returns true if one or more canopies should carve their silhouette from objectLightmapBuf.
 func (s *LightingSystem) collectHidingCanopies(lightEntityPos, lightPos Vector) bool {
+	return s.collectHidingCanopiesInRadius(lightEntityPos, lightPos, 0)
+}
+
+func (s *LightingSystem) collectHidingCanopiesInRadius(lightEntityPos, lightPos Vector, lightRadius float64) bool {
 	s.hidingCanopies = s.hidingCanopies[:0]
 	if !s.hasCanopyOccluders || s.tsBuilder == nil {
 		return false
+	}
+	if s.ySortedFullCanopyOcclusion && lightRadius > 0 {
+		maxR := lightRadius + 90.0
+		maxRSq := maxR * maxR
+		for i := range s.occludersBuf {
+			occ := &s.occludersBuf[i]
+			if !occ.canopyOccluder || occ.baseY <= lightEntityPos.Y {
+				continue
+			}
+			dx := occ.cx - lightPos.X
+			dy := occ.cy - lightPos.Y
+			if dx*dx+dy*dy <= maxRSq {
+				s.hidingCanopies = append(s.hidingCanopies, hidingCanopyEntry{
+					entity: occ.entity,
+					alpha:  1.0,
+				})
+			}
+		}
+		return len(s.hidingCanopies) > 0
 	}
 	const fadeMargin = 18.0
 	chestPos := V(lightEntityPos.X, lightEntityPos.Y-12.0)
@@ -4068,18 +4183,6 @@ func (s *LightingSystem) compositeCustomObjectLight(
 		s.singleLightBuf.DrawTriangles(s.objShadowVerts, s.objShadowInds, whiteDot, &s.shadowDrawOpts)
 		s.lastObjShadowCarves++
 	}
-	applyCanopyFill := (hasHidingCanopy || hasCanopyDrawers) && s.canopyBacklightFill > 0.001
-	var canopyFill float32
-	if applyCanopyFill {
-		canopyFill = float32(Clamp(s.canopyBacklightFill, 0.0, 0.60))
-		s.imgOpts.GeoM.Reset()
-		s.imgOpts.GeoM.Translate(float64(clipRect.Min.X), float64(clipRect.Min.Y))
-		s.imgOpts.ColorScale.Reset()
-		s.imgOpts.ColorScale.Scale(canopyFill, canopyFill, canopyFill, canopyFill)
-		s.imgOpts.Blend = ebiten.BlendLighter
-		s.imgOpts.Filter = ebiten.FilterNearest
-		s.objectLightmapBuf.DrawImage(subLight, &s.imgOpts)
-	}
 	if hasHidingCanopy {
 		s.carveHidingCanopies(w, lm)
 	}
@@ -4089,10 +4192,6 @@ func (s *LightingSystem) compositeCustomObjectLight(
 	s.imgOpts.GeoM.Reset()
 	s.imgOpts.GeoM.Translate(float64(clipRect.Min.X), float64(clipRect.Min.Y))
 	s.imgOpts.ColorScale.Reset()
-	if applyCanopyFill {
-		rem := float32(1.0) - canopyFill
-		s.imgOpts.ColorScale.Scale(rem, rem, rem, rem)
-	}
 	s.imgOpts.Blend = ebiten.BlendLighter
 	s.imgOpts.Filter = ebiten.FilterNearest
 	// FIRST accumulate subLight uncarved by IgnoreEntity so foreground objects show zero X-ray cutout.
@@ -4104,9 +4203,6 @@ func (s *LightingSystem) compositeCustomObjectLight(
 		}
 	}
 	if s.hasCasterSplit && s.casterLightmapBuf != nil {
-		if applyCanopyFill {
-			s.imgOpts.ColorScale.Reset()
-		}
 		s.casterLightmapBuf.DrawImage(subLight, &s.imgOpts)
 	}
 }

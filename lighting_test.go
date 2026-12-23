@@ -3265,19 +3265,6 @@ func TestDirectionalBacklightFactorAndZeroAllocs(t *testing.T) {
 		t.Fatalf("expected non-ignored entity inside spotlight cone to be backlit (< 0.90), got %.4f", f)
 	}
 
-	// 7. CanopyBacklightFill defaults & clamping.
-	if got := lss.CanopyBacklightFill(); got != 0.0 {
-		t.Fatalf("expected default CanopyBacklightFill == 0.0, got %.4f", got)
-	}
-	lss.SetCanopyBacklightFill(-0.2)
-	if got := lss.CanopyBacklightFill(); got != 0.0 {
-		t.Fatalf("expected negative CanopyBacklightFill clamped to 0.0, got %.4f", got)
-	}
-	lss.SetCanopyBacklightFill(0.9)
-	if got := lss.CanopyBacklightFill(); math.Abs(got-0.60) > 1e-9 {
-		t.Fatalf("expected excessive CanopyBacklightFill clamped to 0.60, got %.4f", got)
-	}
-
 	// 8. Distance-scaled smooth monotonic spotlight walk-around curve at orbitDist=60 (spanY=56).
 	dys := []float64{0, 14, 28, 42, 56}
 	factors := make([]float64, len(dys))
@@ -3314,7 +3301,7 @@ func TestDirectionalBacklightFactorAndZeroAllocs(t *testing.T) {
 		t.Fatalf("expected spotlight dy=+56 to be 1.0, got %.6f", factors[len(factors)-1])
 	}
 
-	// 9. DirectionalBacklightFactorForCanopy skips YSorted lights strictly when ry > anchorY and canopyBacklightFill > 0.
+	// 9. DirectionalBacklightFactorForCanopy skips YSorted lights strictly when ry > anchorY and a CanopyMaskDrawer is registered.
 	wcan, lscan := setupWorld(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255})
 	lscan.SetBacklightShadeStrength(0.38)
 	teishoku.NewBuilder2[TransformComponent, Light2DComponent](wcan).NewEntityWith(
@@ -3331,13 +3318,23 @@ func TestDirectionalBacklightFactorAndZeroAllocs(t *testing.T) {
 			WithLightYSorted(true),
 		),
 	)
-	// With canopyBacklightFill == 0.0, canopy query matches regular query.
+	// Without canopy mask drawers or canopy occluders, canopy query matches regular query.
 	regularAtBack := lscan.DirectionalBacklightFactor(wcan, teishoku.Entity{}, 200, 260)
 	if canopyAtBack := lscan.DirectionalBacklightFactorForCanopy(wcan, teishoku.Entity{}, 200, 260); math.Abs(canopyAtBack-regularAtBack) > 1e-9 {
-		t.Fatalf("expected canopy factor to match regular when fill=0: canopy=%.6f regular=%.6f", canopyAtBack, regularAtBack)
+		t.Fatalf("expected canopy factor to match regular when no canopy occlusion is active: canopy=%.6f regular=%.6f", canopyAtBack, regularAtBack)
 	}
-	// With canopyBacklightFill > 0.0, sole YSorted light with ry > anchorY (260 > 200 and 202 > 200) is skipped -> 1.0.
-	lscan.SetCanopyBacklightFill(0.35)
+	// With a registered CanopyMaskDrawer, sole YSorted light with ry > anchorY (260 > 200 and 202 > 200) is skipped -> 1.0.
+	lscan.AddCanopyMaskDrawer(func(
+		_ *teishoku.World,
+		_ *ebiten.Image,
+		_ ebiten.GeoM,
+		_ *TextureManager,
+		_ Vector,
+		_ float64,
+		_ Rectangle,
+	) bool {
+		return true
+	})
 	if canopyAtBack := lscan.DirectionalBacklightFactorForCanopy(wcan, teishoku.Entity{}, 200, 260); canopyAtBack != 1.0 {
 		t.Fatalf("expected YSorted light behind canopy (ry=260 > anchorY=200) to be skipped -> 1.0, got %.4f", canopyAtBack)
 	}
@@ -3368,7 +3365,17 @@ func TestDirectionalBacklightFactorAndZeroAllocs(t *testing.T) {
 	// 10. anchorY handoff for Offset.Y = -15 (t.Position.Y=200, lightPos.Y=185, anchorY=200).
 	wanc, lsanc := setupWorld(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255})
 	lsanc.SetBacklightShadeStrength(0.50)
-	lsanc.SetCanopyBacklightFill(0.46)
+	lsanc.AddCanopyMaskDrawer(func(
+		_ *teishoku.World,
+		_ *ebiten.Image,
+		_ ebiten.GeoM,
+		_ *TextureManager,
+		_ Vector,
+		_ float64,
+		_ Rectangle,
+	) bool {
+		return true
+	})
 	teishoku.NewBuilder2[TransformComponent, Light2DComponent](wanc).NewEntityWith(
 		TransformComponent{Position: Point{X: 200, Y: 200}, Scale: Point{X: 1, Y: 1}},
 		NewSpotLight2D(
@@ -3475,10 +3482,10 @@ func TestDirectionalBacklightFactorAndZeroAllocs(t *testing.T) {
 		t.Fatalf("expected farther spotlight (dist=200: %.4f) to shade more at dyAnchor=+35 than close spotlight (dist=40: %.4f)", fFar, fNear)
 	}
 
-	// 14. With canopyBacklightFill == 0.0 and a registered CanopyMaskDrawer (true 100%
-	// Y-sorted canopy occlusion), YSorted lights behind the canopy (ry > anchorY) are
-	// still skipped (1.0, no double-darkening below Night Ambient), while behind/level
-	// canopies (ry <= anchorY) still smoothly shade and brighten (~0.50 -> 1.00) with 0 allocs.
+	// 14. With a registered CanopyMaskDrawer (true 100% Y-sorted canopy occlusion),
+	// YSorted lights behind the canopy (ry > anchorY) are skipped (1.0, no double-darkening
+	// below Night Ambient), while behind/level canopies (ry <= anchorY) still smoothly shade
+	// and brighten (~0.50 -> 1.00) with 0 allocs.
 	wmask, lsmask := setupWorld(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255})
 	lsmask.SetBacklightShadeStrength(0.50)
 	lsmask.AddCanopyMaskDrawer(func(
@@ -3507,7 +3514,7 @@ func TestDirectionalBacklightFactorAndZeroAllocs(t *testing.T) {
 		),
 	)
 	if f201 := lsmask.DirectionalBacklightFactorForCanopy(wmask, teishoku.Entity{}, 320, 201); f201 != 1.0 {
-		t.Fatalf("expected canopyMaskDrawer with fill=0 to skip YSorted light at ry=201 (> anchorY=200) -> 1.0, got %.4f", f201)
+		t.Fatalf("expected canopyMaskDrawer to skip YSorted light at ry=201 (> anchorY=200) -> 1.0, got %.4f", f201)
 	}
 	m200 := lsmask.DirectionalBacklightFactorForCanopy(wmask, teishoku.Entity{}, 320, 200)
 	m170 := lsmask.DirectionalBacklightFactorForCanopy(wmask, teishoku.Entity{}, 320, 170)
@@ -3741,7 +3748,17 @@ func BenchmarkLightingQueriesCrowdedScene(b *testing.B) {
 	defer ls.Dispose()
 	ls.SetMinPointLightShadowFactor(0.32)
 	ls.SetBacklightShadeStrength(0.50)
-	ls.SetCanopyBacklightFill(0.46)
+	ls.AddCanopyMaskDrawer(func(
+		_ *teishoku.World,
+		_ *ebiten.Image,
+		_ ebiten.GeoM,
+		_ *TextureManager,
+		_ Vector,
+		_ float64,
+		_ Rectangle,
+	) bool {
+		return false
+	})
 
 	type probe struct{ x, y float64 }
 	probes := make([]probe, 200)
@@ -3772,5 +3789,175 @@ func BenchmarkLightingQueriesCrowdedScene(b *testing.B) {
 	}
 	if sink < 0 {
 		b.Fatalf("unexpected negative sink: %v", sink)
+	}
+}
+
+func TestYSortedFullCanopyAndMinObjectAmbient(t *testing.T) {
+	w := teishoku.NewWorld(32)
+	tm := NewTextureManager()
+	texID := tm.Add(ebiten.NewImage(80, 100))
+	teishoku.AddResource(w.Resources(), tm)
+	teishoku.AddResource(w.Resources(), &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		Position:   V(200, 200),
+		ViewBounds: NewRectangle(0, 0, 480, 320),
+	})
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 16, G: 20, B: 32, A: 255}
+	amb.DaylightFactor = 0.0
+
+	ls := NewLightingSystem()
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	if ls.YSortedFullCanopyOcclusion() {
+		t.Fatal("expected ySortedFullCanopyOcclusion default false")
+	}
+	if got := ls.MinObjectAmbient(); got != (color.RGBA{}) {
+		t.Fatalf("expected minObjectAmbient default zero, got %+v", got)
+	}
+
+	occBuilder := teishoku.NewBuilder3[TransformComponent, SpriteComponent, LightOccluderComponent](w)
+
+	// Foreground CanopyOccluder 100px away (baseY=230 > lightEntityPos.Y=200).
+	fgT := NewTransformComponent()
+	fgT.Position = Point{X: 300, Y: 230}
+	fgT.Offset = Point{X: 40, Y: 96}
+	fgEnt := occBuilder.NewEntityWith(
+		fgT,
+		NewSpriteComponent(texID, 80, 100),
+		NewCircleOccluder(12.0, WithOccluderCanopy(true)),
+	)
+
+	// Background CanopyOccluder (baseY=200 <= lightEntityPos.Y=200 -> must NEVER be collected).
+	bgT := NewTransformComponent()
+	bgT.Position = Point{X: 200, Y: 200}
+	bgT.Offset = Point{X: 40, Y: 96}
+	occBuilder.NewEntityWith(
+		bgT,
+		NewSpriteComponent(texID, 80, 100),
+		NewCircleOccluder(12.0, WithOccluderCanopy(true)),
+	)
+
+	// Foreground non-canopy occluder 50px away (CanopyOccluder=false -> must NEVER be collected).
+	rockT := NewTransformComponent()
+	rockT.Position = Point{X: 250, Y: 230}
+	rockT.Offset = Point{X: 20, Y: 28}
+	rockEnt := occBuilder.NewEntityWith(
+		rockT,
+		NewSpriteComponent(texID, 40, 32),
+		NewCircleOccluder(10.0),
+	)
+
+	// YSorted light positioned at (200, 200).
+	teishoku.NewBuilder2[TransformComponent, Light2DComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 200}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(260, color.RGBA{R: 220, G: 232, B: 255, A: 255}, WithLightCastShadows(true), WithLightIntensity(1.35), WithLightYSorted(true)),
+	)
+
+	ls.collectOccluders(nil)
+
+	// 1. Default mode (false) preserves 18px proximity fade margin (100px away is NOT collected).
+	if ls.collectHidingCanopiesInRadius(V(200, 200), V(200, 200), 200) {
+		t.Fatalf("expected default mode not to collect canopy 100px away, got %+v", ls.hidingCanopies)
+	}
+
+	// 2. Full-radius mode collects foreground CanopyOccluder 100px away at alpha 1.0,
+	//    skips background sprites (baseY <= player.Y), and skips non-canopy occluders.
+	ls.SetYSortedFullCanopyOcclusion(true)
+	if !ls.YSortedFullCanopyOcclusion() {
+		t.Fatal("expected YSortedFullCanopyOcclusion() to return true")
+	}
+	if !ls.collectHidingCanopiesInRadius(V(200, 200), V(200, 200), 200) {
+		t.Fatal("expected foreground canopy 100px away to be collected in full-radius mode")
+	}
+	if len(ls.hidingCanopies) != 1 || ls.hidingCanopies[0].entity != fgEnt || ls.hidingCanopies[0].alpha != 1.0 {
+		t.Fatalf("expected only fgEnt with alpha=1.0, got %+v", ls.hidingCanopies)
+	}
+	if ls.collectHidingCanopies(V(200, 200), V(200, 200)) {
+		t.Fatalf("expected collectHidingCanopies (radius 0) to keep 18px proximity behavior, got %+v", ls.hidingCanopies)
+	}
+
+	// 3. directionalBacklightFactorForSprite routes CanopyOccluder entities through
+	//    DirectionalBacklightFactorForCanopy (1.0 when ry > anchorY) while non-canopy
+	//    sprites still receive normal backlighting (< 1.0), with 0 allocs.
+	ls.SetBacklightShadeStrength(0.38)
+	fgFactor := ls.directionalBacklightFactorForSprite(w, fgEnt, 200, 230)
+	rockFactor := ls.directionalBacklightFactorForSprite(w, rockEnt, 200, 230)
+	if fgFactor != 1.0 {
+		t.Fatalf("expected CanopyOccluder sprite at ry > anchorY to return 1.0, got %.6f", fgFactor)
+	}
+	if rockFactor >= 1.0 {
+		t.Fatalf("expected non-canopy sprite at ry > anchorY to be backlit (< 1.0), got %.6f", rockFactor)
+	}
+	if a := testing.AllocsPerRun(50, func() {
+		_ = ls.directionalBacklightFactorForSprite(w, fgEnt, 200, 230)
+		_ = ls.directionalBacklightFactorForSprite(w, rockEnt, 200, 230)
+	}); a != 0 {
+		t.Fatalf("expected 0 allocs in directionalBacklightFactorForSprite, got %.1f", a)
+	}
+
+	// 3b. pointLightShadowFactorForSprite skips a carved YSorted flashlight for a foreground
+	//     CanopyOccluder (ry > anchorY) even when a separate arch occluder sits right in front
+	//     of it, while front-lit CanopyOccluders (ry <= anchorY), non-canopy sprites, and default
+	//     ySortedFullCanopyOcclusion==false mode still get shadowed normally, with 0 allocs.
+	fgArchT := NewTransformComponent()
+	fgArchT.Position = Point{X: 200, Y: 215}
+	occBuilder.NewEntityWith(
+		fgArchT,
+		NewSpriteComponent(texID, 40, 32),
+		NewCircleOccluder(10.0, WithOccluderOpacity(1.0), WithOccluderSelfShadowPadding(0.0)),
+	)
+	bgArchT := NewTransformComponent()
+	bgArchT.Position = Point{X: 200, Y: 185}
+	occBuilder.NewEntityWith(
+		bgArchT,
+		NewSpriteComponent(texID, 40, 32),
+		NewCircleOccluder(10.0, WithOccluderOpacity(1.0), WithOccluderSelfShadowPadding(0.0)),
+	)
+	ls.SetMinPointLightShadowFactor(0.32)
+	ls.collectOccluders(nil)
+	ls.Update(w, 1.0/60.0)
+
+	if got := ls.pointLightShadowFactorForSprite(w, fgEnt, 200, 230); got != 1.0 {
+		t.Fatalf("expected carved foreground CanopyOccluder (ry > anchorY) shadow factor 1.0, got %.6f", got)
+	}
+	if got := ls.pointLightShadowFactorForSprite(w, fgEnt, 200, 170); got >= 0.50 {
+		t.Fatalf("expected front-lit CanopyOccluder (ry <= anchorY) behind occluder to be shadowed (< 0.50), got %.6f", got)
+	}
+	if got := ls.pointLightShadowFactorForSprite(w, rockEnt, 200, 230); got >= 0.50 {
+		t.Fatalf("expected non-canopy sprite behind occluder to be shadowed (< 0.50), got %.6f", got)
+	}
+	ls.SetYSortedFullCanopyOcclusion(false)
+	if got := ls.pointLightShadowFactorForSprite(w, fgEnt, 200, 230); got >= 0.50 {
+		t.Fatalf("expected default ySortedFullCanopyOcclusion=false to still shadow foreground CanopyOccluder (< 0.50), got %.6f", got)
+	}
+	ls.SetYSortedFullCanopyOcclusion(true)
+	if a := testing.AllocsPerRun(50, func() {
+		_ = ls.pointLightShadowFactorForSprite(w, fgEnt, 200, 230)
+		_ = ls.pointLightShadowFactorForSprite(w, rockEnt, 200, 230)
+	}); a != 0 {
+		t.Fatalf("expected 0 allocs in pointLightShadowFactorForSprite, got %.1f", a)
+	}
+
+	// 4. SetMinObjectAmbient lifts dark night ambient per channel while leaving bright
+	//    daytime ambient untouched, and zero floor preserves midnight unmodified.
+	midnight := color.RGBA{R: 22, G: 28, B: 46, A: 255}
+	daytime := color.RGBA{R: 238, G: 242, B: 236, A: 255}
+	floor := color.RGBA{R: 36, G: 44, B: 62, A: 255}
+	if got := maxAmbientRGBA(midnight, ls.MinObjectAmbient()); got != midnight {
+		t.Fatalf("expected zero floor to leave midnight %+v untouched, got %+v", midnight, got)
+	}
+	ls.SetMinObjectAmbient(floor)
+	if got := ls.MinObjectAmbient(); got != floor {
+		t.Fatalf("expected MinObjectAmbient() == %+v, got %+v", floor, got)
+	}
+	if got := maxAmbientRGBA(midnight, ls.MinObjectAmbient()); got != floor {
+		t.Fatalf("expected midnight lifted to floor %+v, got %+v", floor, got)
+	}
+	if got := maxAmbientRGBA(daytime, ls.MinObjectAmbient()); got != daytime {
+		t.Fatalf("expected daytime %+v untouched by floor %+v, got %+v", daytime, floor, got)
 	}
 }
