@@ -3117,3 +3117,660 @@ func TestSpotlightCasterSplitNoForegroundXRayBleed(t *testing.T) {
 		t.Fatalf("ebiten.RunGame: %v", err)
 	}
 }
+
+func TestDirectionalBacklightFactorAndZeroAllocs(t *testing.T) {
+	setupWorld := func(daylight float64, ambCol color.RGBA) (*teishoku.World, *LightingSystem) {
+		w := teishoku.NewWorld(32)
+		teishoku.AddResource(w.Resources(), &ActiveCamera{
+			HasCamera:  true,
+			Zoom:       1.0,
+			ViewBounds: NewRectangle(0, 0, 480, 320),
+		})
+		amb := EnsureAmbientLight(w)
+		amb.Active = true
+		amb.Color = ambCol
+		amb.DaylightFactor = daylight
+
+		ls := NewLightingSystem()
+		ls.Initialize(w)
+		return w, ls
+	}
+
+	// 1. Default backlightStrength == 0.0 returns 1.0 everywhere.
+	w, ls := setupWorld(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255})
+	if got := ls.BacklightShadeStrength(); got != 0.0 {
+		t.Fatalf("expected default BacklightShadeStrength == 0.0, got %.4f", got)
+	}
+	teishoku.NewBuilder2[TransformComponent, Light2DComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 200}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(200, color.RGBA{R: 255, G: 220, B: 170, A: 255}, WithLightCastShadows(true), WithLightIntensity(1.2)),
+	)
+	if f := ls.DirectionalBacklightFactor(w, teishoku.Entity{}, 200, 260); f != 1.0 {
+		t.Fatalf("expected disabled DirectionalBacklightFactor == 1.0 behind light, got %.4f", f)
+	}
+
+	// Verify setter clamping.
+	ls.SetBacklightShadeStrength(-0.5)
+	if got := ls.BacklightShadeStrength(); got != 0.0 {
+		t.Fatalf("expected negative strength clamped to 0.0, got %.4f", got)
+	}
+	ls.SetBacklightShadeStrength(1.2)
+	if got := ls.BacklightShadeStrength(); math.Abs(got-0.65) > 1e-9 {
+		t.Fatalf("expected excessive strength clamped to 0.65, got %.4f", got)
+	}
+
+	// 2. With 0.38 strength at Night: Front (S/SE/SW) & Side (E/W) stay 1.0; Back (N/NW/NE) darken symmetrically.
+	ls.SetBacklightShadeStrength(0.38)
+	frontAndSide := []struct {
+		name string
+		x, y float64
+	}{
+		{"S (light below receiver)", 200, 140},
+		{"SE (light below-right)", 158, 158},
+		{"SW (light below-left)", 242, 158},
+		{"E (light right)", 140, 200},
+		{"W (light left)", 260, 200},
+	}
+	for _, tc := range frontAndSide {
+		if f := ls.DirectionalBacklightFactor(w, teishoku.Entity{}, tc.x, tc.y); math.Abs(f-1.0) > 1e-6 {
+			t.Fatalf("%s expected 1.0, got %.6f", tc.name, f)
+		}
+	}
+
+	backN := ls.DirectionalBacklightFactor(w, teishoku.Entity{}, 200, 260)
+	backNW := ls.DirectionalBacklightFactor(w, teishoku.Entity{}, 242, 242)
+	backNE := ls.DirectionalBacklightFactor(w, teishoku.Entity{}, 158, 242)
+	if backN < 0.62 || backN > 0.78 {
+		t.Fatalf("back N expected in [0.62, 0.78], got %.4f", backN)
+	}
+	if backNW < 0.62 || backNW > 0.78 {
+		t.Fatalf("back NW expected in [0.62, 0.78], got %.4f", backNW)
+	}
+	if backNE < 0.62 || backNE > 0.78 {
+		t.Fatalf("back NE expected in [0.62, 0.78], got %.4f", backNE)
+	}
+	if math.Abs(backNW-backNE) >= 1e-6 {
+		t.Fatalf("expected symmetric NW/NE backlight factors, got NW=%.8f NE=%.8f", backNW, backNE)
+	}
+
+	// 3. Zero heap allocations after warmup.
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = ls.DirectionalBacklightFactor(w, teishoku.Entity{}, 200, 260)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs in DirectionalBacklightFactor, got %.1f", allocs)
+	}
+
+	// 4. Time-of-day scaling: middayBack > dawnBack > nightBack.
+	evalAt := func(daylight float64, ambCol color.RGBA, flashBoost float64) float64 {
+		wt, lst := setupWorld(daylight, ambCol)
+		amb := EnsureAmbientLight(wt)
+		amb.FlashBoost = flashBoost
+		lst.SetBacklightShadeStrength(0.38)
+		teishoku.NewBuilder2[TransformComponent, Light2DComponent](wt).NewEntityWith(
+			TransformComponent{Position: Point{X: 200, Y: 200}, Scale: Point{X: 1, Y: 1}},
+			NewPointLight2D(200, color.RGBA{R: 255, G: 220, B: 170, A: 255}, WithLightCastShadows(true), WithLightIntensity(1.2)),
+		)
+		return lst.DirectionalBacklightFactor(wt, teishoku.Entity{}, 200, 260)
+	}
+	nightBack := evalAt(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255}, 0.0)
+	dawnBack := evalAt(0.35, color.RGBA{R: 110, G: 95, B: 105, A: 255}, 0.0)
+	middayBack := evalAt(1.0, color.RGBA{R: 225, G: 225, B: 230, A: 255}, 0.0)
+	if !(middayBack > dawnBack && dawnBack > nightBack) {
+		t.Fatalf("expected middayBack > dawnBack > nightBack, got midday=%.4f dawn=%.4f night=%.4f", middayBack, dawnBack, nightBack)
+	}
+	// Lightning flash at Night preserves backlit contrast.
+	nightFlashBack := evalAt(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255}, 1.0)
+	if nightFlashBack < 0.62 || nightFlashBack > 0.78 {
+		t.Fatalf("expected night lightning flash backlight in [0.62, 0.78], got %.4f", nightFlashBack)
+	}
+
+	// 5. Multi-light fill: back light + front fill light is brighter than back light alone.
+	teishoku.NewBuilder2[TransformComponent, Light2DComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 320}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(200, color.RGBA{R: 255, G: 220, B: 170, A: 255}, WithLightCastShadows(true), WithLightIntensity(1.2)),
+	)
+	ls.lightFrameValid = false
+	backPlusFill := ls.DirectionalBacklightFactor(w, teishoku.Entity{}, 200, 260)
+	if backPlusFill <= backN {
+		t.Fatalf("expected front fill light to brighten backlit factor: backPlusFill=%.4f backOnly=%.4f", backPlusFill, backN)
+	}
+
+	// 6. IgnoreEntity on spotlight skips backlighting the light owner.
+	ws, lss := setupWorld(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255})
+	lss.SetBacklightShadeStrength(0.38)
+	ownerEnt := teishoku.NewBuilder[TransformComponent](ws).NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 260}, Scale: Point{X: 1, Y: 1}},
+	)
+	otherEnt := teishoku.NewBuilder[TransformComponent](ws).NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 260}, Scale: Point{X: 1, Y: 1}},
+	)
+	teishoku.NewBuilder2[TransformComponent, Light2DComponent](ws).NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 200}, Scale: Point{X: 1, Y: 1}},
+		NewSpotLight2D(
+			220,
+			0.75,
+			color.RGBA{R: 255, G: 250, B: 230, A: 255},
+			WithLightDirection(math.Pi*0.5), // shining South (+Y) toward (200, 260)
+			WithLightSoftEdge(0.35),
+			WithLightCastShadows(true),
+			WithLightIntensity(1.4),
+			WithLightIgnoreEntity(ownerEnt),
+		),
+	)
+	if f := lss.DirectionalBacklightFactor(ws, ownerEnt, 200, 260); f != 1.0 {
+		t.Fatalf("expected spotlight IgnoreEntity owner to skip backlighting (1.0), got %.4f", f)
+	}
+	if f := lss.DirectionalBacklightFactor(ws, otherEnt, 200, 260); f >= 0.90 {
+		t.Fatalf("expected non-ignored entity inside spotlight cone to be backlit (< 0.90), got %.4f", f)
+	}
+
+	// 7. CanopyBacklightFill defaults & clamping.
+	if got := lss.CanopyBacklightFill(); got != 0.0 {
+		t.Fatalf("expected default CanopyBacklightFill == 0.0, got %.4f", got)
+	}
+	lss.SetCanopyBacklightFill(-0.2)
+	if got := lss.CanopyBacklightFill(); got != 0.0 {
+		t.Fatalf("expected negative CanopyBacklightFill clamped to 0.0, got %.4f", got)
+	}
+	lss.SetCanopyBacklightFill(0.9)
+	if got := lss.CanopyBacklightFill(); math.Abs(got-0.60) > 1e-9 {
+		t.Fatalf("expected excessive CanopyBacklightFill clamped to 0.60, got %.4f", got)
+	}
+
+	// 8. Distance-scaled smooth monotonic spotlight walk-around curve at orbitDist=60 (spanY=56).
+	dys := []float64{0, 14, 28, 42, 56}
+	factors := make([]float64, len(dys))
+	const orbitDist = 60.0
+	evalOrbitSpot := func(dy float64) float64 {
+		wc, lsc := setupWorld(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255})
+		lsc.SetBacklightShadeStrength(0.38)
+		dx := math.Sqrt(orbitDist*orbitDist - dy*dy)
+		lx, ly := 200.0+dx, 200.0+dy
+		teishoku.NewBuilder2[TransformComponent, Light2DComponent](wc).NewEntityWith(
+			TransformComponent{Position: Point{X: lx, Y: ly}, Scale: Point{X: 1, Y: 1}},
+			NewSpotLight2D(
+				220,
+				0.75,
+				color.RGBA{R: 255, G: 250, B: 230, A: 255},
+				WithLightDirection(math.Atan2(-dy, -dx)), // aimed directly at (200, 200)
+				WithLightSoftEdge(0.35),
+				WithLightCastShadows(true),
+				WithLightIntensity(1.4),
+			),
+		)
+		return lsc.DirectionalBacklightFactor(wc, teishoku.Entity{}, 200, 200)
+	}
+	for i, dy := range dys {
+		factors[i] = evalOrbitSpot(dy)
+		if i > 0 && factors[i] <= factors[i-1] {
+			t.Fatalf("expected monotonic spotlight ramp: dy=%.0f (%.4f) <= dy=%.0f (%.4f)", dy, factors[i], dys[i-1], factors[i-1])
+		}
+	}
+	if backNeg := evalOrbitSpot(-20); math.Abs(backNeg-factors[0]) > 1e-6 {
+		t.Fatalf("expected behind-light dy=-20 (%.6f) to match dy=0 (%.6f)", backNeg, factors[0])
+	}
+	if math.Abs(factors[len(factors)-1]-1.0) > 1e-6 {
+		t.Fatalf("expected spotlight dy=+56 to be 1.0, got %.6f", factors[len(factors)-1])
+	}
+
+	// 9. DirectionalBacklightFactorForCanopy skips YSorted lights strictly when ry > anchorY and canopyBacklightFill > 0.
+	wcan, lscan := setupWorld(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255})
+	lscan.SetBacklightShadeStrength(0.38)
+	teishoku.NewBuilder2[TransformComponent, Light2DComponent](wcan).NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 200}, Scale: Point{X: 1, Y: 1}},
+		NewSpotLight2D(
+			220,
+			0.75,
+			color.RGBA{R: 255, G: 250, B: 230, A: 255},
+			WithLightOffset(V(0, -4)), // lightPos.Y=196, anchorY=200 so ry=200 has dist=4 inside cone
+			WithLightDirection(math.Pi*0.5),
+			WithLightSoftEdge(0.35),
+			WithLightCastShadows(true),
+			WithLightIntensity(1.4),
+			WithLightYSorted(true),
+		),
+	)
+	// With canopyBacklightFill == 0.0, canopy query matches regular query.
+	regularAtBack := lscan.DirectionalBacklightFactor(wcan, teishoku.Entity{}, 200, 260)
+	if canopyAtBack := lscan.DirectionalBacklightFactorForCanopy(wcan, teishoku.Entity{}, 200, 260); math.Abs(canopyAtBack-regularAtBack) > 1e-9 {
+		t.Fatalf("expected canopy factor to match regular when fill=0: canopy=%.6f regular=%.6f", canopyAtBack, regularAtBack)
+	}
+	// With canopyBacklightFill > 0.0, sole YSorted light with ry > anchorY (260 > 200 and 202 > 200) is skipped -> 1.0.
+	lscan.SetCanopyBacklightFill(0.35)
+	if canopyAtBack := lscan.DirectionalBacklightFactorForCanopy(wcan, teishoku.Entity{}, 200, 260); canopyAtBack != 1.0 {
+		t.Fatalf("expected YSorted light behind canopy (ry=260 > anchorY=200) to be skipped -> 1.0, got %.4f", canopyAtBack)
+	}
+	if canopyJustFront := lscan.DirectionalBacklightFactorForCanopy(wcan, teishoku.Entity{}, 200, 202); canopyJustFront != 1.0 {
+		t.Fatalf("expected YSorted light with ry=202 > anchorY=200 to be skipped -> 1.0, got %.4f", canopyJustFront)
+	}
+	// When ry == anchorY (200), YSorted light is NOT skipped so handoff stays shaded.
+	if canopyAtAnchor := lscan.DirectionalBacklightFactorForCanopy(wcan, teishoku.Entity{}, 200, 200); canopyAtAnchor >= 0.90 {
+		t.Fatalf("expected YSorted light at ry==anchorY (200) to still shade canopy, got %.4f", canopyAtAnchor)
+	}
+	// A non-YSorted light behind the canopy still darkens even when the YSorted light is skipped.
+	teishoku.NewBuilder2[TransformComponent, Light2DComponent](wcan).NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 190}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(220, color.RGBA{R: 220, G: 230, B: 255, A: 255}, WithLightCastShadows(true), WithLightIntensity(1.2)),
+	)
+	lscan.lightFrameValid = false
+	if canopyMixed := lscan.DirectionalBacklightFactorForCanopy(wcan, teishoku.Entity{}, 200, 260); canopyMixed >= 0.90 {
+		t.Fatalf("expected non-YSorted light behind canopy to still darken (< 0.90), got %.4f", canopyMixed)
+	}
+	// Zero allocs for DirectionalBacklightFactorForCanopy as well.
+	canopyAllocs := testing.AllocsPerRun(50, func() {
+		_ = lscan.DirectionalBacklightFactorForCanopy(wcan, teishoku.Entity{}, 200, 260)
+	})
+	if canopyAllocs != 0 {
+		t.Fatalf("expected 0 allocs in DirectionalBacklightFactorForCanopy, got %.1f", canopyAllocs)
+	}
+
+	// 10. anchorY handoff for Offset.Y = -15 (t.Position.Y=200, lightPos.Y=185, anchorY=200).
+	wanc, lsanc := setupWorld(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255})
+	lsanc.SetBacklightShadeStrength(0.50)
+	lsanc.SetCanopyBacklightFill(0.46)
+	teishoku.NewBuilder2[TransformComponent, Light2DComponent](wanc).NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 200}, Scale: Point{X: 1, Y: 1}},
+		NewSpotLight2D(
+			320,
+			2.4,
+			color.RGBA{R: 255, G: 250, B: 230, A: 255},
+			WithLightOffset(V(0, -15)),
+			WithLightDirection(-0.25),
+			WithLightSoftEdge(0.20),
+			WithLightCastShadows(true),
+			WithLightIntensity(1.6),
+			WithLightYSorted(true),
+		),
+	)
+	if f201 := lsanc.DirectionalBacklightFactorForCanopy(wanc, teishoku.Entity{}, 320, 201); f201 != 1.0 {
+		t.Fatalf("expected canopy ry=201 (> anchorY=200) to be skipped -> 1.0, got %.4f", f201)
+	}
+	f199 := lsanc.DirectionalBacklightFactorForCanopy(wanc, teishoku.Entity{}, 320, 199)
+	f170 := lsanc.DirectionalBacklightFactorForCanopy(wanc, teishoku.Entity{}, 320, 170)
+	f140 := lsanc.DirectionalBacklightFactorForCanopy(wanc, teishoku.Entity{}, 320, 140)
+	f100 := lsanc.DirectionalBacklightFactorForCanopy(wanc, teishoku.Entity{}, 320, 100)
+	if f199 < 0.45 || f199 > 0.65 {
+		t.Fatalf("expected smooth backlit handoff at ry=199 in [0.45, 0.65], got %.4f", f199)
+	}
+	if !(f199 < f170 && f170 < f140 && f140 < f100) {
+		t.Fatalf("expected brightening ry 199->170->140->100, got %.4f %.4f %.4f %.4f", f199, f170, f140, f100)
+	}
+	if math.Abs(f100-1.0) > 1e-6 {
+		t.Fatalf("expected ry=100 (dyAnchor=+100 > spanY) to reach 1.0, got %.6f", f100)
+	}
+
+	// 11. Padded spotlight cone prevents pop just outside cosOuter (halfCone + 0.12 rad).
+	wpad, lspad := setupWorld(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255})
+	lspad.SetBacklightShadeStrength(0.50)
+	const padCone = 0.75
+	const padHalf = padCone * 0.5
+	teishoku.NewBuilder2[TransformComponent, Light2DComponent](wpad).NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 200}, Scale: Point{X: 1, Y: 1}},
+		NewSpotLight2D(
+			220,
+			padCone,
+			color.RGBA{R: 255, G: 250, B: 230, A: 255},
+			WithLightDirection(math.Pi*0.5),
+			WithLightSoftEdge(0.35),
+			WithLightCastShadows(true),
+			WithLightIntensity(1.4),
+		),
+	)
+	offAng := math.Pi*0.5 + (padHalf + 0.12)
+	rxPad := 200.0 + 60.0*math.Cos(offAng)
+	ryPad := 200.0 + 60.0*math.Sin(offAng)
+	if fPad := lspad.DirectionalBacklightFactor(wpad, teishoku.Entity{}, rxPad, ryPad); fPad >= 0.72 {
+		t.Fatalf("expected backlit entity just outside cosOuter (halfCone+0.12 rad) to stay shaded (< 0.72), got %.4f", fPad)
+	}
+
+	// 12. Front aim-away smooth dimming (dyAnchor = +60): 0 deg brighter than 25 deg off-axis.
+	evalAim := func(offDeg float64) float64 {
+		wa, lsa := setupWorld(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255})
+		lsa.SetBacklightShadeStrength(0.50)
+		dir := -math.Pi*0.5 + offDeg*math.Pi/180.0
+		teishoku.NewBuilder2[TransformComponent, Light2DComponent](wa).NewEntityWith(
+			TransformComponent{Position: Point{X: 200, Y: 260}, Scale: Point{X: 1, Y: 1}},
+			NewSpotLight2D(
+				220,
+				1.2,
+				color.RGBA{R: 255, G: 250, B: 230, A: 255},
+				WithLightDirection(dir),
+				WithLightSoftEdge(0.75),
+				WithLightCastShadows(true),
+				WithLightIntensity(1.4),
+			),
+		)
+		return lsa.DirectionalBacklightFactor(wa, teishoku.Entity{}, 200, 200)
+	}
+	aim0 := evalAim(0)
+	aim25 := evalAim(25)
+	if aim25 >= aim0 {
+		t.Fatalf("expected front entity aimed off-axis (25 deg=%.4f) dimmer than dead-on (0 deg=%.4f)", aim25, aim0)
+	}
+
+	// 13. Distance-scaled walk-around span: at dyAnchor=+35, dist=200 shades more than dist=40.
+	evalDistSpan := func(dist float64) float64 {
+		wd, lsd := setupWorld(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255})
+		lsd.SetBacklightShadeStrength(0.50)
+		const dyA = 35.0
+		dx := math.Sqrt(dist*dist - dyA*dyA)
+		teishoku.NewBuilder2[TransformComponent, Light2DComponent](wd).NewEntityWith(
+			TransformComponent{Position: Point{X: 200 + dx, Y: 200 + dyA}, Scale: Point{X: 1, Y: 1}},
+			NewSpotLight2D(
+				360,
+				0.9,
+				color.RGBA{R: 255, G: 250, B: 230, A: 255},
+				WithLightDirection(math.Atan2(-dyA, -dx)),
+				WithLightSoftEdge(0.35),
+				WithLightCastShadows(true),
+				WithLightIntensity(1.4),
+			),
+		)
+		return lsd.DirectionalBacklightFactor(wd, teishoku.Entity{}, 200, 200)
+	}
+	fNear := evalDistSpan(40.0)
+	fFar := evalDistSpan(200.0)
+	if fFar >= fNear {
+		t.Fatalf("expected farther spotlight (dist=200: %.4f) to shade more at dyAnchor=+35 than close spotlight (dist=40: %.4f)", fFar, fNear)
+	}
+
+	// 14. With canopyBacklightFill == 0.0 and a registered CanopyMaskDrawer (true 100%
+	// Y-sorted canopy occlusion), YSorted lights behind the canopy (ry > anchorY) are
+	// still skipped (1.0, no double-darkening below Night Ambient), while behind/level
+	// canopies (ry <= anchorY) still smoothly shade and brighten (~0.50 -> 1.00) with 0 allocs.
+	wmask, lsmask := setupWorld(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255})
+	lsmask.SetBacklightShadeStrength(0.50)
+	lsmask.AddCanopyMaskDrawer(func(
+		_ *teishoku.World,
+		_ *ebiten.Image,
+		_ ebiten.GeoM,
+		_ *TextureManager,
+		_ Vector,
+		_ float64,
+		_ Rectangle,
+	) bool {
+		return true
+	})
+	teishoku.NewBuilder2[TransformComponent, Light2DComponent](wmask).NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 200}, Scale: Point{X: 1, Y: 1}},
+		NewSpotLight2D(
+			320,
+			2.4,
+			color.RGBA{R: 255, G: 250, B: 230, A: 255},
+			WithLightOffset(V(0, -15)),
+			WithLightDirection(-0.25),
+			WithLightSoftEdge(0.20),
+			WithLightCastShadows(true),
+			WithLightIntensity(1.6),
+			WithLightYSorted(true),
+		),
+	)
+	if f201 := lsmask.DirectionalBacklightFactorForCanopy(wmask, teishoku.Entity{}, 320, 201); f201 != 1.0 {
+		t.Fatalf("expected canopyMaskDrawer with fill=0 to skip YSorted light at ry=201 (> anchorY=200) -> 1.0, got %.4f", f201)
+	}
+	m200 := lsmask.DirectionalBacklightFactorForCanopy(wmask, teishoku.Entity{}, 320, 200)
+	m170 := lsmask.DirectionalBacklightFactorForCanopy(wmask, teishoku.Entity{}, 320, 170)
+	m140 := lsmask.DirectionalBacklightFactorForCanopy(wmask, teishoku.Entity{}, 320, 140)
+	m100 := lsmask.DirectionalBacklightFactorForCanopy(wmask, teishoku.Entity{}, 320, 100)
+	if m200 < 0.45 || m200 > 0.65 {
+		t.Fatalf("expected smooth backlit shade at ry=200 (== anchorY) in [0.45, 0.65], got %.4f", m200)
+	}
+	if !(m200 < m170 && m170 < m140 && m140 < m100) {
+		t.Fatalf("expected brightening ry 200->170->140->100 with canopyMaskDrawer, got %.4f %.4f %.4f %.4f", m200, m170, m140, m100)
+	}
+	if math.Abs(m100-1.0) > 1e-6 {
+		t.Fatalf("expected ry=100 (dyAnchor=+100 > spanY) to reach 1.0, got %.6f", m100)
+	}
+	maskAllocs := testing.AllocsPerRun(50, func() {
+		_ = lsmask.DirectionalBacklightFactorForCanopy(wmask, teishoku.Entity{}, 320, 201)
+	})
+	if maskAllocs != 0 {
+		t.Fatalf("expected 0 allocs in DirectionalBacklightFactorForCanopy with canopyMaskDrawer, got %.1f", maskAllocs)
+	}
+}
+
+func TestMinPointLightShadowFactor(t *testing.T) {
+	w := teishoku.NewWorld(32)
+	teishoku.AddResource(w.Resources(), &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		ViewBounds: NewRectangle(0, 0, 480, 320),
+	})
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 8, G: 10, B: 18, A: 255}
+	amb.DaylightFactor = 0.0
+
+	teishoku.NewBuilder2[TransformComponent, Light2DComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 160}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(300, color.RGBA{R: 255, G: 235, B: 190, A: 255}, WithLightCastShadows(true), WithLightIntensity(2.2)),
+	)
+	teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w).NewEntityWith(
+		TransformComponent{Position: Point{X: 250, Y: 160}, Scale: Point{X: 1, Y: 1}},
+		NewCircleOccluder(14.0, WithOccluderOpacity(1.0)),
+	)
+
+	ls := NewLightingSystem()
+	ls.Initialize(w)
+	defer ls.Dispose()
+
+	defaultShadow := ls.PointLightShadowFactor(w, teishoku.Entity{}, 320, 160)
+	if defaultShadow >= 0.25 {
+		t.Fatalf("expected default shadowed factor deeply dark (< 0.25), got %.4f", defaultShadow)
+	}
+
+	ls.SetMinPointLightShadowFactor(0.32)
+	flooredShadow := ls.PointLightShadowFactor(w, teishoku.Entity{}, 320, 160)
+	if flooredShadow < 0.32-1e-9 {
+		t.Fatalf("expected SetMinPointLightShadowFactor(0.32) to raise factor >= 0.32, got %.4f", flooredShadow)
+	}
+
+	// Verify clamping [0.0..0.60].
+	ls.SetMinPointLightShadowFactor(-0.5)
+	if got := ls.PointLightShadowFactor(w, teishoku.Entity{}, 320, 160); math.Abs(got-defaultShadow) > 1e-6 {
+		t.Fatalf("expected negative clamp to restore default %.4f, got %.4f", defaultShadow, got)
+	}
+	ls.SetMinPointLightShadowFactor(0.9)
+	if got := ls.PointLightShadowFactor(w, teishoku.Entity{}, 320, 160); math.Abs(got-0.60) > 1e-6 {
+		t.Fatalf("expected upper clamp 0.60, got %.4f", got)
+	}
+
+	allocs := testing.AllocsPerRun(50, func() {
+		_ = ls.PointLightShadowFactorAtHeight(w, teishoku.Entity{}, 320, 160, 4.0)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs in PointLightShadowFactorAtHeight, got %.1f", allocs)
+	}
+}
+
+func TestMiddaySpotlightZeroDarkening(t *testing.T) {
+	setupSpot := func(daylight float64, ambCol color.RGBA) (*teishoku.World, *LightingSystem) {
+		w := teishoku.NewWorld(32)
+		teishoku.AddResource(w.Resources(), &ActiveCamera{
+			HasCamera:  true,
+			Zoom:       1.0,
+			ViewBounds: NewRectangle(0, 0, 480, 320),
+		})
+		amb := EnsureAmbientLight(w)
+		amb.Active = true
+		amb.Color = ambCol
+		amb.DaylightFactor = daylight
+
+		teishoku.NewBuilder2[TransformComponent, Light2DComponent](w).NewEntityWith(
+			TransformComponent{Position: Point{X: 200, Y: 160}, Scale: Point{X: 1, Y: 1}},
+			NewSpotLight2D(
+				260,
+				0.9,
+				color.RGBA{R: 255, G: 250, B: 230, A: 255},
+				WithLightDirection(math.Pi*0.5),
+				WithLightSoftEdge(0.35),
+				WithLightCastShadows(true),
+				WithLightIntensity(1.35),
+			),
+		)
+		teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w).NewEntityWith(
+			TransformComponent{Position: Point{X: 200, Y: 195}, Scale: Point{X: 1, Y: 1}},
+			NewCircleOccluder(14.0, WithOccluderOpacity(1.0)),
+		)
+
+		ls := NewLightingSystem()
+		ls.Initialize(w)
+		ls.SetBacklightShadeStrength(0.38)
+		return w, ls
+	}
+
+	wNight, lsNight := setupSpot(0.0, color.RGBA{R: 18, G: 22, B: 34, A: 255})
+	defer lsNight.Dispose()
+	wDawn, lsDawn := setupSpot(0.45, color.RGBA{R: 120, G: 110, B: 115, A: 255})
+	defer lsDawn.Dispose()
+	wThresh, lsThresh := setupSpot(0.72, color.RGBA{R: 190, G: 190, B: 195, A: 255})
+	defer lsThresh.Dispose()
+	wMid, lsMid := setupSpot(1.0, color.RGBA{R: 225, G: 225, B: 230, A: 255})
+	defer lsMid.Dispose()
+
+	// Receiver at (200, 230) is behind the spotlight (dy < 0) and directly behind the occluder at (200, 195).
+	backNight := lsNight.DirectionalBacklightFactor(wNight, teishoku.Entity{}, 200, 230)
+	backDawn := lsDawn.DirectionalBacklightFactor(wDawn, teishoku.Entity{}, 200, 230)
+	backThresh := lsThresh.DirectionalBacklightFactor(wThresh, teishoku.Entity{}, 200, 230)
+	backMid := lsMid.DirectionalBacklightFactor(wMid, teishoku.Entity{}, 200, 230)
+	if !(backNight < backDawn && backDawn < backMid && backMid == 1.0) {
+		t.Fatalf("expected spotlight backlight Night < Dawn < Midday == 1.0, got night=%.6f dawn=%.6f midday=%.6f", backNight, backDawn, backMid)
+	}
+	if backThresh != 1.0 {
+		t.Fatalf("expected spotlight backlight at daylight=0.72 to be strictly 1.0, got %.6f", backThresh)
+	}
+
+	shadNight := lsNight.PointLightShadowFactorAtHeight(wNight, teishoku.Entity{}, 200, 230, 0.0)
+	shadDawn := lsDawn.PointLightShadowFactorAtHeight(wDawn, teishoku.Entity{}, 200, 230, 0.0)
+	shadThresh := lsThresh.PointLightShadowFactorAtHeight(wThresh, teishoku.Entity{}, 200, 230, 0.0)
+	shadMid := lsMid.PointLightShadowFactorAtHeight(wMid, teishoku.Entity{}, 200, 230, 0.0)
+	if !(shadNight < shadDawn && shadDawn < shadMid && shadMid == 1.0) {
+		t.Fatalf("expected spotlight shadow Night < Dawn < Midday == 1.0, got night=%.6f dawn=%.6f midday=%.6f", shadNight, shadDawn, shadMid)
+	}
+	if shadThresh != 1.0 {
+		t.Fatalf("expected spotlight shadow at daylight=0.72 to be strictly 1.0, got %.6f", shadThresh)
+	}
+
+	// Verify 0 allocs at both Night and Midday.
+	if a := testing.AllocsPerRun(50, func() {
+		_ = lsNight.DirectionalBacklightFactor(wNight, teishoku.Entity{}, 200, 230)
+		_ = lsNight.PointLightShadowFactorAtHeight(wNight, teishoku.Entity{}, 200, 230, 0.0)
+		_ = lsMid.DirectionalBacklightFactor(wMid, teishoku.Entity{}, 200, 230)
+		_ = lsMid.PointLightShadowFactorAtHeight(wMid, teishoku.Entity{}, 200, 230, 0.0)
+	}); a != 0 {
+		t.Fatalf("expected 0 allocs in spotlight backlight/shadow queries, got %.1f", a)
+	}
+
+	// Non-spotlight point light at Midday retains light directional backlighting (< 1.0).
+	wPt := teishoku.NewWorld(16)
+	teishoku.AddResource(wPt.Resources(), &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		ViewBounds: NewRectangle(0, 0, 480, 320),
+	})
+	ambPt := EnsureAmbientLight(wPt)
+	ambPt.Active = true
+	ambPt.Color = color.RGBA{R: 225, G: 225, B: 230, A: 255}
+	ambPt.DaylightFactor = 1.0
+	teishoku.NewBuilder2[TransformComponent, Light2DComponent](wPt).NewEntityWith(
+		TransformComponent{Position: Point{X: 200, Y: 160}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(260, color.RGBA{R: 220, G: 232, B: 255, A: 255}, WithLightCastShadows(true), WithLightIntensity(1.35)),
+	)
+	lsPt := NewLightingSystem()
+	lsPt.Initialize(wPt)
+	defer lsPt.Dispose()
+	lsPt.SetBacklightShadeStrength(0.38)
+	if fPt := lsPt.DirectionalBacklightFactor(wPt, teishoku.Entity{}, 200, 230); fPt >= 1.0 {
+		t.Fatalf("expected non-spot point light at midday to retain light backlighting (< 1.0), got %.6f", fPt)
+	}
+}
+
+func BenchmarkLightingQueriesCrowdedScene(b *testing.B) {
+	w := teishoku.NewWorld(256)
+	teishoku.AddResource(w.Resources(), &ActiveCamera{
+		HasCamera:  true,
+		Zoom:       1.0,
+		Position:   V(640, 360),
+		ViewBounds: NewRectangle(0, 0, 1280, 720),
+	})
+	amb := EnsureAmbientLight(w)
+	amb.Active = true
+	amb.Color = color.RGBA{R: 16, G: 20, B: 32, A: 255}
+	amb.DaylightFactor = 0.0
+
+	ob := teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w)
+	for i := 0; i < 150; i++ {
+		col := i % 15
+		row := i / 15
+		x := 100.0 + float64(col)*76.0 + float64((row%2)*24)
+		y := 70.0 + float64(row)*62.0
+		ob.NewEntityWith(
+			TransformComponent{Position: Point{X: x, Y: y}, Scale: Point{X: 1, Y: 1}},
+			NewCircleOccluder(14.0, WithOccluderOpacity(0.95), WithOccluderHeight(32.0)),
+		)
+	}
+
+	lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 640, Y: 360}, Scale: Point{X: 1, Y: 1}},
+		NewSpotLight2D(
+			320,
+			0.95,
+			color.RGBA{R: 255, G: 245, B: 215, A: 255},
+			WithLightOffset(V(0, -15)),
+			WithLightDirection(0.4),
+			WithLightSoftEdge(0.35),
+			WithLightCastShadows(true),
+			WithLightIntensity(1.5),
+			WithLightYSorted(true),
+		),
+	)
+	lb.NewEntityWith(
+		TransformComponent{Position: Point{X: 520, Y: 120}, Scale: Point{X: 1, Y: 1}},
+		NewPointLight2D(
+			900,
+			color.RGBA{R: 210, G: 228, B: 255, A: 255},
+			WithLightCastShadows(true),
+			WithLightIntensity(1.4),
+		),
+	)
+
+	ls := NewLightingSystem()
+	ls.Initialize(w)
+	defer ls.Dispose()
+	ls.SetMinPointLightShadowFactor(0.32)
+	ls.SetBacklightShadeStrength(0.50)
+	ls.SetCanopyBacklightFill(0.46)
+
+	type probe struct{ x, y float64 }
+	probes := make([]probe, 200)
+	for i := range probes {
+		col := i % 20
+		row := i / 20
+		probes[i] = probe{
+			x: 80.0 + float64(col)*58.0,
+			y: 60.0 + float64(row)*60.0,
+		}
+	}
+
+	// Pre-warm frame cache.
+	_ = ls.PointLightShadowFactor(w, teishoku.Entity{}, 640, 360)
+
+	var sink float64
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		var acc float64
+		for j := range probes {
+			p := probes[j]
+			acc += ls.PointLightShadowFactor(w, teishoku.Entity{}, p.x, p.y)
+			acc += ls.DirectionalBacklightFactor(w, teishoku.Entity{}, p.x, p.y)
+			acc += ls.DirectionalBacklightFactorForCanopy(w, teishoku.Entity{}, p.x, p.y)
+		}
+		sink = acc
+	}
+	if sink < 0 {
+		b.Fatalf("unexpected negative sink: %v", sink)
+	}
+}

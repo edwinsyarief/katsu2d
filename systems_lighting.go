@@ -190,6 +190,7 @@ type hidingCanopyEntry struct {
 
 type cachedShadowLight struct {
 	posX, posY         float64
+	anchorY            float64
 	aabbMinX, aabbMinY float64
 	aabbMaxX, aabbMaxY float64
 	radius             float64
@@ -200,9 +201,12 @@ type cachedShadowLight struct {
 	falloffExp         float64
 	elevation          float64
 	isSpot             bool
+	ySorted            bool
 	spotDirX           float64
 	spotDirY           float64
 	cosOuter           float64
+	cosPadOuter        float64
+	invPadOuterMargin  float64
 	cosInner           float64
 	invConeSpan        float64
 	hasIgnoreEntity    bool
@@ -315,8 +319,11 @@ type LightingSystem struct {
 	ambientFlashColor color.RGBA
 	downsample        float64
 	syncAmbient       bool
-	bloomStrength     float64
-	maxVisibleLights  int
+	bloomStrength        float64
+	backlightStrength    float64
+	canopyBacklightFill  float64
+	minPointShadowFactor float64
+	maxVisibleLights     int
 	enabled           bool
 	elapsed           float64
 
@@ -350,6 +357,7 @@ type LightingSystem struct {
 	exportedShadowLights []ShadowLightInfo
 	lightOccIndices      []int
 	frameAmbientLum      float64
+	frameDaylightFactor  float64
 	lightFrameValid      bool
 	clipWorldMinX        float64
 	clipWorldMinY        float64
@@ -565,6 +573,54 @@ func (s *LightingSystem) SetDaylightFactor(factor float64) {
 	}
 	s.daylightFactor = Clamp(factor, 0.0, 1.0)
 	s.hasDaylightFactor = true
+}
+
+// SetBacklightShadeStrength configures opt-in 2.5D directional backlighting shade
+// applied by OrderedSpriteSystem when an active point or spotlight sits behind (above)
+// a sprite. Strength is clamped to [0.0, 0.65]; 0.0 disables the effect (default).
+func (s *LightingSystem) SetBacklightShadeStrength(strength float64) {
+	if s == nil {
+		return
+	}
+	s.backlightStrength = Clamp(strength, 0.0, 0.65)
+}
+
+// BacklightShadeStrength returns the configured directional backlighting shade strength.
+func (s *LightingSystem) BacklightShadeStrength() float64 {
+	if s == nil {
+		return 0.0
+	}
+	return s.backlightStrength
+}
+
+// SetCanopyBacklightFill configures the fraction [0.0, 0.60] of uncarved YSorted
+// light retained inside carved canopy silhouettes on objectLightmapBuf so backlit
+// foreground canopies stay softly lit instead of clipping to pure ambient.
+// Defaults to 0.0 (unchanged full cutout).
+func (s *LightingSystem) SetCanopyBacklightFill(fill float64) {
+	if s == nil {
+		return
+	}
+	s.canopyBacklightFill = Clamp(fill, 0.0, 0.60)
+}
+
+// CanopyBacklightFill returns the configured canopy backlight fill fraction.
+func (s *LightingSystem) CanopyBacklightFill() float64 {
+	if s == nil {
+		return 0.0
+	}
+	return s.canopyBacklightFill
+}
+
+// SetMinPointLightShadowFactor sets an optional minimum light multiplier [0.0..0.60]
+// returned by PointLightShadowFactor / PointLightShadowFactorAtHeight when an entity
+// sits inside a point/spot light's shadow at night, preventing occluded sprites from
+// crushing to pitch black. Default 0.0 preserves full legacy shadow depth.
+func (s *LightingSystem) SetMinPointLightShadowFactor(minFactor float64) {
+	if s == nil {
+		return
+	}
+	s.minPointShadowFactor = Clamp(minFactor, 0.0, 0.60)
 }
 
 // SetAmbientFlash applies a transient ambient flash blend [0..1] toward col (defaults to icy
@@ -1436,12 +1492,23 @@ func computeShadowLightAABB(posX, posY, radius float64, isSpot bool, spotDirX, s
 	return minX, minY, maxX, maxY
 }
 
-func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComponent, intensity, falloff float64) {
+func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, anchorY float64, l *Light2DComponent, intensity, falloff float64) {
 	if l == nil || !l.Enabled || !l.CastShadows || l.Radius <= 0.5 || intensity <= 0.001 {
 		return
 	}
 	radius := l.Radius
 	isSpot, spotDirX, spotDirY, cosOuter, cosInner, invConeSpan := resolveSpotConeParams(l)
+	cosPadOuter := -1.0
+	invPadOuterMargin := 0.0
+	if isSpot {
+		cone := l.ConeAngle
+		if cone <= 0 {
+			cone = defaultLightConeAngle
+		}
+		halfCone := Clamp(cone, 0.05, math.Pi*2.0) * 0.5
+		cosPadOuter = math.Cos(math.Min(math.Pi, halfCone+0.38))
+		invPadOuterMargin = 1.0 / math.Max(0.05, cosOuter-cosPadOuter)
+	}
 	if l.SkipAnalyticalShadows {
 		s.exportedShadowLights = append(s.exportedShadowLights, buildShadowLightInfo(
 			lightPos, l, intensity, falloff, isSpot, spotDirX, spotDirY, cosOuter,
@@ -1545,25 +1612,29 @@ func (s *LightingSystem) appendCachedShadowLight(lightPos Vector, l *Light2DComp
 	}
 
 	s.frameShadowLights = append(s.frameShadowLights, cachedShadowLight{
-		posX:            lightPos.X,
-		posY:            lightPos.Y,
-		aabbMinX:        aabbMinX,
-		aabbMinY:        aabbMinY,
-		aabbMaxX:        aabbMaxX,
-		aabbMaxY:        aabbMaxY,
-		radius:          radius,
-		invRadius:       invRadius,
-		radiusSq:        radius * radius,
-		intensity:       intensity,
-		falloff:         falloff,
-		falloffExp:      falloffExp,
-		elevation:       l.Elevation,
-		isSpot:          isSpot,
-		spotDirX:        spotDirX,
-		spotDirY:        spotDirY,
-		cosOuter:        cosOuter,
-		cosInner:        cosInner,
-		invConeSpan:     invConeSpan,
+		posX:              lightPos.X,
+		posY:              lightPos.Y,
+		anchorY:           anchorY,
+		aabbMinX:          aabbMinX,
+		aabbMinY:          aabbMinY,
+		aabbMaxX:          aabbMaxX,
+		aabbMaxY:          aabbMaxY,
+		radius:            radius,
+		invRadius:         invRadius,
+		radiusSq:          radius * radius,
+		intensity:         intensity,
+		falloff:           falloff,
+		falloffExp:        falloffExp,
+		elevation:         l.Elevation,
+		isSpot:            isSpot,
+		ySorted:           l.YSorted,
+		spotDirX:          spotDirX,
+		spotDirY:          spotDirY,
+		cosOuter:          cosOuter,
+		cosPadOuter:       cosPadOuter,
+		invPadOuterMargin: invPadOuterMargin,
+		cosInner:          cosInner,
+		invConeSpan:       invConeSpan,
 		hasIgnoreEntity: l.HasIgnoreEntity,
 		ignoreEntity:    l.IgnoreEntity,
 		occStart:        occStart,
@@ -1599,7 +1670,7 @@ func (s *LightingSystem) collectFrameShadowLights(cam *ActiveCamera) {
 				continue
 			}
 			intensity, falloff := resolveLightIntensityAndFalloff(l, s.elapsed)
-			s.appendCachedShadowLight(lightPos, l, intensity, falloff)
+			s.appendCachedShadowLight(lightPos, math.Max(lightPos.Y, t.Position.Y), l, intensity, falloff)
 		}
 	}
 }
@@ -1680,8 +1751,9 @@ func (s *LightingSystem) ensureLightFrameValid(w *teishoku.World) bool {
 			cam = c
 		}
 	}
-	ambient, _ := s.resolveAmbientAndDaylight(w, cam)
+	ambient, daylight := s.resolveAmbientAndDaylight(w, cam)
 	s.frameAmbientLum = ambientLuminanceFloor(ambient)
+	s.frameDaylightFactor = daylight
 	s.collectOccluders(cam)
 	s.collectFrameShadowLights(cam)
 	s.lightFrameValid = true
@@ -1735,10 +1807,16 @@ func (s *LightingSystem) PointLightShadowFactorAtHeight(w *teishoku.World, ignor
 		return 1.0
 	}
 
+	daylight := Clamp(s.frameDaylightFactor, 0.0, 1.0)
+	spotDayScale := smoothstep01((0.72 - daylight) / 0.52)
+
 	const aabbEps = 1e-4
 	var totalLit, visibleLit float64
 	for li := range s.frameShadowLights {
 		lt := &s.frameShadowLights[li]
+		if lt.isSpot && spotDayScale <= 0.001 {
+			continue
+		}
 		if rx < lt.aabbMinX-aabbEps || rx > lt.aabbMaxX+aabbEps || ry < lt.aabbMinY-aabbEps || ry > lt.aabbMaxY+aabbEps {
 			continue
 		}
@@ -1774,6 +1852,9 @@ func (s *LightingSystem) PointLightShadowFactorAtHeight(w *teishoku.World, ignor
 			}
 		}
 		lit := lt.intensity * att * coneW
+		if lt.isSpot {
+			lit *= spotDayScale
+		}
 		if lit <= 0.001 {
 			continue
 		}
@@ -1788,7 +1869,145 @@ func (s *LightingSystem) PointLightShadowFactorAtHeight(w *teishoku.World, ignor
 		return 1.0
 	}
 	ambLum := s.frameAmbientLum
-	return Clamp((ambLum+visibleLit)/(ambLum+totalLit), 0.0, 1.0)
+	return Clamp((ambLum+visibleLit)/(ambLum+totalLit), s.minPointShadowFactor, 1.0)
+}
+
+// DirectionalBacklightFactor evaluates opt-in 2.5D directional backlighting shade at
+// world position (rx, ry). When an active point or spotlight sits behind (above, dy < 0)
+// the receiver, returns a soft darkening multiplier scaled by time-of-day daylight and
+// ambient fill; returns 1.0 when disabled (default), unlit, side-lit, or front-lit.
+// Lights whose IgnoreEntity matches ignoreEntity are skipped so a character's own
+// flashlight never back-lights itself. Zero allocations.
+func (s *LightingSystem) DirectionalBacklightFactor(w *teishoku.World, ignoreEntity teishoku.Entity, rx, ry float64) float64 {
+	return s.directionalBacklightFactor(w, ignoreEntity, rx, ry, false)
+}
+
+// DirectionalBacklightFactorForCanopy evaluates directional backlighting shade for
+// canopy sprites. YSorted lights whose Y-sort anchor sits behind the canopy
+// (ry > anchorY) are skipped whenever canopy occlusion (canopyMaskDrawers, canopy
+// occluders, or canopyBacklightFill) is active so carved foreground trees stay at
+// readable ambient and are never double-darkened. Zero allocations.
+func (s *LightingSystem) DirectionalBacklightFactorForCanopy(w *teishoku.World, ignoreEntity teishoku.Entity, rx, ry float64) float64 {
+	return s.directionalBacklightFactor(w, ignoreEntity, rx, ry, true)
+}
+
+func (s *LightingSystem) directionalBacklightFactor(w *teishoku.World, ignoreEntity teishoku.Entity, rx, ry float64, forCanopy bool) float64 {
+	if s == nil || !s.enabled || s.backlightStrength <= 0.001 {
+		return 1.0
+	}
+	if !s.ensureLightFrameValid(w) || len(s.frameShadowLights) == 0 {
+		return 1.0
+	}
+
+	daylight := Clamp(s.frameDaylightFactor, 0.0, 1.0)
+	pointTodScale := 1.0 - daylight*0.60
+	spotTodScale := smoothstep01((0.72 - daylight) / 0.52)
+	baseStrength := Clamp(s.backlightStrength, 0.0, 0.65)
+	maxDropPoint := baseStrength * pointTodScale
+	maxDropSpot := baseStrength * spotTodScale
+	maxDropClamp := math.Max(maxDropPoint, maxDropSpot)
+	if maxDropClamp <= 0.001 {
+		return 1.0
+	}
+
+	const aabbEps = 1e-4
+	var zeroEnt teishoku.Entity
+	hasIgnoreArg := ignoreEntity != zeroEnt
+	skipYSortedCanopy := forCanopy && (s.canopyBacklightFill > 0.001 || len(s.canopyMaskDrawers) > 0 || s.hasCanopyOccluders)
+	var totalLit, visibleLit float64
+	for li := range s.frameShadowLights {
+		lt := &s.frameShadowLights[li]
+		if lt.isSpot && maxDropSpot <= 0.001 {
+			continue
+		}
+		if hasIgnoreArg && lt.hasIgnoreEntity && lt.ignoreEntity == ignoreEntity {
+			continue
+		}
+		if lt.isSpot {
+			// Use full radial AABB for spotlights so entities inside the padded outer cone
+			// (cosPadOuter .. cosOuter) are not rejected by the tighter cosOuter AABB.
+			if rx < lt.posX-lt.radius-aabbEps || rx > lt.posX+lt.radius+aabbEps || ry < lt.posY-lt.radius-aabbEps || ry > lt.posY+lt.radius+aabbEps {
+				continue
+			}
+		} else if rx < lt.aabbMinX-aabbEps || rx > lt.aabbMaxX+aabbEps || ry < lt.aabbMinY-aabbEps || ry > lt.aabbMaxY+aabbEps {
+			continue
+		}
+		dx := lt.posX - rx
+		dy := lt.posY - ry
+		dyAnchor := lt.anchorY - ry
+		if skipYSortedCanopy && lt.ySorted && ry > lt.anchorY {
+			continue
+		}
+		distSq := dx*dx + dy*dy
+		if distSq >= lt.radiusSq {
+			continue
+		}
+		dist := math.Sqrt(distSq)
+		if dist <= 1e-4 {
+			continue
+		}
+		u := 1.0 - dist*lt.invRadius
+		if u <= 0 {
+			continue
+		}
+		coneW := 1.0
+		aimAlign := 1.0
+		if lt.isSpot {
+			invDist := 1.0 / dist
+			cosTheta := (-dx*lt.spotDirX - dy*lt.spotDirY) * invDist
+			if cosTheta <= lt.cosPadOuter {
+				continue
+			}
+			if cosTheta >= lt.cosOuter {
+				coneW = 1.0
+			} else {
+				tp := Clamp((cosTheta-lt.cosPadOuter)*lt.invPadOuterMargin, 0.0, 1.0)
+				coneW = tp * tp * (3.0 - 2.0*tp)
+			}
+			ta := Clamp((cosTheta-lt.cosOuter)*lt.invConeSpan, 0.0, 1.0)
+			aimAlign = ta * ta * (3.0 - 2.0*ta)
+		}
+		att := u * u * (3.0 - 2.0*u)
+		if exp := lt.falloffExp; exp > 0 {
+			if exp == 1.5 {
+				att = att * math.Sqrt(att)
+			} else if exp == 2.0 {
+				att = att * att
+			} else if exp != 1.0 {
+				att = math.Pow(att, exp)
+			}
+		}
+		lit := lt.intensity * att * coneW
+		if lt.isSpot {
+			lit *= spotTodScale
+		}
+		if lit <= 0.001 {
+			continue
+		}
+		vis := 1.0
+		if lt.isSpot {
+			spanY := Clamp(44.0+dist*0.20, 44.0, 96.0)
+			tBack := Clamp(1.0-dyAnchor/spanY, 0.0, 1.0)
+			backW := tBack * tBack * (3.0 - 2.0*tBack)
+			aimDim := (1.0 - aimAlign) * 0.38
+			shadeW := math.Max(backW, aimDim)
+			if shadeW > 0 {
+				vis = 1.0 - shadeW*maxDropSpot
+			}
+		} else if dyAnchor < 0 {
+			sinY := dyAnchor / dist
+			tBack := Clamp(-sinY/0.55, 0.0, 1.0)
+			backW := tBack * tBack * (3.0 - 2.0*tBack)
+			vis = 1.0 - backW*maxDropPoint
+		}
+		totalLit += lit
+		visibleLit += lit * vis
+	}
+	if totalLit <= 0.001 {
+		return 1.0
+	}
+	effAmb := math.Max(0.12, math.Min(s.frameAmbientLum, 0.35+daylight*0.55))
+	return Clamp((effAmb+visibleLit)/(effAmb+totalLit), 1.0-maxDropClamp, 1.0)
 }
 
 func (s *LightingSystem) evalGroundRayVisibility(
@@ -3112,6 +3331,7 @@ func (s *LightingSystem) renderLightmaps(
 	s.exportedShadowLights = s.exportedShadowLights[:0]
 	s.lightOccIndices = s.lightOccIndices[:0]
 	s.frameAmbientLum = ambientLuminanceFloor(ambient)
+	s.frameDaylightFactor = daylightFactor
 	s.lightFrameValid = true
 	s.lastCasterCarves = 0
 	s.lastObjShadowCarves = 0
@@ -3287,8 +3507,9 @@ func (s *LightingSystem) renderLightmaps(
 				s.dayShadowInds = s.dayShadowInds[:0]
 			}
 			hasCarvedShadows := hasGroundShadows || hasObjShadows
+			canopyCutoffPos := V(lightPos.X, math.Max(lightPos.Y, t.Position.Y))
 			if l.CastShadows {
-				s.appendCachedShadowLight(lightPos, l, intensity, falloff)
+				s.appendCachedShadowLight(lightPos, canopyCutoffPos.Y, l, intensity, falloff)
 			}
 
 			hasHidingCanopy := buildObjectLightmap && l.YSorted && s.collectHidingCanopies(Vector(t.Position), lightPos)
@@ -3321,7 +3542,7 @@ func (s *LightingSystem) renderLightmaps(
 						subLight := s.singleLightBuf.SubImage(clipRect).(*ebiten.Image)
 						subLight.Clear()
 						s.compositeCustomObjectLight(
-							w, subLight, clipRect, shader, whiteDot, &lm, cam, lightPos, l.Radius,
+							w, subLight, clipRect, shader, whiteDot, &lm, cam, canopyCutoffPos, l.Radius,
 							hasHidingCanopy, hasCanopyDrawers, hasCasterCarve,
 							casterT, casterSP, casterImg, casterCarveAlpha,
 						)
@@ -3410,7 +3631,7 @@ func (s *LightingSystem) renderLightmaps(
 			if needCustomObjCarve {
 				s.ensureCasterSplit(hasCasterCarve, l.IgnoreEntity)
 				s.compositeCustomObjectLight(
-					w, subLight, clipRect, shader, whiteDot, &lm, cam, lightPos, l.Radius,
+					w, subLight, clipRect, shader, whiteDot, &lm, cam, canopyCutoffPos, l.Radius,
 					hasHidingCanopy, hasCanopyDrawers, hasCasterCarve,
 					casterT, casterSP, casterImg, casterCarveAlpha,
 				)
@@ -3833,7 +4054,7 @@ func (s *LightingSystem) compositeCustomObjectLight(
 	whiteDot *ebiten.Image,
 	lm *lightmapTransform,
 	cam *ActiveCamera,
-	lightPos Vector,
+	canopyCutoffPos Vector,
 	lightRadius float64,
 	hasHidingCanopy, hasCanopyDrawers, hasCasterCarve bool,
 	casterT *TransformComponent,
@@ -3847,15 +4068,31 @@ func (s *LightingSystem) compositeCustomObjectLight(
 		s.singleLightBuf.DrawTriangles(s.objShadowVerts, s.objShadowInds, whiteDot, &s.shadowDrawOpts)
 		s.lastObjShadowCarves++
 	}
+	applyCanopyFill := (hasHidingCanopy || hasCanopyDrawers) && s.canopyBacklightFill > 0.001
+	var canopyFill float32
+	if applyCanopyFill {
+		canopyFill = float32(Clamp(s.canopyBacklightFill, 0.0, 0.60))
+		s.imgOpts.GeoM.Reset()
+		s.imgOpts.GeoM.Translate(float64(clipRect.Min.X), float64(clipRect.Min.Y))
+		s.imgOpts.ColorScale.Reset()
+		s.imgOpts.ColorScale.Scale(canopyFill, canopyFill, canopyFill, canopyFill)
+		s.imgOpts.Blend = ebiten.BlendLighter
+		s.imgOpts.Filter = ebiten.FilterNearest
+		s.objectLightmapBuf.DrawImage(subLight, &s.imgOpts)
+	}
 	if hasHidingCanopy {
 		s.carveHidingCanopies(w, lm)
 	}
 	if hasCanopyDrawers {
-		s.runCanopyMaskDrawers(w, subLight, lm, cam, lightPos, lightRadius)
+		s.runCanopyMaskDrawers(w, subLight, lm, cam, canopyCutoffPos, lightRadius)
 	}
 	s.imgOpts.GeoM.Reset()
 	s.imgOpts.GeoM.Translate(float64(clipRect.Min.X), float64(clipRect.Min.Y))
 	s.imgOpts.ColorScale.Reset()
+	if applyCanopyFill {
+		rem := float32(1.0) - canopyFill
+		s.imgOpts.ColorScale.Scale(rem, rem, rem, rem)
+	}
 	s.imgOpts.Blend = ebiten.BlendLighter
 	s.imgOpts.Filter = ebiten.FilterNearest
 	// FIRST accumulate subLight uncarved by IgnoreEntity so foreground objects show zero X-ray cutout.
@@ -3867,6 +4104,9 @@ func (s *LightingSystem) compositeCustomObjectLight(
 		}
 	}
 	if s.hasCasterSplit && s.casterLightmapBuf != nil {
+		if applyCanopyFill {
+			s.imgOpts.ColorScale.Reset()
+		}
 		s.casterLightmapBuf.DrawImage(subLight, &s.imgOpts)
 	}
 }

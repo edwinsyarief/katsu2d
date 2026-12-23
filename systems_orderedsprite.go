@@ -461,7 +461,9 @@ func (s *OrderedSpriteSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				(s.grassBuilder == nil || !s.grassBuilder.Has(entry.entity)) &&
 				(s.particleBuilder == nil || !s.particleBuilder.Has(entry.entity)) {
 				if t, sp := s.tsBuilder.Get(entry.entity); t != nil && sp != nil {
-					if mul := s.lightingSys.PointLightShadowFactor(w, entry.entity, t.Position.X, t.Position.Y); mul < 0.999 {
+					mul := s.lightingSys.PointLightShadowFactor(w, entry.entity, t.Position.X, t.Position.Y)
+					mul *= s.lightingSys.DirectionalBacklightFactor(w, entry.entity, t.Position.X, t.Position.Y)
+					if mul < 0.999 {
 						origCol = colorRGBAHolder{
 							r: sp.Color.R,
 							g: sp.Color.G,
