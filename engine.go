@@ -108,15 +108,35 @@ func (e *Engine) SetFullScreen(full bool) {
 	if e == nil {
 		return
 	}
-	e.fullScreen = full
 	if e.running && runtime.GOOS != "js" {
-		ebiten.SetFullscreen(full)
+		if e.fullScreen != full || ebiten.IsFullscreen() != full {
+			e.fullScreen = full
+			ebiten.SetFullscreen(full)
+		}
+		return
 	}
+	e.fullScreen = full
 }
 
 // IsFullScreen reports whether fullscreen mode is enabled.
 func (e *Engine) IsFullScreen() bool {
 	return e != nil && e.fullScreen
+}
+
+// SetVsyncEnabled sets vertical synchronization, applying it immediately when running
+// so Run() preserves startup FPS cap preferences.
+func (e *Engine) SetVsyncEnabled(vsync bool) {
+	if e == nil {
+		return
+	}
+	if e.running && runtime.GOOS != "js" {
+		if e.vsync != vsync || ebiten.IsVsyncEnabled() != vsync {
+			e.vsync = vsync
+			ebiten.SetVsyncEnabled(vsync)
+		}
+		return
+	}
+	e.vsync = vsync
 }
 
 // WithVsyncEnabled enables or disables vertical synchronization.
