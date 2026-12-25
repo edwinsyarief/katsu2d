@@ -1,6 +1,8 @@
 package katsu2d
 
 import (
+	"image"
+	"image/color"
 	"math"
 
 	"github.com/hajimehoshi/ebiten/v2"
@@ -80,28 +82,59 @@ func (e *Engine) initCRTResources() {
 }
 
 func (e *Engine) disposeCRT() {
+	e.crtSubImg = nil
+	e.crtSubRect = image.Rectangle{}
 	if e.crtBuf != nil {
 		e.crtBuf.Deallocate()
 		e.crtBuf = nil
 	}
 }
 
+// computeCRTViewport returns the aspect-preserving centered viewport rectangle
+// within (dstW, dstH) for the configured logical target size (targetW, targetH).
+// When target or destination dimensions are non-positive, it returns the full
+// destination rectangle.
+func computeCRTViewport(dstW, dstH, targetW, targetH int) image.Rectangle {
+	if targetW <= 0 || targetH <= 0 || dstW <= 0 || dstH <= 0 {
+		return image.Rect(0, 0, max(0, dstW), max(0, dstH))
+	}
+	scale := math.Min(float64(dstW)/float64(targetW), float64(dstH)/float64(targetH))
+	vpW := max(1, min(dstW, int(math.Round(float64(targetW)*scale))))
+	vpH := max(1, min(dstH, int(math.Round(float64(targetH)*scale))))
+	vpX := (dstW - vpW) / 2
+	vpY := (dstH - vpH) / 2
+	return image.Rect(vpX, vpY, vpX+vpW, vpY+vpH)
+}
+
+// computeCRTViewportTexSize returns the emulated pixel dimensions for SF_CrtLottes
+// inside a viewport of size (vpW, vpH) targeting (targetW, targetH).
+// At >= 2x scale it returns the exact target size for 1:1 phase-locked scanlines;
+// below 2x scale it caps emulated lines so each scanline gets at least 2 output pixels.
+func computeCRTViewportTexSize(vpW, vpH, targetW, targetH int) (float32, float32) {
+	if targetW <= 0 || targetH <= 0 || vpW <= 0 || vpH <= 0 {
+		return float32(max(0, vpW)), float32(max(0, vpH))
+	}
+	if vpW >= targetW*2 && vpH >= targetH*2 {
+		return float32(targetW), float32(targetH)
+	}
+	effH := math.Min(float64(targetH), math.Floor(float64(vpH)/2.0))
+	if effH < 64 {
+		effH = math.Min(float64(targetH), float64(vpH)*0.5)
+	}
+	effW := effH * (float64(targetW) / float64(targetH))
+	if maxW := float64(vpW) * 0.5; effW > maxW && maxW > 0 {
+		effW = maxW
+		effH = effW * (float64(targetH) / float64(targetW))
+	}
+	return float32(effW), float32(effH)
+}
+
 // computeCRTTexSize computes the emulated pixel dimensions passed as TextureSize
-// to SF_CrtLottes so scanlines align 1:1 with letterboxed logical pixel rows.
-// When the destination is smaller than the logical target (scale < 1.0),
-// TextureSize is clamped to (dstW, dstH) so scanlines never exceed output pixels.
+// to SF_CrtLottes for the aspect-preserving viewport inside (dstW, dstH).
 func computeCRTTexSize(dstW, dstH, srcW, srcH, targetW, targetH int) (float32, float32) {
 	if targetW > 0 && targetH > 0 && dstW > 0 && dstH > 0 {
-		scale := math.Min(float64(dstW)/float64(targetW), float64(dstH)/float64(targetH))
-		if scale > 0 {
-			texW := float32(float64(dstW) / scale)
-			texH := float32(float64(dstH) / scale)
-			if scale < 1.0 {
-				texW = min(texW, float32(dstW))
-				texH = min(texH, float32(dstH))
-			}
-			return texW, texH
-		}
+		vp := computeCRTViewport(dstW, dstH, targetW, targetH)
+		return computeCRTViewportTexSize(vp.Dx(), vp.Dy(), targetW, targetH)
 	}
 	return float32(srcW), float32(srcH)
 }
@@ -119,6 +152,10 @@ func (e *Engine) drawSceneWithCRT(screen *ebiten.Image, belowTr *sceneTransition
 
 	recreated := e.crtBuf == nil || e.crtBuf.Bounds().Dx() != w || e.crtBuf.Bounds().Dy() != h
 	e.crtBuf = ensureOffscreenTarget(e.crtBuf, w, h)
+	if recreated {
+		e.crtSubImg = nil
+		e.crtSubRect = image.Rectangle{}
+	}
 	if e.crtBuf == nil {
 		e.drawBackgroundAndScene(screen)
 		if belowTr != nil {
@@ -150,22 +187,19 @@ func (e *Engine) drawCRTPostProcess(src, dst *ebiten.Image) {
 		return
 	}
 
-	// When shrunk smaller than the logical target (scale < 1.0), CRT scanlines cannot
-	// resolve cleanly without moiré; fall back to a zero-alloc linear blit.
-	if e.crtTargetW > 0 && e.crtTargetH > 0 {
-		scale := math.Min(float64(dstW)/float64(e.crtTargetW), float64(dstH)/float64(e.crtTargetH))
-		if scale < 0.999 {
-			e.crtLinearOpts.GeoM.Reset()
-			e.crtLinearOpts.Filter = ebiten.FilterLinear
-			if srcB := src.Bounds(); srcB.Dx() > 0 && srcB.Dy() > 0 && (srcB.Dx() != dstW || srcB.Dy() != dstH) {
-				e.crtLinearOpts.GeoM.Scale(float64(dstW)/float64(srcB.Dx()), float64(dstH)/float64(srcB.Dy()))
-			}
-			if dstB.Min.X != 0 || dstB.Min.Y != 0 {
-				e.crtLinearOpts.GeoM.Translate(float64(dstB.Min.X), float64(dstB.Min.Y))
-			}
-			dst.DrawImage(src, &e.crtLinearOpts)
-			return
+	vpRect := computeCRTViewport(dstW, dstH, e.crtTargetW, e.crtTargetH)
+	// When collapsed to extreme miniature, fall back to a zero-alloc linear blit.
+	if vpRect.Dx() < 120 || vpRect.Dy() < 68 {
+		e.crtLinearOpts.GeoM.Reset()
+		e.crtLinearOpts.Filter = ebiten.FilterLinear
+		if srcB := src.Bounds(); srcB.Dx() > 0 && srcB.Dy() > 0 && (srcB.Dx() != dstW || srcB.Dy() != dstH) {
+			e.crtLinearOpts.GeoM.Scale(float64(dstW)/float64(srcB.Dx()), float64(dstH)/float64(srcB.Dy()))
 		}
+		if dstB.Min.X != 0 || dstB.Min.Y != 0 {
+			e.crtLinearOpts.GeoM.Translate(float64(dstB.Min.X), float64(dstB.Min.Y))
+		}
+		dst.DrawImage(src, &e.crtLinearOpts)
+		return
 	}
 
 	if shaders[SF_CrtLottes] == nil {
@@ -177,13 +211,36 @@ func (e *Engine) drawCRTPostProcess(src, dst *ebiten.Image) {
 	}
 
 	e.initCRTResources()
-	srcB := src.Bounds()
-	texW, texH := computeCRTTexSize(dstW, dstH, srcB.Dx(), srcB.Dy(), e.crtTargetW, e.crtTargetH)
+	if vpRect != image.Rect(0, 0, dstW, dstH) {
+		if e.clearColor != nil {
+			dst.Fill(e.clearColor)
+		} else {
+			dst.Fill(color.Black)
+		}
+	}
 
-	dstMinX, dstMinY := float32(dstB.Min.X), float32(dstB.Min.Y)
-	dstMaxX, dstMaxY := float32(dstB.Max.X), float32(dstB.Max.Y)
-	srcMinX, srcMinY := float32(srcB.Min.X), float32(srcB.Min.Y)
-	srcMaxX, srcMaxY := float32(srcB.Max.X), float32(srcB.Max.Y)
+	srcB := src.Bounds()
+	shaderSrc := src
+	if src == e.crtBuf && vpRect != image.Rect(0, 0, srcB.Dx(), srcB.Dy()) && vpRect.In(srcB) {
+		if e.crtSubImg == nil || e.crtSubRect != vpRect {
+			e.crtSubImg = e.crtBuf.SubImage(vpRect).(*ebiten.Image)
+			e.crtSubRect = vpRect
+		}
+		shaderSrc = e.crtSubImg
+	}
+
+	sb := shaderSrc.Bounds()
+	var texW, texH float32
+	if e.crtTargetW > 0 && e.crtTargetH > 0 {
+		texW, texH = computeCRTViewportTexSize(vpRect.Dx(), vpRect.Dy(), e.crtTargetW, e.crtTargetH)
+	} else {
+		texW, texH = float32(sb.Dx()), float32(sb.Dy())
+	}
+
+	dstMinX, dstMinY := float32(dstB.Min.X+vpRect.Min.X), float32(dstB.Min.Y+vpRect.Min.Y)
+	dstMaxX, dstMaxY := float32(dstB.Min.X+vpRect.Max.X), float32(dstB.Min.Y+vpRect.Max.Y)
+	srcMinX, srcMinY := float32(sb.Min.X), float32(sb.Min.Y)
+	srcMaxX, srcMaxY := float32(sb.Max.X), float32(sb.Max.Y)
 
 	e.crtVerts[0].DstX, e.crtVerts[0].DstY = dstMinX, dstMinY
 	e.crtVerts[0].SrcX, e.crtVerts[0].SrcY = srcMinX, srcMinY
@@ -196,7 +253,7 @@ func (e *Engine) drawCRTPostProcess(src, dst *ebiten.Image) {
 
 	e.crtScreenSize[0], e.crtScreenSize[1] = float32(dstW), float32(dstH)
 	e.crtTexSize[0], e.crtTexSize[1] = texW, texH
-	e.crtShaderOpts.Images[0] = src
+	e.crtShaderOpts.Images[0] = shaderSrc
 	dst.DrawTrianglesShader(e.crtVerts[:], e.crtInds[:], shaders[SF_CrtLottes], &e.crtShaderOpts)
 	e.crtShaderOpts.Images[0] = nil
 }

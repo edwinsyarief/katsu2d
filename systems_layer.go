@@ -200,5 +200,14 @@ func (s *LayerSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 	s.batchRenderer.Flush()
 	rdr.Flush()
 
+	if rdr.screen != nil {
+		sb := rdr.screen.Bounds()
+		if sw, sh := sb.Dx(), sb.Dy(); sw > 0 && sh > 0 && (sw != s.screenWidth || sh != s.screenHeight) {
+			s.screenWidth = sw
+			s.screenHeight = sh
+			s.canvas.Resize(sw, sh)
+		}
+	}
+
 	s.canvas.Draw(s.buffer, rdr.screen)
 }

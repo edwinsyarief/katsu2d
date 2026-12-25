@@ -3,6 +3,7 @@ package katsu2d
 import (
 	"embed"
 	"errors"
+	"image"
 	"image/color"
 	"io/fs"
 	"math"
@@ -63,6 +64,8 @@ type Engine struct {
 	crtTargetW       int
 	crtTargetH       int
 	crtBuf           *ebiten.Image
+	crtSubImg        *ebiten.Image
+	crtSubRect       image.Rectangle
 	crtVerts         [4]ebiten.Vertex
 	crtInds          [6]uint16
 	crtScreenSize    [2]float32

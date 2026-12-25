@@ -1,6 +1,7 @@
 package katsu2d
 
 import (
+	"image"
 	"math"
 	"testing"
 
@@ -77,14 +78,95 @@ func TestEngineCRTLottesAPI(t *testing.T) {
 		t.Fatalf("expected non-positive height to reset target size to (0,0), got (%d,%d)", w, h)
 	}
 
-	// Allocate a dummy crtBuf and verify SetCRTLottes(false) deallocates and clears it.
+	// Allocate a dummy crtBuf and cached sub-image and verify SetCRTLottes(false) clears both.
 	e.crtBuf = ebiten.NewImage(32, 32)
+	e.crtSubImg = e.crtBuf.SubImage(image.Rect(4, 0, 28, 32)).(*ebiten.Image)
+	e.crtSubRect = image.Rect(4, 0, 28, 32)
 	e.SetCRTLottes(false)
 	if e.CRTLottesEnabled() {
 		t.Fatal("expected SetCRTLottes(false) to disable CRT Lottes")
 	}
 	if e.crtBuf != nil {
 		t.Fatal("expected SetCRTLottes(false) to nil out crtBuf")
+	}
+	if e.crtSubImg != nil || e.crtSubRect != (image.Rectangle{}) {
+		t.Fatal("expected SetCRTLottes(false) to clear crtSubImg and crtSubRect")
+	}
+}
+
+func TestComputeCRTViewport(t *testing.T) {
+	tests := []struct {
+		name             string
+		dstW, dstH       int
+		targetW, targetH int
+		want             image.Rectangle
+	}{
+		{
+			name:    "1920x1080 16:9 fills screen",
+			dstW:    1920,
+			dstH:    1080,
+			targetW: 480,
+			targetH: 270,
+			want:    image.Rect(0, 0, 1920, 1080),
+		},
+		{
+			name:    "1280x720 16:9 fills screen",
+			dstW:    1280,
+			dstH:    720,
+			targetW: 480,
+			targetH: 270,
+			want:    image.Rect(0, 0, 1280, 720),
+		},
+		{
+			name:    "1293x293 ultrawide short pillarboxed",
+			dstW:    1293,
+			dstH:    293,
+			targetW: 480,
+			targetH: 270,
+			want:    image.Rect(386, 0, 907, 293),
+		},
+		{
+			name:    "450x680 narrow portrait letterboxed",
+			dstW:    450,
+			dstH:    680,
+			targetW: 480,
+			targetH: 270,
+			want:    image.Rect(0, 213, 450, 466),
+		},
+		{
+			name:    "2560x1080 ultrawide pillarboxed",
+			dstW:    2560,
+			dstH:    1080,
+			targetW: 480,
+			targetH: 270,
+			want:    image.Rect(320, 0, 2240, 1080),
+		},
+		{
+			name:    "100x50 collapsed pillarboxed",
+			dstW:    100,
+			dstH:    50,
+			targetW: 480,
+			targetH: 270,
+			want:    image.Rect(5, 0, 94, 50),
+		},
+		{
+			name:    "0x0 target falls back to full destination",
+			dstW:    1280,
+			dstH:    720,
+			targetW: 0,
+			targetH: 0,
+			want:    image.Rect(0, 0, 1280, 720),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := computeCRTViewport(tc.dstW, tc.dstH, tc.targetW, tc.targetH)
+			if got != tc.want {
+				t.Fatalf("computeCRTViewport(%d,%d,%d,%d) = %v, want %v",
+					tc.dstW, tc.dstH, tc.targetW, tc.targetH, got, tc.want)
+			}
+		})
 	}
 }
 
@@ -97,7 +179,7 @@ func TestComputeCRTTexSize(t *testing.T) {
 		wantTexW, wantTexH float32
 	}{
 		{
-			name:     "960x540 16:9 with 480x270 target",
+			name:     "960x540 16:9 exact 2x phase-locked",
 			dstW:     960,
 			dstH:     540,
 			srcW:     960,
@@ -108,7 +190,18 @@ func TestComputeCRTTexSize(t *testing.T) {
 			wantTexH: 270,
 		},
 		{
-			name:     "1920x1080 16:9 with 480x270 target",
+			name:     "1280x720 16:9 >=2x phase-locked",
+			dstW:     1280,
+			dstH:     720,
+			srcW:     1280,
+			srcH:     720,
+			targetW:  480,
+			targetH:  270,
+			wantTexW: 480,
+			wantTexH: 270,
+		},
+		{
+			name:     "1920x1080 16:9 exact 4x phase-locked",
 			dstW:     1920,
 			dstH:     1080,
 			srcW:     1920,
@@ -119,7 +212,7 @@ func TestComputeCRTTexSize(t *testing.T) {
 			wantTexH: 270,
 		},
 		{
-			name:     "1920x1200 16:10 with 480x270 target",
+			name:     "1920x1200 16:10 viewport >=2x phase-locked",
 			dstW:     1920,
 			dstH:     1200,
 			srcW:     1920,
@@ -127,40 +220,51 @@ func TestComputeCRTTexSize(t *testing.T) {
 			targetW:  480,
 			targetH:  270,
 			wantTexW: 480,
-			wantTexH: 300,
+			wantTexH: 270,
 		},
 		{
-			name:     "2560x1080 21:9 ultrawide with 480x270 target",
+			name:     "2560x1080 21:9 ultrawide viewport >=2x phase-locked",
 			dstW:     2560,
 			dstH:     1080,
 			srcW:     2560,
 			srcH:     1080,
 			targetW:  480,
 			targetH:  270,
-			wantTexW: 640,
+			wantTexW: 480,
 			wantTexH: 270,
 		},
 		{
-			name:     "240x135 sub-target 16:9 clamps to destination size",
-			dstW:     240,
-			dstH:     135,
-			srcW:     240,
-			srcH:     135,
+			name:     "1293x293 ultrawide short caps scanlines to >=2px each",
+			dstW:     1293,
+			dstH:     293,
+			srcW:     1293,
+			srcH:     293,
 			targetW:  480,
 			targetH:  270,
-			wantTexW: 240,
-			wantTexH: 135,
+			wantTexW: float32(146.0 * 480.0 / 270.0),
+			wantTexH: 146,
 		},
 		{
-			name:     "640x200 sub-target wide clamps to destination size",
-			dstW:     640,
-			dstH:     200,
-			srcW:     640,
-			srcH:     200,
+			name:     "450x680 narrow portrait caps scanlines to >=2px each",
+			dstW:     450,
+			dstH:     680,
+			srcW:     450,
+			srcH:     680,
 			targetW:  480,
 			targetH:  270,
-			wantTexW: 640,
-			wantTexH: 200,
+			wantTexW: 224,
+			wantTexH: 126,
+		},
+		{
+			name:     "100x50 collapsed scales to half viewport height",
+			dstW:     100,
+			dstH:     50,
+			srcW:     100,
+			srcH:     50,
+			targetW:  480,
+			targetH:  270,
+			wantTexW: float32(25.0 * 480.0 / 270.0),
+			wantTexH: 25,
 		},
 		{
 			name:     "0x0 target falls back to source size",
@@ -184,6 +288,39 @@ func TestComputeCRTTexSize(t *testing.T) {
 					gotW, gotH, tc.wantTexW, tc.wantTexH)
 			}
 		})
+	}
+}
+
+func TestLayerSystemDrawSyncsCanvasWithoutLayoutEvent(t *testing.T) {
+	e := newTestEngine()
+	ls := NewLayerSystem(480, 270)
+	defer ls.Dispose()
+	ls.Initialize(e.World())
+
+	// Seed initial canvas size as if the window started at 960x540.
+	ls.onEngineLayoutChanged(EngineLayoutChangedEvent{Width: 960, Height: 540})
+	if ls.screenWidth != 960 || ls.screenHeight != 540 {
+		t.Fatalf("expected seeded size (960,540), got (%d,%d)", ls.screenWidth, ls.screenHeight)
+	}
+
+	// Draw to a differently sized target without firing EngineLayoutChangedEvent.
+	dst := ebiten.NewImage(1293, 293)
+	defer dst.Deallocate()
+	rdr := NewBatchRenderer()
+	rdr.Begin(dst)
+	ls.Draw(e.World(), rdr)
+	rdr.Flush()
+
+	if ls.screenWidth != 1293 || ls.screenHeight != 293 {
+		t.Fatalf("expected LayerSystem.Draw to sync screen size to (1293,293), got (%d,%d)", ls.screenWidth, ls.screenHeight)
+	}
+	wantScale := float64(293) / float64(270)
+	if math.Abs(ls.canvas.GetScale().X-wantScale) > 1e-6 || math.Abs(ls.canvas.GetScale().Y-wantScale) > 1e-6 {
+		t.Fatalf("expected synced canvas scale (%v,%v), got %v", wantScale, wantScale, ls.canvas.GetScale())
+	}
+	wantTopLeftX := (1293.0 - 480.0*wantScale) * 0.5
+	if math.Abs(ls.canvas.GetTopLeft().X-wantTopLeftX) > 1e-6 || math.Abs(ls.canvas.GetTopLeft().Y) > 1e-6 {
+		t.Fatalf("expected synced canvas topLeft (%v,0), got %v", wantTopLeftX, ls.canvas.GetTopLeft())
 	}
 }
 
