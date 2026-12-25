@@ -546,7 +546,9 @@ func ensureOffscreenTarget(img *ebiten.Image, w, h int) *ebiten.Image {
 		}
 		img.Deallocate()
 	}
-	return ebiten.NewImage(w, h)
+	return ebiten.NewImageWithOptions(image.Rect(0, 0, w, h), &ebiten.NewImageOptions{
+		Unmanaged: true,
+	})
 }
 
 func (c *sceneTransitionController) fillOpaqueBlack(dst *ebiten.Image) {

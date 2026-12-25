@@ -141,6 +141,28 @@ func TestComputeCRTTexSize(t *testing.T) {
 			wantTexH: 270,
 		},
 		{
+			name:     "240x135 sub-target 16:9 clamps to destination size",
+			dstW:     240,
+			dstH:     135,
+			srcW:     240,
+			srcH:     135,
+			targetW:  480,
+			targetH:  270,
+			wantTexW: 240,
+			wantTexH: 135,
+		},
+		{
+			name:     "640x200 sub-target wide clamps to destination size",
+			dstW:     640,
+			dstH:     200,
+			srcW:     640,
+			srcH:     200,
+			targetW:  480,
+			targetH:  270,
+			wantTexW: 640,
+			wantTexH: 200,
+		},
+		{
 			name:     "0x0 target falls back to source size",
 			dstW:     1920,
 			dstH:     1200,
@@ -180,5 +202,42 @@ func TestEngineDrawWithCRTOffLeavesBufferNil(t *testing.T) {
 	e.Dispose()
 	if e.crtBuf != nil {
 		t.Fatal("expected Engine.Dispose to deallocate and nil out crtBuf")
+	}
+}
+
+func TestEngineLayoutChangeDisposesMismatchedCRTBufAndIsRunning(t *testing.T) {
+	var nilEng *Engine
+	if nilEng.IsRunning() {
+		t.Fatal("expected nil engine IsRunning() to be false")
+	}
+
+	e := newTestEngine()
+	if e.IsRunning() {
+		t.Fatal("expected new engine IsRunning() to be false before InitializeSystems")
+	}
+	e.InitializeSystems()
+	if !e.IsRunning() {
+		t.Fatal("expected IsRunning() to be true after InitializeSystems")
+	}
+
+	// Matching dimensions keep crtBuf intact across layout change.
+	e.crtBuf = ebiten.NewImage(64, 36)
+	e.hiResWidth, e.hiResHeight = 64, 36
+	e.layoutHasChanged = true
+	if err := e.Update(); err != nil {
+		t.Fatalf("unexpected Update error: %v", err)
+	}
+	if e.crtBuf == nil {
+		t.Fatal("expected matching crtBuf to be retained on layout change")
+	}
+
+	// Mismatched dimensions dispose and nil crtBuf so the next CRT draw allocates cleanly.
+	e.hiResWidth, e.hiResHeight = 128, 72
+	e.layoutHasChanged = true
+	if err := e.Update(); err != nil {
+		t.Fatalf("unexpected Update error: %v", err)
+	}
+	if e.crtBuf != nil {
+		t.Fatal("expected mismatched crtBuf to be disposed and nilled on layout change")
 	}
 }

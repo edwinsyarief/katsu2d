@@ -88,11 +88,19 @@ func (e *Engine) disposeCRT() {
 
 // computeCRTTexSize computes the emulated pixel dimensions passed as TextureSize
 // to SF_CrtLottes so scanlines align 1:1 with letterboxed logical pixel rows.
+// When the destination is smaller than the logical target (scale < 1.0),
+// TextureSize is clamped to (dstW, dstH) so scanlines never exceed output pixels.
 func computeCRTTexSize(dstW, dstH, srcW, srcH, targetW, targetH int) (float32, float32) {
 	if targetW > 0 && targetH > 0 && dstW > 0 && dstH > 0 {
 		scale := math.Min(float64(dstW)/float64(targetW), float64(dstH)/float64(targetH))
 		if scale > 0 {
-			return float32(float64(dstW) / scale), float32(float64(dstH) / scale)
+			texW := float32(float64(dstW) / scale)
+			texH := float32(float64(dstH) / scale)
+			if scale < 1.0 {
+				texW = min(texW, float32(dstW))
+				texH = min(texH, float32(dstH))
+			}
+			return texW, texH
 		}
 	}
 	return float32(srcW), float32(srcH)
@@ -109,6 +117,7 @@ func (e *Engine) drawSceneWithCRT(screen *ebiten.Image, belowTr *sceneTransition
 		return
 	}
 
+	recreated := e.crtBuf == nil || e.crtBuf.Bounds().Dx() != w || e.crtBuf.Bounds().Dy() != h
 	e.crtBuf = ensureOffscreenTarget(e.crtBuf, w, h)
 	if e.crtBuf == nil {
 		e.drawBackgroundAndScene(screen)
@@ -118,8 +127,9 @@ func (e *Engine) drawSceneWithCRT(screen *ebiten.Image, belowTr *sceneTransition
 		return
 	}
 
-	// Persistent offscreen targets are not auto-cleared by Ebitengine; match screen clear semantics.
-	if e.clearColor == nil && e.clearScreenEachFrame {
+	// Unmanaged offscreen targets are not auto-cleared by Ebitengine and may hold
+	// stale GPU memory after (re)creation; clear on allocation or when clearing each frame.
+	if recreated || (e.clearColor == nil && e.clearScreenEachFrame) {
 		e.crtBuf.Clear()
 	}
 
@@ -138,6 +148,24 @@ func (e *Engine) drawCRTPostProcess(src, dst *ebiten.Image) {
 	dstW, dstH := dstB.Dx(), dstB.Dy()
 	if dstW <= 0 || dstH <= 0 {
 		return
+	}
+
+	// When shrunk smaller than the logical target (scale < 1.0), CRT scanlines cannot
+	// resolve cleanly without moiré; fall back to a zero-alloc linear blit.
+	if e.crtTargetW > 0 && e.crtTargetH > 0 {
+		scale := math.Min(float64(dstW)/float64(e.crtTargetW), float64(dstH)/float64(e.crtTargetH))
+		if scale < 0.999 {
+			e.crtLinearOpts.GeoM.Reset()
+			e.crtLinearOpts.Filter = ebiten.FilterLinear
+			if srcB := src.Bounds(); srcB.Dx() > 0 && srcB.Dy() > 0 && (srcB.Dx() != dstW || srcB.Dy() != dstH) {
+				e.crtLinearOpts.GeoM.Scale(float64(dstW)/float64(srcB.Dx()), float64(dstH)/float64(srcB.Dy()))
+			}
+			if dstB.Min.X != 0 || dstB.Min.Y != 0 {
+				e.crtLinearOpts.GeoM.Translate(float64(dstB.Min.X), float64(dstB.Min.Y))
+			}
+			dst.DrawImage(src, &e.crtLinearOpts)
+			return
+		}
 	}
 
 	if shaders[SF_CrtLottes] == nil {

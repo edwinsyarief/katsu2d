@@ -68,6 +68,7 @@ type Engine struct {
 	crtScreenSize    [2]float32
 	crtTexSize       [2]float32
 	crtShaderOpts    ebiten.DrawTrianglesShaderOptions
+	crtLinearOpts    ebiten.DrawImageOptions
 	crtResourcesInit bool
 }
 
@@ -121,6 +122,11 @@ func (e *Engine) SetFullScreen(full bool) {
 // IsFullScreen reports whether fullscreen mode is enabled.
 func (e *Engine) IsFullScreen() bool {
 	return e != nil && e.fullScreen
+}
+
+// IsRunning reports whether InitializeSystems/Run has started the engine loop.
+func (e *Engine) IsRunning() bool {
+	return e != nil && e.running
 }
 
 // SetVsyncEnabled sets vertical synchronization, applying it immediately when running
@@ -433,6 +439,12 @@ func (e *Engine) Update() error {
 
 	if e.layoutHasChanged {
 		e.layoutHasChanged = false
+		if e.crtBuf != nil {
+			b := e.crtBuf.Bounds()
+			if b.Dx() != e.hiResWidth || b.Dy() != e.hiResHeight {
+				e.disposeCRT()
+			}
+		}
 		updateHiResDisplayResource(e.world, e.hiResWidth, e.hiResHeight)
 		e.layoutEventCh.Publish(EngineLayoutChangedEvent{
 			Width:  e.hiResWidth,
