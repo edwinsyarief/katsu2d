@@ -689,10 +689,6 @@ func scaleSliceVertexColor(verts []ebiten.Vertex, k float32) {
 	}
 }
 
-func quadVertexBounds(verts *[4]ebiten.Vertex, margin float64) Rectangle {
-	return sliceVertexBounds(verts[:], margin)
-}
-
 func sliceVertexBounds(verts []ebiten.Vertex, margin float64) Rectangle {
 	if len(verts) == 0 {
 		return Rectangle{}

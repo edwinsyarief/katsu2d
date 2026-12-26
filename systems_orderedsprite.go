@@ -2,6 +2,7 @@ package katsu2d
 
 import (
 	"cmp"
+	"image/color"
 	"math"
 	"slices"
 
@@ -416,10 +417,6 @@ func compareOrderEntry(a, b orderEntry) int {
 	return cmp.Compare(a.segIdx, b.segIdx)
 }
 
-type colorRGBAHolder struct {
-	r, g, b, a uint8
-}
-
 func segmentVisible(cam *ActiveCamera, verts []ebiten.Vertex, seg LineSegmentSlice, margin float64) bool {
 	if seg.VertStart < 0 || seg.VertStart+seg.VertCount > len(verts) || seg.VertCount <= 0 {
 		return false
@@ -456,7 +453,7 @@ func (s *OrderedSpriteSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 		switch entry.kind {
 		case orderKindSprite:
 			var shadowedSp *SpriteComponent
-			var origCol colorRGBAHolder
+			var origCol color.RGBA
 			if s.lightingSys != nil &&
 				(s.grassBuilder == nil || !s.grassBuilder.Has(entry.entity)) &&
 				(s.particleBuilder == nil || !s.particleBuilder.Has(entry.entity)) {
@@ -464,12 +461,7 @@ func (s *OrderedSpriteSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 					mul := s.lightingSys.pointLightShadowFactorForSprite(w, entry.entity, t.Position.X, t.Position.Y)
 					mul *= s.lightingSys.directionalBacklightFactorForSprite(w, entry.entity, t.Position.X, t.Position.Y)
 					if mul < 0.999 {
-						origCol = colorRGBAHolder{
-							r: sp.Color.R,
-							g: sp.Color.G,
-							b: sp.Color.B,
-							a: sp.Color.A,
-						}
+						origCol = sp.Color
 						sp.Color.R = uint8(Clamp(float64(sp.Color.R)*mul, 0, 255))
 						sp.Color.G = uint8(Clamp(float64(sp.Color.G)*mul, 0, 255))
 						sp.Color.B = uint8(Clamp(float64(sp.Color.B)*mul, 0, 255))
@@ -488,10 +480,7 @@ func (s *OrderedSpriteSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				rdr,
 			)
 			if shadowedSp != nil {
-				shadowedSp.Color.R = origCol.r
-				shadowedSp.Color.G = origCol.g
-				shadowedSp.Color.B = origCol.b
-				shadowedSp.Color.A = origCol.a
+				shadowedSp.Color = origCol
 			}
 		case orderKindLineWhole:
 			lc := s.lineBuilder.Get(entry.entity)

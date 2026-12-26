@@ -141,7 +141,6 @@ type WorldSystem struct {
 	maxPooledImages int
 	loadedChunks    []*WorldChunk
 	drawGeom        ebiten.DrawImageOptions
-	tileFallbackImg *ebiten.Image
 
 	stats WorldStreamStats
 }
@@ -449,11 +448,6 @@ func (s *WorldSystem) Dispose() {
 	}
 	s.imagePool = s.imagePool[:0]
 
-	if s.tileFallbackImg != nil {
-		s.tileFallbackImg.Deallocate()
-		s.tileFallbackImg = nil
-	}
-
 	s.stats.LoadedChunks = 0
 	s.stats.VisibleChunks = 0
 	s.stats.StreamedEntities = 0
@@ -617,15 +611,11 @@ func (s *WorldSystem) bakeChunk(dst *ebiten.Image, chunk *WorldChunk) {
 				s.drawGeom.ColorScale.Reset()
 				dst.DrawImage(tex, &s.drawGeom)
 			} else if s.fallbackColor.A > 0 {
-				if s.tileFallbackImg == nil {
-					s.tileFallbackImg = ebiten.NewImage(1, 1)
-					s.tileFallbackImg.Fill(color.White)
-				}
 				s.drawGeom.GeoM.Reset()
 				s.drawGeom.GeoM.Scale(float64(ts), float64(ts))
 				s.drawGeom.GeoM.Translate(px, py)
 				s.drawGeom.ColorScale = RGBAToColorScale(s.fallbackColor)
-				dst.DrawImage(s.tileFallbackImg, &s.drawGeom)
+				dst.DrawImage(defaultWhiteImage(), &s.drawGeom)
 			}
 		}
 	}

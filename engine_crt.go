@@ -151,7 +151,7 @@ func (e *Engine) drawSceneWithCRT(screen *ebiten.Image, belowTr *sceneTransition
 	}
 
 	recreated := e.crtBuf == nil || e.crtBuf.Bounds().Dx() != w || e.crtBuf.Bounds().Dy() != h
-	e.crtBuf = ensureOffscreenTarget(e.crtBuf, w, h)
+	e.crtBuf = ensureOffscreenImage(e.crtBuf, w, h)
 	if recreated {
 		e.crtSubImg = nil
 		e.crtSubRect = image.Rectangle{}

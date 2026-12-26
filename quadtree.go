@@ -272,13 +272,6 @@ func (n *quadtreeNode) pruneDead(w *teishoku.World) int {
 	return pruned
 }
 
-func rectContainsRect(outer, inner Rectangle) bool {
-	return inner.Min.X >= outer.Min.X &&
-		inner.Min.Y >= outer.Min.Y &&
-		inner.Max.X <= outer.Max.X &&
-		inner.Max.Y <= outer.Max.Y
-}
-
 func (n *quadtreeNode) countAndReleaseChildren() int {
 	if n.children[0] == nil {
 		cnt := len(n.objects)
@@ -337,7 +330,7 @@ func (n *quadtreeNode) removeInBounds(bounds Rectangle) int {
 	if !n.bounds.Intersects(bounds) {
 		return 0
 	}
-	if rectContainsRect(bounds, n.bounds) {
+	if bounds.ContainsRect(n.bounds) {
 		return n.countAndReleaseChildren()
 	}
 	if n.children[0] == nil {

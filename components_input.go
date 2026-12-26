@@ -28,6 +28,7 @@ type KeyConfig struct {
 // InputComponent stores all input bindings and their current state.
 type InputComponent struct {
 	ID           int
+	Scope        InputScope
 	Bindings     map[Action][]KeyConfig
 	JustPressed  map[Action]bool
 	Pressed      map[Action]bool

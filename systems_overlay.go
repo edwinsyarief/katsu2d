@@ -203,7 +203,7 @@ func (s *CinematicOverlaySystem) Initialize(w *teishoku.World) {
 	s.tmHandle = teishoku.UseResource[TextureManager](w.Resources())
 
 	if info := GetHiResDisplayInfo(w); info != nil && info.Width > 0 && info.Height > 0 {
-		s.ensureTarget(info.Width, info.Height)
+		s.target = ensureOffscreenImage(s.target, info.Width, info.Height)
 	}
 
 	Subscribe(w, s.onEngineLayoutChanged)
@@ -221,23 +221,8 @@ func (s *CinematicOverlaySystem) Dispose() {
 	}
 }
 
-func (s *CinematicOverlaySystem) ensureTarget(width, height int) {
-	if width <= 0 || height <= 0 {
-		return
-	}
-	if s.target != nil {
-		bounds := s.target.Bounds()
-		if bounds.Dx() == width && bounds.Dy() == height {
-			return
-		}
-		s.target.Deallocate()
-		s.target = nil
-	}
-	s.target = newOffscreenImage(width, height)
-}
-
 func (s *CinematicOverlaySystem) onEngineLayoutChanged(evt EngineLayoutChangedEvent) {
-	s.ensureTarget(evt.Width, evt.Height)
+	s.target = ensureOffscreenImage(s.target, evt.Width, evt.Height)
 }
 
 func (s *CinematicOverlaySystem) onTimerFinished(evt TimerFinishedEvent) {
@@ -446,7 +431,7 @@ func (s *CinematicOverlaySystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				continue
 			}
 			if !flushed {
-				s.ensureTarget(width, height)
+				s.target = ensureOffscreenImage(s.target, width, height)
 				if s.target == nil {
 					return
 				}

@@ -26,9 +26,10 @@ type Engine struct {
 	tm       *TextureManager
 	fm       *FontManager
 	am       *AudioManager
-	shm      *ShaderManager
-	scm      *SceneManager
-	renderer *BatchRenderer
+	shm         *ShaderManager
+	scm         *SceneManager
+	inputRouter *InputRouter
+	renderer    *BatchRenderer
 
 	// Cached event channel for layout changes on the engine world
 	layoutEventCh teishoku.EventChannel[EngineLayoutChangedEvent]
@@ -226,6 +227,7 @@ func NewEngineWithInitialCapacity(capacity int, opts ...Option) *Engine {
 		fm:                    NewFontManager(),
 		am:                    NewAudioManager(44100),
 		shm:                   NewShaderManager(),
+		inputRouter:           NewInputRouter(),
 		renderer:              NewBatchRenderer(),
 		updateSystems:         make([]UpdateSystem, 0),
 		backgroundDrawSystems: make([]DrawSystem, 0),
@@ -260,6 +262,7 @@ func NewEngineWithInitialCapacity(capacity int, opts ...Option) *Engine {
 		e.shm,
 		e.scm,
 	)
+	setWorldInputRouter(e.world, e.inputRouter)
 	e.layoutEventCh = teishoku.NewEventChannel[EngineLayoutChangedEvent](getEventBus(e.world))
 
 	return e
@@ -325,6 +328,14 @@ func (e *Engine) ShaderManager() *ShaderManager {
 // SceneManager returns the engine's scene manager.
 func (e *Engine) SceneManager() *SceneManager {
 	return e.scm
+}
+
+// InputRouter returns the engine's shared input scope router.
+func (e *Engine) InputRouter() *InputRouter {
+	if e == nil {
+		return nil
+	}
+	return e.inputRouter
 }
 
 // Renderer returns the engine's shared BatchRenderer.
@@ -437,6 +448,7 @@ func (e *Engine) Update() error {
 	if e.quitRequested.Load() {
 		return ebiten.Termination
 	}
+	e.inputRouter.BeginFrame()
 	const rawDt = 1.0 / 60.0
 	dt := rawDt * e.timeScale
 

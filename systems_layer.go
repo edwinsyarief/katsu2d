@@ -2,7 +2,6 @@ package katsu2d
 
 import (
 	"image/color"
-	"math"
 
 	"github.com/edwinsyarief/teishoku"
 	"github.com/hajimehoshi/ebiten/v2"
@@ -94,29 +93,10 @@ func (s *LayerSystem) Buffer() *ebiten.Image {
 
 // ScreenToCanvas converts screen-space coordinates (x, y) into layer canvas coordinates.
 func (s *LayerSystem) ScreenToCanvas(x, y float64) Vector {
-	if s.width <= 0 || s.height <= 0 || s.screenWidth <= 0 || s.screenHeight <= 0 {
+	if s == nil || s.canvas == nil || s.width <= 0 || s.height <= 0 || s.screenWidth <= 0 || s.screenHeight <= 0 {
 		return V(x, y)
 	}
-	if s.stretched {
-		scaleX := float64(s.screenWidth) / float64(s.width)
-		scaleY := float64(s.screenHeight) / float64(s.height)
-		return V(x/scaleX, y/scaleY)
-	}
-
-	scaleX := float64(s.screenWidth) / float64(s.width)
-	scaleY := float64(s.screenHeight) / float64(s.height)
-	scale := math.Min(scaleX, scaleY)
-	if s.pixelPerfect && scale >= 1.0 {
-		scale = math.Floor(scale)
-	}
-	if scale <= 0 {
-		return V(x, y)
-	}
-	drawW := float64(s.width) * scale
-	drawH := float64(s.height) * scale
-	offsetX := (float64(s.screenWidth) - drawW) * 0.5
-	offsetY := (float64(s.screenHeight) - drawH) * 0.5
-	return V((x-offsetX)/scale, (y-offsetY)/scale)
+	return s.canvas.ScreenToCanvas(x, y)
 }
 
 // ScaleCursorPosition returns the current Ebitengine cursor position mapped into canvas coordinates.

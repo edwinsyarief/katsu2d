@@ -384,7 +384,7 @@ func (l *Line) Draw(screen *ebiten.Image, op *ebiten.DrawTrianglesOptions) {
 			v2 := p.Add(V(2, -2))
 			v3 := p.Add(V(-2, 2))
 			v4 := p.Add(V(2, 2))
-			l.appendDebugQuad(v1, v2, v3, v4, red)
+			l.debugVerts, l.debugIndices = appendDebugQuad(l.debugVerts, l.debugIndices, v1, v2, v3, v4, red)
 		}
 		for i := 0; i < len(l.debugPoints)-1; i++ {
 			p1 := l.debugPoints[i]
@@ -395,7 +395,7 @@ func (l *Line) Draw(screen *ebiten.Image, op *ebiten.DrawTrianglesOptions) {
 			v2 := p1.Sub(normal)
 			v3 := p2.Add(normal)
 			v4 := p2.Sub(normal)
-			l.appendDebugQuad(v1, v2, v3, v4, yellow)
+			l.debugVerts, l.debugIndices = appendDebugQuad(l.debugVerts, l.debugIndices, v1, v2, v3, v4, yellow)
 		}
 		if len(l.debugVerts) > 0 {
 			screen.DrawTriangles(l.debugVerts, l.debugIndices, l.whiteDot, op)
@@ -403,20 +403,21 @@ func (l *Line) Draw(screen *ebiten.Image, op *ebiten.DrawTrianglesOptions) {
 	}
 }
 
-func (l *Line) appendDebugQuad(v1, v2, v3, v4 Vector, clr color.RGBA) {
+func appendDebugQuad(verts []ebiten.Vertex, indices []uint16, v1, v2, v3, v4 Vector, clr color.RGBA) ([]ebiten.Vertex, []uint16) {
 	const inv255 = float32(1.0 / 255.0)
 	cr := float32(clr.R) * inv255
 	cg := float32(clr.G) * inv255
 	cb := float32(clr.B) * inv255
 	ca := float32(clr.A) * inv255
-	idx := uint16(len(l.debugVerts))
-	l.debugVerts = append(l.debugVerts,
+	idx := uint16(len(verts))
+	verts = append(verts,
 		ebiten.Vertex{DstX: float32(v1.X), DstY: float32(v1.Y), ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
 		ebiten.Vertex{DstX: float32(v2.X), DstY: float32(v2.Y), ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
 		ebiten.Vertex{DstX: float32(v3.X), DstY: float32(v3.Y), ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
 		ebiten.Vertex{DstX: float32(v4.X), DstY: float32(v4.Y), ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
 	)
-	l.debugIndices = append(l.debugIndices, idx, idx+1, idx+2, idx+1, idx+3, idx+2)
+	indices = append(indices, idx, idx+1, idx+2, idx+1, idx+3, idx+2)
+	return verts, indices
 }
 
 // GetBounds calculates the bounding rectangle of the line, taking its width into account.

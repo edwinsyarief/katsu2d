@@ -703,8 +703,8 @@ func (g *WorldGenerator) pickTileForBiome(biomeID BiomeID, tx, ty int, detail op
 func (g *WorldGenerator) encodeRLE() (tilesRLE, biomesRLE []uint32) {
 	for i := range g.chunks {
 		c := &g.chunks[i]
-		tilesRLE = appendRLEUint16(tilesRLE, c.Tiles)
-		biomesRLE = appendRLEBiomes(biomesRLE, c.Biomes)
+		tilesRLE = appendRLE(tilesRLE, c.Tiles)
+		biomesRLE = appendRLE(biomesRLE, c.Biomes)
 	}
 	return tilesRLE, biomesRLE
 }
@@ -761,20 +761,7 @@ func (g *WorldGenerator) loadFromCache() error {
 	return nil
 }
 
-func appendRLEUint16(dst []uint32, src []uint16) []uint32 {
-	for _, v := range src {
-		val := uint32(v)
-		n := len(dst)
-		if n >= 2 && dst[n-1] == val {
-			dst[n-2]++
-		} else {
-			dst = append(dst, 1, val)
-		}
-	}
-	return dst
-}
-
-func appendRLEBiomes(dst []uint32, src []BiomeID) []uint32 {
+func appendRLE[T ~uint16 | ~uint8](dst []uint32, src []T) []uint32 {
 	for _, v := range src {
 		val := uint32(v)
 		n := len(dst)

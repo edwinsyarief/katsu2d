@@ -15,6 +15,7 @@ type activeChordEntry struct {
 type InputSystem struct {
 	filter       *teishoku.Filter[InputComponent]
 	blockHandle  teishoku.ResourceHandle[inputBlockState]
+	routerHandle teishoku.ResourceHandle[InputRouter]
 	activeChords []activeChordEntry
 	pressedFn    func(id int, code InputCode) bool
 	justPressFn  func(id int, code InputCode) bool
@@ -39,6 +40,7 @@ func (s *InputSystem) Initialize(w *teishoku.World) {
 		teishoku.AddResource(res, &inputBlockState{})
 	}
 	s.blockHandle = teishoku.UseResource[inputBlockState](res)
+	s.routerHandle = teishoku.UseResource[InputRouter](res)
 	s.initialized = true
 }
 
@@ -51,22 +53,18 @@ func (s *InputSystem) Update(w *teishoku.World, dt float64) {
 	if state := s.blockHandle.Get(); state != nil && state.blocked {
 		s.filter.EachChunk(func(inputs []InputComponent) {
 			for i := range inputs {
-				inp := &inputs[i]
-				ensureInputStateMaps(inp)
-				for action := range inp.JustPressed {
-					inp.JustPressed[action] = false
-				}
-				for action := range inp.Pressed {
-					inp.Pressed[action] = false
-				}
-				for action := range inp.JustReleased {
-					inp.JustReleased[action] = false
-				}
-				inp.MouseWheelX = 0
-				inp.MouseWheelY = 0
+				clearInputComponentState(&inputs[i])
 			}
 		})
 		return
+	}
+
+	router := s.routerHandle.Get()
+	if router == nil && w != nil {
+		if ok, _ := teishoku.HasResource[InputRouter](w.Resources()); ok {
+			s.routerHandle = teishoku.UseResource[InputRouter](w.Resources())
+			router = s.routerHandle.Get()
+		}
 	}
 
 	var wx, wy float64
@@ -85,6 +83,9 @@ func (s *InputSystem) Update(w *teishoku.World, dt float64) {
 	s.filter.EachChunk(func(inputs []InputComponent) {
 		for i := range inputs {
 			inp := &inputs[i]
+			if inp.Scope != InputScopeNone && router != nil && !router.Allows(inp.Scope) {
+				continue
+			}
 			for _, bindings := range inp.Bindings {
 				for j := range bindings {
 					binding := &bindings[j]
@@ -104,6 +105,10 @@ func (s *InputSystem) Update(w *teishoku.World, dt float64) {
 	s.filter.EachChunk(func(inputs []InputComponent) {
 		for i := range inputs {
 			inp := &inputs[i]
+			if inp.Scope != InputScopeNone && router != nil && !router.Allows(inp.Scope) {
+				clearInputComponentState(inp)
+				continue
+			}
 			ensureInputStateMaps(inp)
 
 			// Reset states for the current frame.
@@ -225,6 +230,21 @@ func isAltOrMetaKey(k ebiten.Key) bool {
 		return true
 	}
 	return false
+}
+
+func clearInputComponentState(inp *InputComponent) {
+	ensureInputStateMaps(inp)
+	for action := range inp.JustPressed {
+		inp.JustPressed[action] = false
+	}
+	for action := range inp.Pressed {
+		inp.Pressed[action] = false
+	}
+	for action := range inp.JustReleased {
+		inp.JustReleased[action] = false
+	}
+	inp.MouseWheelX = 0
+	inp.MouseWheelY = 0
 }
 
 func ensureInputStateMaps(inp *InputComponent) {

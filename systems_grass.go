@@ -58,9 +58,8 @@ type grassLightFrameData struct {
 	cosOuter        float64
 	cosInner        float64
 	invConeSpan     float64
-	r, g, b         float64
+	r, g, b                float64
 	intensity              float64
-	flicker                float64
 	daylightVisible        float64
 	daylightShadowStrength float64
 	castShadows            bool
@@ -83,7 +82,6 @@ type grassOccluderFrameData struct {
 type grassDayNightFrameData struct {
 	active        bool
 	daylight      float64
-	timeOfDay     float64
 	shadowOpacity float64
 	sunAngle      float64
 	sunLength     float64
@@ -1304,36 +1302,13 @@ func (s *GrassControllerSystem) collectVisibleLights(hasCamCull bool, camCullRec
 				replaceIdx = farthestIdx
 			}
 
-			flicker := 1.0
-			if l.FlickerAmp > 0 && l.FlickerSpeed > 0 {
-				ph := s.elapsed*l.FlickerSpeed + l.FlickerPhase
-				mod := 1.0 + l.FlickerAmp*(0.6*math.Sin(ph)+0.4*math.Sin(ph*2.37+l.FlickerPhase*1.7))
-				flicker = math.Max(0.05, mod)
-			}
-
+			intensity, _ := resolveLightIntensityAndFalloff(l, s.elapsed)
 			ca := float64(l.Color.A) * inv255
 			if l.Color.A == 0 {
 				ca = 1.0
 			}
 
-			isSpot := l.Kind == Light2DSpot
-			var spotDirX, spotDirY, cosOuter, cosInner, invConeSpan float64
-			if isSpot {
-				sinD, cosD := math.Sincos(l.Direction)
-				spotDirX, spotDirY = cosD, sinD
-				cone := l.ConeAngle
-				if cone <= 0 {
-					cone = defaultLightConeAngle
-				}
-				halfCone := Clamp(cone, 0.05, math.Pi*2.0) * 0.5
-				cosOuter = math.Cos(halfCone)
-				innerHalf := halfCone * (1.0 - Clamp(l.SoftEdge, 0.0, 0.98))
-				cosInner = math.Cos(innerHalf)
-				if cosInner < cosOuter+0.001 {
-					cosInner = cosOuter + 0.001
-				}
-				invConeSpan = 1.0 / (cosInner - cosOuter)
-			}
+			isSpot, spotDirX, spotDirY, cosOuter, cosInner, invConeSpan := resolveSpotConeParams(l)
 
 			entry := grassLightFrameData{
 				posX:            posX,
@@ -1350,8 +1325,7 @@ func (s *GrassControllerSystem) collectVisibleLights(hasCamCull bool, camCullRec
 				r:               float64(l.Color.R) * inv255 * ca,
 				g:               float64(l.Color.G) * inv255 * ca,
 				b:               float64(l.Color.B) * inv255 * ca,
-				intensity:              l.Intensity * flicker,
-				flicker:                flicker,
+				intensity:              intensity,
 				daylightVisible:        Clamp(l.DaylightVisible, 0.0, 1.0),
 				daylightShadowStrength: Clamp(l.DaylightShadowStrength, 0.0, 1.0),
 				castShadows:            l.CastShadows,

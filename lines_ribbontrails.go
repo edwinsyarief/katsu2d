@@ -539,7 +539,7 @@ func (rt *RibbonTrails) Draw(screen *ebiten.Image, op *ebiten.DrawTrianglesOptio
 			v2 := p.pos.Add(V(2, -2))
 			v3 := p.pos.Add(V(-2, 2))
 			v4 := p.pos.Add(V(2, 2))
-			rt.appendDebugQuad(v1, v2, v3, v4, red)
+			rt.debugVerts, rt.debugIndices = appendDebugQuad(rt.debugVerts, rt.debugIndices, v1, v2, v3, v4, red)
 		}
 		for i := 0; i < len(rt.debugPoints)-1; i++ {
 			p1 := rt.debugPoints[i].pos
@@ -550,28 +550,12 @@ func (rt *RibbonTrails) Draw(screen *ebiten.Image, op *ebiten.DrawTrianglesOptio
 			v2 := p1.Sub(normal)
 			v3 := p2.Add(normal)
 			v4 := p2.Sub(normal)
-			rt.appendDebugQuad(v1, v2, v3, v4, yellow)
+			rt.debugVerts, rt.debugIndices = appendDebugQuad(rt.debugVerts, rt.debugIndices, v1, v2, v3, v4, yellow)
 		}
 		if len(rt.debugVerts) > 0 {
 			screen.DrawTriangles(rt.debugVerts, rt.debugIndices, rt.whiteDot, op)
 		}
 	}
-}
-
-func (rt *RibbonTrails) appendDebugQuad(v1, v2, v3, v4 Vector, clr color.RGBA) {
-	const inv255 = float32(1.0 / 255.0)
-	cr := float32(clr.R) * inv255
-	cg := float32(clr.G) * inv255
-	cb := float32(clr.B) * inv255
-	ca := float32(clr.A) * inv255
-	idx := uint16(len(rt.debugVerts))
-	rt.debugVerts = append(rt.debugVerts,
-		ebiten.Vertex{DstX: float32(v1.X), DstY: float32(v1.Y), ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
-		ebiten.Vertex{DstX: float32(v2.X), DstY: float32(v2.Y), ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
-		ebiten.Vertex{DstX: float32(v3.X), DstY: float32(v3.Y), ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
-		ebiten.Vertex{DstX: float32(v4.X), DstY: float32(v4.Y), ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
-	)
-	rt.debugIndices = append(rt.debugIndices, idx, idx+1, idx+2, idx+1, idx+3, idx+2)
 }
 
 func (rt *RibbonTrails) addTriangle(v1, v2, v3 Vector, c1, c2, c3 color.RGBA, u1, sv1, u2, sv2, u3, sv3 float32) {

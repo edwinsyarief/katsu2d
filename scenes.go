@@ -132,6 +132,7 @@ func (sm *SceneManager) AddScene(name string, scene *Scene) {
 			sm.engine.ShaderManager(),
 			sm,
 		)
+		setWorldInputRouter(scene.World(), sm.engine.InputRouter())
 	}
 }
 
@@ -175,6 +176,7 @@ func (sm *SceneManager) switchToInternal(name string) {
 		sm.engine.ShaderManager(),
 		sm,
 	)
+	setWorldInputRouter(sm.current.World(), sm.engine.InputRouter())
 	w, h := sm.engine.HiResSize()
 	updateHiResDisplayResource(sm.current.World(), w, h)
 	if sm.current.OnEnter != nil {

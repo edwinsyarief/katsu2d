@@ -87,9 +87,28 @@ func GetShaderManager(w *teishoku.World) *ShaderManager {
 	return res
 }
 
+func setWorldInputRouter(w *teishoku.World, ir *InputRouter) {
+	if w == nil || ir == nil {
+		return
+	}
+	res := w.Resources()
+	if ok, _ := teishoku.HasResource[InputRouter](res); !ok {
+		teishoku.AddResource(res, ir)
+	}
+}
+
 // GetSceneManager retrieves the SceneManager resource from the world.
 func GetSceneManager(w *teishoku.World) *SceneManager {
 	res, _ := teishoku.GetResource[SceneManager](w.Resources())
+	return res
+}
+
+// GetInputRouter retrieves the InputRouter resource from the world.
+func GetInputRouter(w *teishoku.World) *InputRouter {
+	if w == nil {
+		return nil
+	}
+	res, _ := teishoku.GetResource[InputRouter](w.Resources())
 	return res
 }
 

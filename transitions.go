@@ -515,12 +515,12 @@ func (c *sceneTransitionController) update(sm *SceneManager, dt float64) {
 }
 
 func (c *sceneTransitionController) ensureMaskBuf(w, h int) *ebiten.Image {
-	c.maskBuf = ensureOffscreenTarget(c.maskBuf, w, h)
+	c.maskBuf = ensureOffscreenImage(c.maskBuf, w, h)
 	return c.maskBuf
 }
 
 func (c *sceneTransitionController) ensureCaptureBuf(w, h int) *ebiten.Image {
-	c.captureBuf = ensureOffscreenTarget(c.captureBuf, w, h)
+	c.captureBuf = ensureOffscreenImage(c.captureBuf, w, h)
 	return c.captureBuf
 }
 
@@ -533,22 +533,6 @@ func (c *sceneTransitionController) dispose() {
 		c.captureBuf.Deallocate()
 		c.captureBuf = nil
 	}
-}
-
-func ensureOffscreenTarget(img *ebiten.Image, w, h int) *ebiten.Image {
-	if w <= 0 || h <= 0 {
-		return img
-	}
-	if img != nil {
-		b := img.Bounds()
-		if b.Dx() == w && b.Dy() == h {
-			return img
-		}
-		img.Deallocate()
-	}
-	return ebiten.NewImageWithOptions(image.Rect(0, 0, w, h), &ebiten.NewImageOptions{
-		Unmanaged: true,
-	})
 }
 
 func (c *sceneTransitionController) fillOpaqueBlack(dst *ebiten.Image) {

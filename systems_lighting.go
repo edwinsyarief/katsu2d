@@ -792,6 +792,9 @@ func newOffscreenImage(w, h int) *ebiten.Image {
 }
 
 func ensureOffscreenImage(img *ebiten.Image, w, h int) *ebiten.Image {
+	if w <= 0 || h <= 0 {
+		return img
+	}
 	if img != nil {
 		b := img.Bounds()
 		if b.Dx() == w && b.Dy() == h {
