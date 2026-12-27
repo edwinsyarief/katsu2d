@@ -181,7 +181,7 @@ func TestBuildLightShadowsConservativeViewportCulling(t *testing.T) {
 		shadowSoftness: 1.0,
 	}}
 	ls.hasClipWorld = false
-	ls.buildLightShadows(V(240, 135), &light, V(1, 0), math.Pi, &lm, false, 0.0)
+	ls.buildLightShadows(V(240, 135), 135, &light, V(1, 0), math.Pi, &lm, false, 0.0)
 	if len(ls.shadowInds) == 0 {
 		t.Fatal("expected shadow to be extruded when hasClipWorld=false")
 	}
@@ -189,25 +189,25 @@ func TestBuildLightShadowsConservativeViewportCulling(t *testing.T) {
 	ls.hasClipWorld = true
 	ls.clipWorldMinX, ls.clipWorldMinY = 0, 0
 	ls.clipWorldMaxX, ls.clipWorldMaxY = 480, 270
-	ls.buildLightShadows(V(240, 135), &light, V(1, 0), math.Pi, &lm, false, 0.0)
+	ls.buildLightShadows(V(240, 135), 135, &light, V(1, 0), math.Pi, &lm, false, 0.0)
 	if len(ls.shadowInds) != 0 {
 		t.Fatalf("expected off-screen away-casting circle shadow to be culled, got %d inds", len(ls.shadowInds))
 	}
 
 	// 2. Off-screen circle casting INTO viewport [0..480, 0..270] from an off-screen light.
-	ls.buildLightShadows(V(780, 135), &light, V(1, 0), math.Pi, &lm, false, 0.0)
+	ls.buildLightShadows(V(780, 135), 135, &light, V(1, 0), math.Pi, &lm, false, 0.0)
 	if len(ls.shadowInds) == 0 {
 		t.Fatal("expected off-screen circle shadow casting INTO viewport to be preserved")
 	}
 
 	// 3. Finite shadow barely ending outside viewport+32px vs reaching inside viewport+32px.
 	ls.occludersBuf[0].shadowLength = 40
-	ls.buildLightShadows(V(780, 135), &light, V(1, 0), math.Pi, &lm, false, 0.0)
+	ls.buildLightShadows(V(780, 135), 135, &light, V(1, 0), math.Pi, &lm, false, 0.0)
 	if len(ls.shadowInds) != 0 {
 		t.Fatalf("expected short off-screen finite shadow ending >32px outside viewport to be culled, got %d inds", len(ls.shadowInds))
 	}
 	ls.occludersBuf[0].shadowLength = 120
-	ls.buildLightShadows(V(780, 135), &light, V(1, 0), math.Pi, &lm, false, 0.0)
+	ls.buildLightShadows(V(780, 135), 135, &light, V(1, 0), math.Pi, &lm, false, 0.0)
 	if len(ls.shadowInds) == 0 {
 		t.Fatal("expected finite off-screen shadow reaching into viewport margin to be preserved")
 	}
@@ -215,7 +215,7 @@ func TestBuildLightShadowsConservativeViewportCulling(t *testing.T) {
 	// 4. Degenerate viewport bounds disable culling conservatively.
 	ls.occludersBuf[0].shadowLength = 40
 	ls.clipWorldMinX, ls.clipWorldMaxX = 100, 100
-	ls.buildLightShadows(V(780, 135), &light, V(1, 0), math.Pi, &lm, false, 0.0)
+	ls.buildLightShadows(V(780, 135), 135, &light, V(1, 0), math.Pi, &lm, false, 0.0)
 	if len(ls.shadowInds) == 0 {
 		t.Fatal("expected degenerate viewport bounds to disable culling")
 	}
@@ -244,7 +244,7 @@ func TestBuildLightShadowsConservativeViewportCulling(t *testing.T) {
 					}
 					ls.occludersBuf = []collectedOccluder{occ}
 					ls.hasClipWorld = false
-					ls.buildLightShadows(lp, &light, V(1, 0), math.Pi, &lm, true, 0.8)
+					ls.buildLightShadows(lp, lp.Y, &light, V(1, 0), math.Pi, &lm, true, 0.8)
 					// Check that for every emitted vertex, a tiny 1x1 viewport around that vertex
 					// is NEVER culled by isCircleShadowOutsideViewport.
 					dx, dy := occ.cx-lp.X, occ.cy-lp.Y
@@ -281,7 +281,7 @@ func TestBuildLightShadowsConservativeViewportCulling(t *testing.T) {
 	ls.clipWorldMaxX, ls.clipWorldMaxY = 480, 270
 	ls.occludersBuf[0].shadowLength = 0
 	if allocs := testing.AllocsPerRun(50, func() {
-		ls.buildLightShadows(V(780, 135), &light, V(1, 0), math.Pi, &lm, false, 0.0)
+		ls.buildLightShadows(V(780, 135), 135, &light, V(1, 0), math.Pi, &lm, false, 0.0)
 	}); allocs != 0 {
 		t.Fatalf("expected 0 allocs in buildLightShadows with viewport culling, got %.1f", allocs)
 	}

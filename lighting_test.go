@@ -147,7 +147,7 @@ func TestLightingOccluderTangentAndPolygonShadows(t *testing.T) {
 		WithLightDaylightVisible(0.7),
 		WithLightDaylightShadowStrength(0.4),
 	)
-	ls.buildLightShadows(V(100, 100), &pointLight, V(1, 0), math.Pi, &lm, true, 1.0)
+	ls.buildLightShadows(V(100, 100), 100, &pointLight, V(1, 0), math.Pi, &lm, true, 1.0)
 
 	// Infinite circle shadow: 5 soft root verts F[0..4] (A=0), 5 curved umbra verts U[5..9] (A=op),
 	// 5 extruded tip verts E[10..14] (A=op), 2 outer penumbra tips P1/P2 [15..16] (A=0),
@@ -198,7 +198,7 @@ func TestLightingOccluderTangentAndPolygonShadows(t *testing.T) {
 
 	// 2. Spotlight cone culling: aim spotlight to the LEFT (-X), occluder is to the RIGHT (+X) -> 0 shadows!
 	spotLight := NewSpotLight2D(250, math.Pi/3, color.RGBA{R: 255, G: 255, B: 230, A: 255}, WithLightDirection(math.Pi))
-	ls.buildLightShadows(V(100, 100), &spotLight, V(-1, 0), math.Pi/6, &lm, false, 0.0)
+	ls.buildLightShadows(V(100, 100), 100, &spotLight, V(-1, 0), math.Pi/6, &lm, false, 0.0)
 	if len(ls.shadowVerts) != 0 || len(ls.shadowInds) != 0 {
 		t.Fatalf("expected occluder behind spotlight cone to be culled, got %d verts", len(ls.shadowVerts))
 	}
@@ -217,7 +217,7 @@ func TestLightingOccluderTangentAndPolygonShadows(t *testing.T) {
 		ls.polyVertsBuf = ls.polyVertsBuf[:0]
 		ls.appendCollectedOccluder(teishoku.Entity{}, &circleT, &occ) // centered at (200, 100), spans X=[180..220], Y=[80..120]
 
-		ls.buildLightShadows(V(100, 100), &pointLight, V(1, 0), math.Pi, &lm, false, 0.0)
+		ls.buildLightShadows(V(100, 100), 100, &pointLight, V(1, 0), math.Pi, &lm, false, 0.0)
 		if len(ls.shadowInds) == 0 {
 			t.Fatalf("polygon case %d: expected non-empty shadow geometry", idx)
 		}
@@ -283,7 +283,7 @@ func TestLightingIgnoreEntity(t *testing.T) {
 		t.Fatalf("expected WithLightIgnoreEntity to set HasIgnoreEntity=true and IgnoreEntity=playerEnt")
 	}
 
-	ls.buildLightShadows(V(100, 100), &flashlight, V(1, 0), math.Pi/6, &lm, true, 1.0)
+	ls.buildLightShadows(V(100, 100), 100, &flashlight, V(1, 0), math.Pi/6, &lm, true, 1.0)
 	if len(ls.shadowVerts) != 21 || len(ls.dayShadowVerts) != 39 {
 		t.Fatalf("expected only treeEnt to cast shadows (21 shadow / 39 day verts), got %d / %d",
 			len(ls.shadowVerts), len(ls.dayShadowVerts))
@@ -300,7 +300,7 @@ func TestLightingIgnoreEntity(t *testing.T) {
 	playerOcc := teishoku.GetComponent[LightOccluderComponent](w, playerEnt)
 	ls.appendCollectedOccluder(playerEnt, playerT, playerOcc)
 
-	ls.buildLightShadows(V(100, 100), &flashlight, V(1, 0), math.Pi/6, &lm, true, 1.0)
+	ls.buildLightShadows(V(100, 100), 100, &flashlight, V(1, 0), math.Pi/6, &lm, true, 1.0)
 	if len(ls.shadowVerts) != 0 || len(ls.shadowInds) != 0 || len(ls.dayShadowVerts) != 0 || len(ls.dayShadowInds) != 0 {
 		t.Fatalf("expected 0 shadow/day verts when sole occluder is ignored, got %d/%d/%d/%d",
 			len(ls.shadowVerts), len(ls.shadowInds), len(ls.dayShadowVerts), len(ls.dayShadowInds))
@@ -308,7 +308,7 @@ func TestLightingIgnoreEntity(t *testing.T) {
 
 	// 3. Regular campfire light WITHOUT IgnoreEntity still receives shadows from playerEnt!
 	campfire := NewPointLight2D(260, color.RGBA{R: 255, G: 180, B: 90, A: 255})
-	ls.buildLightShadows(V(60, 100), &campfire, V(1, 0), math.Pi, &lm, false, 0.0)
+	ls.buildLightShadows(V(60, 100), 100, &campfire, V(1, 0), math.Pi, &lm, false, 0.0)
 	if len(ls.shadowVerts) != 21 || len(ls.shadowInds) != 78 {
 		t.Fatalf("expected campfire to receive shadows from playerEnt (21 verts / 78 inds), got %d / %d",
 			len(ls.shadowVerts), len(ls.shadowInds))
@@ -385,7 +385,7 @@ func TestLightingOccluderChainContinuousShadows(t *testing.T) {
 		WithLightDaylightVisible(0.75),
 		WithLightDaylightShadowStrength(0.60),
 	)
-	ls.buildLightShadows(V(260, 290), &flashlight, V(0, -1), math.Pi/4.0, &lm, true, 1.0)
+	ls.buildLightShadows(V(260, 290), 290, &flashlight, V(0, -1), math.Pi/4.0, &lm, true, 1.0)
 
 	numSegs := len(snakePts) - 1
 	const segVerts = 6 // 2 soft root + 2 umbra + 2 extruded tip verts per infinite spine segment
@@ -612,12 +612,12 @@ func BenchmarkLightingShadowBuild(b *testing.B) {
 	spotDir := V(1, 0)
 
 	// Warm up slice capacities once before timing.
-	ls.buildLightShadows(lightPos, &light, spotDir, math.Pi, &lm, true, 0.8)
+	ls.buildLightShadows(lightPos, lightPos.Y, &light, spotDir, math.Pi, &lm, true, 0.8)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		ls.buildLightShadows(lightPos, &light, spotDir, math.Pi, &lm, true, 0.8)
+		ls.buildLightShadows(lightPos, lightPos.Y, &light, spotDir, math.Pi, &lm, true, 0.8)
 	}
 }
 
@@ -659,12 +659,12 @@ func BenchmarkLightingChainShadowBuild(b *testing.B) {
 	spotDir := V(1, 0)
 
 	// Warm up slice capacities once before timing.
-	ls.buildLightShadows(lightPos, &light, spotDir, math.Pi, &lm, true, 0.8)
+	ls.buildLightShadows(lightPos, lightPos.Y, &light, spotDir, math.Pi, &lm, true, 0.8)
 
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		ls.buildLightShadows(lightPos, &light, spotDir, math.Pi, &lm, true, 0.8)
+		ls.buildLightShadows(lightPos, lightPos.Y, &light, spotDir, math.Pi, &lm, true, 0.8)
 	}
 }
 
@@ -800,7 +800,7 @@ func TestLightingCircleShadowExactSymmetry(t *testing.T) {
 			)
 			ls.occludersBuf = ls.occludersBuf[:0]
 			ls.appendCollectedOccluder(teishoku.Entity{}, &tr, &occ)
-			ls.buildLightShadows(lightPos, &light, spotDir, math.Pi, &lm, true, 0.8)
+			ls.buildLightShadows(lightPos, lightPos.Y, &light, spotDir, math.Pi, &lm, true, 0.8)
 
 			nonZeroPenumbra := 0
 			for _, x := range []float64{192, 200, 215, 240, 275, 310} {
@@ -1633,7 +1633,7 @@ func TestLightingElevationAwareOcclusion(t *testing.T) {
 
 	// 1. Valley floor light (Elevation=0 < MaxElevation=20): blocked by BOTH cliff chain and hilltop tree.
 	_, valleyLight := lb.Get(lightEnt)
-	ls.buildLightShadows(V(100, 150), valleyLight, V(1, 0), math.Pi, &lm, false, 0.0)
+	ls.buildLightShadows(V(100, 150), 150, valleyLight, V(1, 0), math.Pi, &lm, false, 0.0)
 	if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 210, 105); a < 0.90 {
 		t.Fatalf("expected valley floor light (Elevation=0) to be blocked behind cliff at (210,105), got alpha=%.3f", a)
 	}
@@ -1649,7 +1649,7 @@ func TestLightingElevationAwareOcclusion(t *testing.T) {
 
 	// 2. Just below cliff top (Elevation=19.5 < 20): cliff still blocks.
 	justBelow := NewPointLight2D(320, color.RGBA{R: 255, G: 220, B: 160, A: 255}, WithLightElevation(19.5))
-	ls.buildLightShadows(V(100, 150), &justBelow, V(1, 0), math.Pi, &lm, false, 0.0)
+	ls.buildLightShadows(V(100, 150), 150, &justBelow, V(1, 0), math.Pi, &lm, false, 0.0)
 	if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 210, 105); a < 0.90 {
 		t.Fatalf("expected light at Elevation=19.5 (< 20) to be blocked behind cliff, got alpha=%.3f", a)
 	}
@@ -1658,7 +1658,7 @@ func TestLightingElevationAwareOcclusion(t *testing.T) {
 	//    cliff chain, box, and circle (MaxElevation=20) are ALL skipped, while MaxElevation=0 tree STILL blocks!
 	for _, elev := range []float64{20.0, 22.0} {
 		valleyLight.Elevation = elev
-		ls.buildLightShadows(V(100, 150), valleyLight, V(1, 0), math.Pi, &lm, false, 0.0)
+		ls.buildLightShadows(V(100, 150), 150, valleyLight, V(1, 0), math.Pi, &lm, false, 0.0)
 		// Only the single hilltop tree (21 circle shadow verts) should emit shadow geometry.
 		if len(ls.shadowVerts) != 21 || len(ls.shadowInds) != 78 {
 			t.Fatalf("elev=%.1f: expected ONLY hilltop tree shadows (21 verts / 78 inds), got %d / %d",
@@ -1754,7 +1754,7 @@ func TestLightingSolidWallBlocksObjectLight(t *testing.T) {
 	}
 
 	// 1. buildLightShadows separates solid wall shadows (objShadowVerts) from ground-only tree shadows (shadowVerts).
-	ls.buildLightShadows(V(120, 135), ptLight, V(1, 0), math.Pi, &lm, false, 0.0)
+	ls.buildLightShadows(V(120, 135), 135, ptLight, V(1, 0), math.Pi, &lm, false, 0.0)
 	if len(ls.objShadowInds) == 0 || len(ls.shadowInds) != 78 {
 		t.Fatalf("expected non-empty objShadowInds for wall and 78 shadowInds for tree, got obj=%d ground=%d",
 			len(ls.objShadowInds), len(ls.shadowInds))
@@ -1936,8 +1936,8 @@ func TestLightingPhase8ZeroAllocHotPaths(t *testing.T) {
 
 	// Warm up slice capacities before checking allocations.
 	ls.collectOccluders(cam)
-	ls.buildLightShadows(V(100, 150), &valleyLight, V(1, 0), math.Pi, &lm, true, 0.5)
-	ls.buildLightShadows(V(100, 150), &hilltopLight, V(1, 0), math.Pi, &lm, true, 0.5)
+	ls.buildLightShadows(V(100, 150), 150, &valleyLight, V(1, 0), math.Pi, &lm, true, 0.5)
+	ls.buildLightShadows(V(100, 150), 150, &hilltopLight, V(1, 0), math.Pi, &lm, true, 0.5)
 	_ = ls.PointLightShadowFactor(w, teishoku.Entity{}, 280, 150)
 
 	if allocs := testing.AllocsPerRun(50, func() {
@@ -1947,8 +1947,8 @@ func TestLightingPhase8ZeroAllocHotPaths(t *testing.T) {
 	}
 
 	if allocs := testing.AllocsPerRun(50, func() {
-		ls.buildLightShadows(V(100, 150), &valleyLight, V(1, 0), math.Pi, &lm, true, 0.5)
-		ls.buildLightShadows(V(100, 150), &hilltopLight, V(1, 0), math.Pi, &lm, true, 0.5)
+		ls.buildLightShadows(V(100, 150), 150, &valleyLight, V(1, 0), math.Pi, &lm, true, 0.5)
+		ls.buildLightShadows(V(100, 150), 150, &hilltopLight, V(1, 0), math.Pi, &lm, true, 0.5)
 	}); allocs != 0 {
 		t.Fatalf("expected 0 allocations in elevation + solid-wall buildLightShadows, got %.1f", allocs)
 	}
@@ -4100,7 +4100,7 @@ func TestLightingCircleShadowStraightEdgesAndSmoothFalloff(t *testing.T) {
 	tr := TransformComponent{Position: occPos, Scale: Point{X: 1, Y: 1}}
 	ls.occludersBuf = ls.occludersBuf[:0]
 	ls.appendCollectedOccluder(teishoku.Entity{}, &tr, &occ)
-	ls.buildLightShadows(lightPos, &light, V(1, 0), math.Pi, &lm, true, 0.8)
+	ls.buildLightShadows(lightPos, lightPos.Y, &light, V(1, 0), math.Pi, &lm, true, 0.8)
 
 	if len(ls.shadowVerts) != 39 || len(ls.shadowInds) != 174 {
 		t.Fatalf("expected 39 verts / 174 inds for finite circle shadow, got %d / %d", len(ls.shadowVerts), len(ls.shadowInds))
@@ -4203,7 +4203,7 @@ func TestLightingCircleShadowStraightEdgesAndSmoothFalloff(t *testing.T) {
 	)
 	ls.occludersBuf = ls.occludersBuf[:0]
 	ls.appendCollectedOccluder(teishoku.Entity{}, &tr, &longOcc)
-	ls.buildLightShadows(lightPos, &light, V(1, 0), math.Pi, &lm, true, 0.8)
+	ls.buildLightShadows(lightPos, lightPos.Y, &light, V(1, 0), math.Pi, &lm, true, 0.8)
 	maxTipDist := 0.0
 	for k := 20; k <= 24; k++ {
 		if d := math.Hypot(float64(ls.shadowVerts[k].DstX)-lightPos.X, float64(ls.shadowVerts[k].DstY)-lightPos.Y); d > maxTipDist {
@@ -4250,11 +4250,777 @@ func TestLightingCircleShadowStraightEdgesAndSmoothFalloff(t *testing.T) {
 	ls.appendCollectedOccluder(teishoku.Entity{}, &trChain, &chainOcc)
 
 	// Warm up slice capacities once.
-	ls.buildLightShadows(lightPos, &light, V(1, 0), math.Pi, &lm, true, 0.8)
+	ls.buildLightShadows(lightPos, lightPos.Y, &light, V(1, 0), math.Pi, &lm, true, 0.8)
 	allocs := testing.AllocsPerRun(50, func() {
-		ls.buildLightShadows(lightPos, &light, V(1, 0), math.Pi, &lm, true, 0.8)
+		ls.buildLightShadows(lightPos, lightPos.Y, &light, V(1, 0), math.Pi, &lm, true, 0.8)
 	})
 	if allocs != 0 {
 		t.Fatalf("expected 0.00 allocs/run in buildLightShadows (mixed finite/infinite/chain/polygon), got %.2f", allocs)
+	}
+
+	// 6. Verify SelfShadowPadding == 0 keeps the convex root cap tucked inside the occluder base
+	//    with zero bright concave gap and no outer feather vertex protruding past 0.85*r toward the light.
+	for _, tc := range []struct {
+		name      string
+		radius    float64
+		soft      float64
+		shadowLen float64
+		dist      float64
+	}{
+		{name: "BoulderFinite", radius: 17.5, soft: 1.95, shadowLen: 160.0, dist: 120.0},
+		{name: "BoulderInfinite", radius: 17.5, soft: 1.95, shadowLen: 0.0, dist: 120.0},
+		{name: "HighSoftFinite", radius: 17.5, soft: 4.0, shadowLen: 160.0, dist: 120.0},
+		{name: "SmallPropFinite", radius: 8.0, soft: 2.0, shadowLen: 90.0, dist: 80.0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			capBulge, rootFeather, _ := circleShadowRootMetrics(tc.radius, tc.soft, tc.dist, 0.0, tc.shadowLen, tc.shadowLen > 0)
+			if capBulge+rootFeather > 0.85*tc.radius {
+				t.Fatalf("capBulge (%.3f) + rootFeather (%.3f) = %.3f exceeds 0.85*r (%.3f)",
+					capBulge, rootFeather, capBulge+rootFeather, 0.85*tc.radius)
+			}
+
+			tcPos := Point{X: lightPos.X + tc.dist, Y: lightPos.Y}
+			tcOcc := NewCircleOccluder(tc.radius,
+				WithOccluderOpacity(0.92),
+				WithOccluderSelfShadowPadding(0.0),
+				WithOccluderShadowLength(tc.shadowLen),
+				WithOccluderShadowSoftness(tc.soft),
+			)
+			tcTr := TransformComponent{Position: tcPos, Scale: Point{X: 1, Y: 1}}
+			ls.occludersBuf = ls.occludersBuf[:0]
+			ls.appendCollectedOccluder(teishoku.Entity{}, &tcTr, &tcOcc)
+			ls.buildLightShadows(lightPos, lightPos.Y, &light, V(1, 0), math.Pi, &lm, false, 0.0)
+
+			maxAllowed := 0.85 * tc.radius
+			for k := 0; k < circleShadowArcSteps+1; k++ {
+				protrusion := tcPos.X - float64(ls.shadowVerts[k].DstX)
+				if protrusion > maxAllowed {
+					t.Fatalf("root feather vertex F[%d] protrudes %.3f px toward light (> 0.85*r = %.3f px)",
+						k, protrusion, maxAllowed)
+				}
+				umbraForward := tcPos.X - float64(ls.shadowVerts[circleShadowArcSteps+1+k].DstX)
+				if umbraForward < -1e-4 {
+					t.Fatalf("umbra root vertex U[%d] recessed %.3f px behind center (concave gap)", k, -umbraForward)
+				}
+			}
+			centerUmbraForward := tcPos.X - float64(ls.shadowVerts[circleShadowArcSteps+1+circleShadowArcSteps/2].DstX)
+			if centerUmbraForward <= 0.1*tc.radius {
+				t.Fatalf("expected convex umbra cap behind center (> %.3f px), got %.3f px", 0.1*tc.radius, centerUmbraForward)
+			}
+		})
+	}
+}
+
+func TestEntityLuminousSplitOcclusionAndZeroAllocs(t *testing.T) {
+	// 1. Lifecycle contract (works headlessly in parent process).
+	w := teishoku.NewWorld(32)
+	entBldr := teishoku.NewBuilder[TransformComponent](w)
+	entA := entBldr.NewEntityWith(TransformComponent{})
+	entB := entBldr.NewEntityWith(TransformComponent{})
+	entC := entBldr.NewEntityWith(TransformComponent{})
+	ls := NewLightingSystem(WithLightingDownsample(1.0), WithLightingSyncAmbient(true), WithLightingBloomStrength(0.0))
+	if ls.HasEntityLuminousDrawers() {
+		t.Fatal("expected HasEntityLuminousDrawers() == false when empty")
+	}
+	calls := 0
+	ls.SetEntityLuminousDrawer(entA, func(_ *teishoku.World, _ *BatchRenderer) { calls = 1 })
+	ls.SetEntityLuminousDrawer(entB, func(_ *teishoku.World, _ *BatchRenderer) { calls = 2 })
+	if len(ls.entityLuminous) != 2 {
+		t.Fatalf("expected 2 drawers registered, got %d", len(ls.entityLuminous))
+	}
+	// Not active until split-layer rendering begins.
+	if ls.HasEntityLuminousDrawers() {
+		t.Fatal("expected HasEntityLuminousDrawers() == false when splitActive == false")
+	}
+	// Updating in-place must not duplicate entry.
+	ls.SetEntityLuminousDrawer(entA, func(_ *teishoku.World, _ *BatchRenderer) { calls = 10 })
+	if len(ls.entityLuminous) != 2 {
+		t.Fatalf("expected in-place update to keep length 2, got %d", len(ls.entityLuminous))
+	}
+	// Passing nil removes entry cleanly and zeroes trailing ref.
+	ls.SetEntityLuminousDrawer(entA, nil)
+	if len(ls.entityLuminous) != 1 || ls.entityLuminous[0].entity != entB {
+		t.Fatalf("expected only entB after nil removal, got len=%d", len(ls.entityLuminous))
+	}
+	if ls.entityLuminous[:cap(ls.entityLuminous)][1].draw != nil {
+		t.Fatal("expected trailing draw ref to be nil'd on removal")
+	}
+	// Removing missing entity is a safe no-op.
+	ls.RemoveEntityLuminousDrawer(entC)
+	if len(ls.entityLuminous) != 1 {
+		t.Fatalf("expected removing missing entity to keep length 1, got %d", len(ls.entityLuminous))
+	}
+	ls.ClearEntityLuminousDrawers()
+	if len(ls.entityLuminous) != 0 || ls.entityLuminous[:cap(ls.entityLuminous)][0].draw != nil {
+		t.Fatal("expected ClearEntityLuminousDrawers to empty slice and nil refs")
+	}
+	ls.SetEntityLuminousDrawer(entA, func(_ *teishoku.World, _ *BatchRenderer) { calls = 3 })
+	ls.Dispose()
+	if len(ls.entityLuminous) != 0 {
+		t.Fatalf("expected Dispose() to clear entity luminous drawers, got %d", len(ls.entityLuminous))
+	}
+	_ = calls
+
+	// 2. Contract & zero-alloc checks without needing live RunGame.
+	{
+		const sw, sh = 240, 200
+		cw := teishoku.NewWorld(32)
+		tm := NewTextureManager(WithAtlas(false))
+		solid := ebiten.NewImage(64, 64)
+		defer solid.Deallocate()
+		solid.Fill(color.RGBA{R: 160, G: 160, B: 160, A: 255})
+		texID := tm.Add(solid)
+		teishoku.AddResource(cw.Resources(), tm)
+		teishoku.AddResource(cw.Resources(), &ActiveCamera{
+			HasCamera:  true,
+			Zoom:       1.0,
+			Position:   V(120, 100),
+			ViewBounds: NewRectangle(0, 0, sw, sh),
+		})
+		amb := EnsureAmbientLight(cw)
+		amb.Active = true
+		amb.Color = color.RGBA{R: 128, G: 128, B: 128, A: 255}
+		amb.DaylightFactor = 0.0
+
+		spB := teishoku.NewBuilder3[TransformComponent, SpriteComponent, OrderableComponent](cw)
+		bgEnt := spB.NewEntityWith(
+			TransformComponent{Position: Point{X: 100, Y: 50}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 30, Y: 20}, Z: 1},
+			NewSpriteComponent(texID, 60, 80),
+			OrderableComponent{AutoSortY: true},
+		)
+		midEnt := teishoku.NewBuilder4[TransformComponent, SpriteComponent, LightOccluderComponent, OrderableComponent](cw).NewEntityWith(
+			TransformComponent{Position: Point{X: 100, Y: 100}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 12, Y: 20}, Z: 1},
+			NewSpriteComponent(texID, 24, 32),
+			NewCircleOccluder(7.0, WithOccluderOpacity(0.95)),
+			OrderableComponent{AutoSortY: true},
+		)
+		spB.NewEntityWith(
+			TransformComponent{Position: Point{X: 100, Y: 140}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 30, Y: 40}, Z: 1},
+			NewSpriteComponent(texID, 60, 48),
+			OrderableComponent{AutoSortY: true},
+		)
+		teishoku.NewBuilder2[TransformComponent, Light2DComponent](cw).NewEntityWith(
+			TransformComponent{Position: Point{X: 100, Y: 100}, Scale: Point{X: 1, Y: 1}, Z: 1},
+			NewSpotLight2D(160, 120.0*math.Pi/180.0, color.RGBA{R: 255, G: 255, B: 255, A: 255},
+				WithLightDirection(math.Pi*0.5),
+				WithLightOffset(V(0, -18)),
+				WithLightSoftEdge(0.25),
+				WithLightIntensity(1.2),
+				WithLightCastShadows(true),
+				WithLightIgnoreEntity(midEnt),
+			),
+		)
+
+		cls := NewLightingSystem(WithLightingDownsample(1.0), WithLightingSyncAmbient(true), WithLightingBloomStrength(0.0))
+		cls.Initialize(cw)
+		defer cls.Dispose()
+		ordSys := NewOrderedSpriteSystem()
+		ordSys.SetLightingSystem(cls)
+		ordSys.Initialize(cw)
+		ordSys.Update(cw, 1.0/60.0)
+
+		screen := ebiten.NewImage(sw, sh)
+		defer screen.Deallocate()
+		rdr := NewBatchRenderer()
+		luminousCalls := 0
+		bgDrawer := func(_ *teishoku.World, _ *BatchRenderer) {
+			luminousCalls++
+		}
+		midDrawer := func(_ *teishoku.World, r *BatchRenderer) {
+			luminousCalls++
+			r.AddQuadWithBlend(V(100, 100), V(20, 20), V(0, 0), V(1, 1), 0, solid, color.RGBA{R: 255, G: 255, B: 255, A: 255}, ebiten.BlendLighter, 0, 0, 64, 64, 40, 40)
+		}
+
+		// Background luminous drawer must NOT consume casterSplitDone before midEnt.
+		cls.SetEntityLuminousDrawer(bgEnt, bgDrawer)
+		cls.SetEntityLuminousDrawer(midEnt, midDrawer)
+		cls.Update(cw, 1.0/60.0)
+		rdr.Begin(screen)
+		cls.DrawGround(cw, rdr)
+		if !cls.HasEntityLuminousDrawers() {
+			t.Fatal("expected HasEntityLuminousDrawers() == true during split-layer draw")
+		}
+		if gotEnt, active := cls.ActiveCasterSplit(); !active || gotEnt != midEnt {
+			t.Fatalf("expected ActiveCasterSplit() == (%+v, true), got (%+v, %v)", midEnt, gotEnt, active)
+		}
+		ordSys.Draw(cw, rdr)
+		if luminousCalls != 2 {
+			t.Fatalf("expected 2 luminous callbacks invoked, got %d", luminousCalls)
+		}
+		if !cls.casterSplitDone {
+			t.Fatal("expected combined luminous+caster flush to set casterSplitDone == true")
+		}
+		cls.DrawObjects(cw, rdr)
+		rdr.Flush()
+
+		// Verify 0 extra allocations in katsu2d on lookup miss, in-place update, and combined flush.
+		cls.RemoveEntityLuminousDrawer(bgEnt)
+		noSplitEnt := spB.NewEntityWith(
+			TransformComponent{Position: Point{X: 20, Y: 20}, Scale: Point{X: 1, Y: 1}},
+			NewSpriteComponent(texID, 4, 4),
+			OrderableComponent{AutoSortY: true},
+		)
+		noopDrawer := func(_ *teishoku.World, _ *BatchRenderer) {}
+		if allocs := testing.AllocsPerRun(50, func() {
+			_ = cls.HasEntityLuminousDrawers()
+			cls.SetEntityLuminousDrawer(midEnt, noopDrawer)
+			_ = cls.FlushEntityLuminousSplit(cw, noSplitEnt, rdr)
+		}); allocs != 0 {
+			t.Fatalf("expected 0.00 allocs/run in HasEntityLuminousDrawers/Set(in-place)/Flush(miss), got %.2f", allocs)
+		}
+
+		cls.Update(cw, 1.0/60.0)
+		rdr.Begin(screen)
+		cls.DrawGround(cw, rdr)
+		ordSys.Draw(cw, rdr)
+		cls.DrawObjects(cw, rdr)
+		rdr.Flush()
+
+		// Baseline: caster-split path without luminous drawer (measures Ebitengine's internal DrawTriangles/Clear command queue allocs).
+		cls.RemoveEntityLuminousDrawer(midEnt)
+		casterOnlyAllocs := testing.AllocsPerRun(50, func() {
+			rdr.Begin(screen)
+			cls.splitActive = true
+			cls.savedScreen = screen
+			cls.savedScreenBounds = screen.Bounds()
+			cls.hasCasterSplit = true
+			cls.casterSplitEnt = midEnt
+			cls.casterSplitDone = false
+			ordSys.Draw(cw, rdr)
+			cls.DrawObjects(cw, rdr)
+			rdr.Flush()
+		})
+
+		// Combined caster + luminous split with no-op drawer must add 0.00 allocs over caster-split alone.
+		cls.SetEntityLuminousDrawer(midEnt, noopDrawer)
+		luminousNoopAllocs := testing.AllocsPerRun(50, func() {
+			rdr.Begin(screen)
+			cls.splitActive = true
+			cls.savedScreen = screen
+			cls.savedScreenBounds = screen.Bounds()
+			cls.hasCasterSplit = true
+			cls.casterSplitEnt = midEnt
+			cls.casterSplitDone = false
+			ordSys.Draw(cw, rdr)
+			cls.DrawObjects(cw, rdr)
+			rdr.Flush()
+		})
+		if delta := luminousNoopAllocs - casterOnlyAllocs; delta != 0 {
+			t.Fatalf("expected 0.00 extra allocs/run for combined FlushEntityLuminousSplit over FlushCasterSplit, got %.2f (lum=%.2f base=%.2f)", delta, luminousNoopAllocs, casterOnlyAllocs)
+		}
+
+		// Single quad flush baseline vs active luminous quad drawer must also add 0.00 allocs.
+		quadFlushAllocs := testing.AllocsPerRun(50, func() {
+			rdr.Begin(screen)
+			rdr.AddQuadWithBlend(V(100, 100), V(20, 20), V(0, 0), V(1, 1), 0, solid, color.RGBA{R: 255, G: 255, B: 255, A: 255}, ebiten.BlendLighter, 0, 0, 64, 64, 40, 40)
+			rdr.Flush()
+		})
+		cls.SetEntityLuminousDrawer(midEnt, midDrawer)
+		luminousQuadAllocs := testing.AllocsPerRun(50, func() {
+			rdr.Begin(screen)
+			cls.splitActive = true
+			cls.savedScreen = screen
+			cls.savedScreenBounds = screen.Bounds()
+			cls.hasCasterSplit = true
+			cls.casterSplitEnt = midEnt
+			cls.casterSplitDone = false
+			ordSys.Draw(cw, rdr)
+			cls.DrawObjects(cw, rdr)
+			rdr.Flush()
+		})
+		if delta := luminousQuadAllocs - (casterOnlyAllocs + quadFlushAllocs); delta != 0 {
+			t.Fatalf("expected 0.00 extra allocs/run for luminous quad drawer, got %.2f (lum=%.2f base=%.2f quad=%.2f)", delta, luminousQuadAllocs, casterOnlyAllocs, quadFlushAllocs)
+		}
+	}
+
+	if os.Getenv("CI") != "" || (runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "") {
+		t.Skip("skipping live ebiten.RunGame GPU pixel-readback probe in headless CI")
+	}
+	const subEnv = "KATSU2D_LUMINOUS_SPLIT_GPU_CHILD"
+	if os.Getenv(subEnv) != "1" {
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatalf("os.Executable: %v", err)
+		}
+		cmd := exec.Command(exe, "-test.v", "-test.run=^TestEntityLuminousSplitOcclusionAndZeroAllocs$")
+		cmd.Env = append(os.Environ(), subEnv+"=1")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("GPU subprocess failed: %v\n%s", err, out)
+		}
+		return
+	}
+
+	absDiffU8 := func(a, b uint8) int {
+		if a > b {
+			return int(a - b)
+		}
+		return int(b - a)
+	}
+	maxRGBDiff := func(a, b color.RGBA) int {
+		d := absDiffU8(a.R, b.R)
+		if dg := absDiffU8(a.G, b.G); dg > d {
+			d = dg
+		}
+		if db := absDiffU8(a.B, b.B); db > d {
+			d = db
+		}
+		return d
+	}
+	pxAt := func(buf []byte, w, x, y int) color.RGBA {
+		i := (y*w + x) * 4
+		return color.RGBA{R: buf[i], G: buf[i+1], B: buf[i+2], A: buf[i+3]}
+	}
+
+	runner := &casterSplitGPURunner{
+		probe: func(screen *ebiten.Image) {
+			const sw, sh = 480, 270
+			gw := teishoku.NewWorld(64)
+			tm := NewTextureManager(WithAtlas(false))
+
+			bgImg := ebiten.NewImage(64, 64)
+			defer bgImg.Deallocate()
+			bgImg.Fill(color.RGBA{R: 90, G: 90, B: 90, A: 255})
+			bgTexID := tm.Add(bgImg)
+
+			playerImg := ebiten.NewImage(64, 64)
+			defer playerImg.Deallocate()
+			playerImg.Fill(color.RGBA{R: 110, G: 110, B: 110, A: 255})
+			playerTexID := tm.Add(playerImg)
+
+			fgImg := ebiten.NewImage(64, 64)
+			defer fgImg.Deallocate()
+			fgImg.Fill(color.RGBA{R: 180, G: 80, B: 80, A: 255})
+			fgTexID := tm.Add(fgImg)
+
+			whiteImg := ebiten.NewImage(16, 16)
+			defer whiteImg.Deallocate()
+			whiteImg.Fill(color.RGBA{R: 255, G: 255, B: 255, A: 255})
+
+			teishoku.AddResource(gw.Resources(), tm)
+			teishoku.AddResource(gw.Resources(), &ActiveCamera{
+				HasCamera:  true,
+				Zoom:       1.0,
+				Position:   V(240, 135),
+				ViewBounds: NewRectangle(0, 0, sw, sh),
+			})
+			amb := EnsureAmbientLight(gw)
+			amb.Active = true
+			amb.Color = color.RGBA{R: 180, G: 180, B: 180, A: 255}
+			amb.DaylightFactor = 0.0
+
+			spB := teishoku.NewBuilder3[TransformComponent, SpriteComponent, OrderableComponent](gw)
+			// 1. Background entity at y = 50 covering X=[60..140], Y=[30..130].
+			spB.NewEntityWith(
+				TransformComponent{Position: Point{X: 100, Y: 50}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 40, Y: 20}, Z: 1},
+				NewSpriteComponent(bgTexID, 80, 100),
+				OrderableComponent{AutoSortY: true},
+			)
+			// 2. Player/caster entity at y = 100 covering X=[88..112], Y=[80..112].
+			playerEnt := teishoku.NewBuilder4[TransformComponent, SpriteComponent, LightOccluderComponent, OrderableComponent](gw).NewEntityWith(
+				TransformComponent{Position: Point{X: 100, Y: 100}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 12, Y: 20}, Z: 1},
+				NewSpriteComponent(playerTexID, 24, 32),
+				NewCircleOccluder(7.0, WithOccluderOpacity(0.95)),
+				OrderableComponent{AutoSortY: true},
+			)
+			// 3. Opaque foreground occluder at y = 140 overlapping lower luminous rect: X=[60..140], Y=[100..150].
+			spB.NewEntityWith(
+				TransformComponent{Position: Point{X: 100, Y: 140}, Scale: Point{X: 1, Y: 1}, Offset: Point{X: 40, Y: 40}, Z: 1},
+				NewSpriteComponent(fgTexID, 80, 50),
+				OrderableComponent{AutoSortY: true},
+			)
+
+			gls := NewLightingSystem(WithLightingDownsample(1.0), WithLightingSyncAmbient(true), WithLightingBloomStrength(0.0))
+			gls.Initialize(gw)
+			defer gls.Dispose()
+
+			ordSys := NewOrderedSpriteSystem()
+			ordSys.SetLightingSystem(gls)
+			ordSys.Initialize(gw)
+			ordSys.Update(gw, 1.0/60.0)
+
+			rdr := NewBatchRenderer()
+			baseBuf := make([]byte, sw*sh*4)
+			lumBuf := make([]byte, sw*sh*4)
+
+			luminousDrawer := func(_ *teishoku.World, r *BatchRenderer) {
+				// Covers X=[80..120], Y=[80..120], overlapping both unblocked player (y=92) and foreground occluder (y=108).
+				r.AddQuadWithBlend(
+					V(100, 100), V(20, 20), V(0, 0), V(1, 1), 0,
+					whiteImg, color.RGBA{R: 255, G: 255, B: 255, A: 255}, ebiten.BlendLighter,
+					0, 0, 16, 16, 40, 40,
+				)
+			}
+
+			renderFrame := func(dst []byte) {
+				screen.Fill(color.RGBA{R: 40, G: 40, B: 40, A: 255})
+				gls.Update(gw, 1.0/60.0)
+				rdr.Begin(screen)
+				gls.GroundPass().Draw(gw, rdr)
+				ordSys.Draw(gw, rdr)
+				gls.ObjectPass().Draw(gw, rdr)
+				rdr.Flush()
+				screen.ReadPixels(dst)
+			}
+
+			checkOcclusion := func(label string, expectCasterSplit bool) {
+				gls.ClearEntityLuminousDrawers()
+				renderFrame(baseBuf)
+
+				gls.SetEntityLuminousDrawer(playerEnt, luminousDrawer)
+				gls.Update(gw, 1.0/60.0)
+				rdr.Begin(screen)
+				gls.GroundPass().Draw(gw, rdr)
+				if _, active := gls.ActiveCasterSplit(); active != expectCasterSplit {
+					t.Fatalf("%s: expected ActiveCasterSplit active=%v, got %v", label, expectCasterSplit, active)
+				}
+				ordSys.Draw(gw, rdr)
+				if expectCasterSplit && !gls.casterSplitDone {
+					t.Fatalf("%s: expected casterSplitDone == true after combined flush", label)
+				}
+				gls.ObjectPass().Draw(gw, rdr)
+				rdr.Flush()
+				screen.ReadPixels(lumBuf)
+
+				// Unblocked player pixel at (100, 92): luminous overlay must brighten it dramatically.
+				basePlayer := pxAt(baseBuf, sw, 100, 92)
+				lumPlayer := pxAt(lumBuf, sw, 100, 92)
+				if int(lumPlayer.R)-int(basePlayer.R) < 100 || lumPlayer.R < 230 || lumPlayer.G < 230 || lumPlayer.B < 230 {
+					t.Fatalf("%s: expected bright luminous overlay on unblocked player (100,92): base=%+v lum=%+v", label, basePlayer, lumPlayer)
+				}
+
+				// Occluded foreground pixel at (100, 108): foreground sprite must completely occlude the luminous overlay.
+				baseFg := pxAt(baseBuf, sw, 100, 108)
+				lumFg := pxAt(lumBuf, sw, 100, 108)
+				if d := maxRGBDiff(baseFg, lumFg); d > 1 {
+					t.Fatalf("%s: foreground occluder (100,108) leaked luminous overlay: base=%+v lum=%+v diff=%d", label, baseFg, lumFg, d)
+				}
+				// Sanity check foreground sprite color is red-dominant (not bleached white).
+				if lumFg.R <= lumFg.G+40 || lumFg.R <= lumFg.B+40 {
+					t.Fatalf("%s: expected red-dominant foreground occluder at (100,108), got %+v", label, lumFg)
+				}
+			}
+
+			// Case A: no spotlight carve (hasCasterSplit == false).
+			checkOcclusion("NoCasterSplit", false)
+
+			// Case B: spotlight active targeting playerEnt (hasCasterSplit == true, combined single flush).
+			teishoku.NewBuilder2[TransformComponent, Light2DComponent](gw).NewEntityWith(
+				TransformComponent{Position: Point{X: 100, Y: 100}, Scale: Point{X: 1, Y: 1}, Z: 1},
+				NewSpotLight2D(200, 120.0*math.Pi/180.0, color.RGBA{R: 255, G: 255, B: 255, A: 255},
+					WithLightDirection(math.Pi*0.5),
+					WithLightOffset(V(0, -24)),
+					WithLightSoftEdge(0.25),
+					WithLightIntensity(1.2),
+					WithLightCastShadows(true),
+					WithLightIgnoreEntity(playerEnt),
+				),
+			)
+			// External occluder off to the right so spotlight takes the shadowed caster-split path.
+			teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](gw).NewEntityWith(
+				TransformComponent{Position: Point{X: 180, Y: 150}, Scale: Point{X: 1, Y: 1}},
+				NewCircleOccluder(8.0, WithOccluderOpacity(0.95)),
+			)
+			checkOcclusion("WithCasterSplit", true)
+		},
+	}
+
+	ebiten.SetWindowSize(480, 270)
+	ebiten.SetWindowTitle("EntityLuminousSplit GPU Probe")
+	if err := ebiten.RunGame(runner); err != nil && err != ebiten.Termination {
+		t.Fatalf("ebiten.RunGame: %v", err)
+	}
+}
+
+func TestPolygonOccluderInteriorLightFallbackAndZeroAllocs(t *testing.T) {
+	ls := NewLightingSystem()
+	lm := lightmapTransform{
+		va: 1, vd: 1,
+		scaleX: 1, scaleY: 1,
+		radiusScale: 1,
+		lw:          800,
+		lh:          600,
+	}
+
+	assertVertsEqual := func(t *testing.T, label string, got, want []ebiten.Vertex) {
+		t.Helper()
+		if len(got) != len(want) {
+			t.Fatalf("%s: vertex count mismatch got=%d want=%d", label, len(got), len(want))
+		}
+		for i := range got {
+			if got[i] != want[i] {
+				t.Fatalf("%s: vert[%d] mismatch got=%+v want=%+v", label, i, got[i], want[i])
+			}
+		}
+	}
+
+	tentBoxCW := NewBoxOccluder(80, 40, WithOccluderOpacity(0.92), WithOccluderShadowSoftness(1.0))
+	tentPolyCCW := NewPolygonOccluder([]Vector{
+		{X: -40, Y: 20},
+		{X: 40, Y: 20},
+		{X: 40, Y: -20},
+		{X: -40, Y: -20},
+	}, WithOccluderOpacity(0.92), WithOccluderShadowSoftness(1.0))
+	tentATr := TransformComponent{Position: Point{X: 100, Y: 100}, Scale: Point{X: 1, Y: 1}}
+
+	for _, winding := range []struct {
+		name string
+		occ  LightOccluderComponent
+	}{
+		{name: "CW", occ: tentBoxCW},
+		{name: "CCW", occ: tentPolyCCW},
+	} {
+		t.Run(winding.name, func(t *testing.T) {
+			ls.occludersBuf = ls.occludersBuf[:0]
+			ls.polyVertsBuf = ls.polyVertsBuf[:0]
+			ls.appendCollectedOccluder(teishoku.Entity{}, &tentATr, &winding.occ)
+			occ := &ls.occludersBuf[0]
+			verts := ls.polyVertsBuf[occ.polyStart : occ.polyStart+occ.polyCount]
+
+			if !isPointInsidePolygonOccluder(verts, occ.area2, V(100, 108)) {
+				t.Fatal("expected (100,108) to be strictly inside Tent A polygon")
+			}
+			if isPointInsidePolygonOccluder(verts, occ.area2, V(100, 120)) {
+				t.Fatal("expected boundary point (100,120) not to count as strictly inside")
+			}
+			if isPointInsidePolygonOccluder(verts, occ.area2, V(100, 128)) {
+				t.Fatal("expected (100,128) to be outside Tent A polygon")
+			}
+
+			// 1. Non-YSorted light strictly inside convex polygon -> 0 shadow triangles (no inverted self-shadow).
+			insidePt := NewPointLight2D(260, color.RGBA{R: 255, G: 230, B: 190, A: 255},
+				WithLightDaylightVisible(0.8),
+				WithLightDaylightShadowStrength(0.6),
+			)
+			ls.buildLightShadows(V(100, 100), 128, &insidePt, V(1, 0), math.Pi, &lm, true, 1.0)
+			if len(ls.shadowInds) != 0 || len(ls.objShadowInds) != 0 || len(ls.dayShadowInds) != 0 {
+				t.Fatalf("expected 0 shadows for non-YSorted interior light, got ground=%d obj=%d day=%d",
+					len(ls.shadowInds), len(ls.objShadowInds), len(ls.dayShadowInds))
+			}
+
+			// Direct appendPolygonShadows check for both non-YSorted interior and YSorted with anchor also inside.
+			ls.shadowVerts = ls.shadowVerts[:0]
+			ls.shadowInds = ls.shadowInds[:0]
+			ls.appendPolygonShadows(&ls.shadowVerts, &ls.shadowInds, occ, V(100, 100), false, 128, 260, 400, &lm, false, V(1, 0), -1, 0, false, 0)
+			if len(ls.shadowInds) != 0 {
+				t.Fatalf("expected appendPolygonShadows to emit 0 inds for non-YSorted interior light, got %d", len(ls.shadowInds))
+			}
+			ls.appendPolygonShadows(&ls.shadowVerts, &ls.shadowInds, occ, V(100, 100), true, 110, 260, 400, &lm, false, V(1, 0), -1, 0, false, 0)
+			if len(ls.shadowInds) != 0 {
+				t.Fatalf("expected appendPolygonShadows to emit 0 inds when YSorted anchor is also inside, got %d", len(ls.shadowInds))
+			}
+
+			// 2. YSorted light whose elevated hand lightPos=(100,108) is inside Tent A while anchorY=128 is South of Tent A.
+			southSpot := NewSpotLight2D(280, math.Pi*0.5, color.RGBA{R: 255, G: 245, B: 215, A: 255},
+				WithLightDirection(math.Pi*0.5),
+				WithLightYSorted(true),
+				WithLightDaylightVisible(0.8),
+				WithLightDaylightShadowStrength(0.6),
+			)
+			ls.buildLightShadows(V(100, 108), 128, &southSpot, V(0, 1), math.Pi*0.25, &lm, true, 1.0)
+			for i, v := range ls.shadowVerts {
+				if v.DstY > 120.01 {
+					t.Fatalf("aiming South: Tent A leaked shadow South at vert[%d]=(%.2f,%.2f)", i, v.DstX, v.DstY)
+				}
+			}
+			for _, pt := range []Vector{{100, 130}, {100, 160}, {75, 145}, {125, 145}, {65, 125}, {135, 125}} {
+				if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, pt.X, pt.Y); a != 0 {
+					t.Fatalf("aiming South: expected 0 shadow at (%.0f,%.0f), got %.3f", pt.X, pt.Y, a)
+				}
+			}
+
+			// Aiming North into Tent A: rear walls cast shadow North behind Tent A, 0 leak South.
+			northSpot := NewSpotLight2D(280, math.Pi*0.5, color.RGBA{R: 255, G: 245, B: 215, A: 255},
+				WithLightDirection(-math.Pi*0.5),
+				WithLightYSorted(true),
+				WithLightDaylightVisible(0.8),
+				WithLightDaylightShadowStrength(0.6),
+			)
+			ls.buildLightShadows(V(100, 108), 128, &northSpot, V(0, -1), math.Pi*0.25, &lm, true, 1.0)
+			if len(ls.shadowInds) == 0 {
+				t.Fatal("aiming North: expected Tent A to cast shadow North")
+			}
+			if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 100, 60); a < 0.85 {
+				t.Fatalf("aiming North: expected strong shadow behind Tent A at (100,60), got %.3f", a)
+			}
+			if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 100, 150); a != 0 {
+				t.Fatalf("aiming North: expected 0 shadow South of Tent A at (100,150), got %.3f", a)
+			}
+
+			// Sandwiched between Tent A (behind) and Rock B (in front at Y=[165..195]), aiming South.
+			rockB := NewBoxOccluder(40, 30, WithOccluderOpacity(0.95), WithOccluderShadowSoftness(1.0))
+			rockBTr := TransformComponent{Position: Point{X: 100, Y: 180}, Scale: Point{X: 1, Y: 1}}
+			ls.appendCollectedOccluder(teishoku.Entity{}, &rockBTr, &rockB)
+			ls.buildLightShadows(V(100, 108), 128, &southSpot, V(0, 1), math.Pi*0.25, &lm, true, 1.0)
+			if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 100, 140); a != 0 {
+				t.Fatalf("sandwiched: expected Tent A to cast 0 shadow South at (100,140), got %.3f", a)
+			}
+			if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 100, 220); a < 0.85 {
+				t.Fatalf("sandwiched: expected Rock B to cast full shadow South at (100,220), got %.3f", a)
+			}
+		})
+	}
+
+	// 3. YSorted light strictly OUTSIDE polygon: geometry must match non-YSorted lightPos identically.
+	ls.occludersBuf = ls.occludersBuf[:0]
+	ls.polyVertsBuf = ls.polyVertsBuf[:0]
+	ls.appendCollectedOccluder(teishoku.Entity{}, &tentATr, &tentBoxCW) // [60..140] x [80..120]
+	for _, tc := range []struct {
+		name    string
+		pos     Vector
+		anchorY float64
+		dir     Vector
+		ang     float64
+	}{
+		{name: "BehindAimSouth", pos: V(100, 60), anchorY: 75, dir: V(0, 1), ang: math.Pi * 0.5},
+		{name: "InFrontAimNorth", pos: V(100, 128), anchorY: 148, dir: V(0, -1), ang: -math.Pi * 0.5},
+		{name: "WestAimEast", pos: V(40, 100), anchorY: 120, dir: V(1, 0), ang: 0},
+	} {
+		t.Run("OutsideIdentical/"+tc.name, func(t *testing.T) {
+			ref := NewSpotLight2D(280, math.Pi*0.6, color.RGBA{R: 255, G: 245, B: 215, A: 255},
+				WithLightDirection(tc.ang),
+				WithLightYSorted(false),
+				WithLightDaylightVisible(0.8),
+				WithLightDaylightShadowStrength(0.6),
+			)
+			ls.buildLightShadows(tc.pos, tc.anchorY, &ref, tc.dir, math.Pi*0.3, &lm, true, 1.0)
+			wantVerts := append([]ebiten.Vertex(nil), ls.shadowVerts...)
+			wantDay := append([]ebiten.Vertex(nil), ls.dayShadowVerts...)
+
+			ySorted := ref
+			ySorted.YSorted = true
+			ls.buildLightShadows(tc.pos, tc.anchorY, &ySorted, tc.dir, math.Pi*0.3, &lm, true, 1.0)
+			assertVertsEqual(t, "shadowVerts", ls.shadowVerts, wantVerts)
+			assertVertsEqual(t, "dayShadowVerts", ls.dayShadowVerts, wantDay)
+		})
+	}
+
+	// 4. PointLightShadowFactor consistency with ground lightmap.
+	t.Run("PointLightShadowFactor", func(t *testing.T) {
+		w := teishoku.NewWorld(32)
+		cam := &ActiveCamera{
+			HasCamera:  true,
+			Zoom:       1.0,
+			Position:   V(200, 150),
+			ViewBounds: NewRectangle(0, 0, 480, 300),
+		}
+		teishoku.AddResource(w.Resources(), cam)
+		amb := EnsureAmbientLight(w)
+		amb.Active = true
+		amb.Color = color.RGBA{R: 16, G: 22, B: 38, A: 255}
+		amb.DaylightFactor = 0.0
+
+		occB := teishoku.NewBuilder2[TransformComponent, LightOccluderComponent](w)
+		// Tent A at [60..140] x [80..120].
+		occB.NewEntityWith(
+			TransformComponent{Position: Point{X: 100, Y: 100}, Scale: Point{X: 1, Y: 1}},
+			NewBoxOccluder(80, 40, WithOccluderOpacity(0.95)),
+		)
+		// Tent B at [260..340] x [120..160].
+		occB.NewEntityWith(
+			TransformComponent{Position: Point{X: 300, Y: 140}, Scale: Point{X: 1, Y: 1}},
+			NewBoxOccluder(80, 40, WithOccluderOpacity(0.95)),
+		)
+
+		// Explorer A standing in front of Tent A at feet Y=128, hand light at (100,108) inside Tent A.
+		expA := teishoku.NewBuilder[TransformComponent](w).NewEntityWith(
+			TransformComponent{Position: Point{X: 100, Y: 128}, Scale: Point{X: 1, Y: 1}},
+		)
+		lb := teishoku.NewBuilder2[TransformComponent, Light2DComponent](w)
+		_, lightA := lb.Get(lb.NewEntityWith(
+			TransformComponent{Position: Point{X: 100, Y: 128}, Scale: Point{X: 1, Y: 1}},
+			NewSpotLight2D(240, math.Pi, color.RGBA{R: 255, G: 245, B: 215, A: 255},
+				WithLightOffset(V(0, -20)),
+				WithLightDirection(math.Pi*0.5),
+				WithLightYSorted(true),
+				WithLightCastShadows(true),
+				WithLightIgnoreEntity(expA),
+			),
+		))
+
+		sys := NewLightingSystem(WithLightingDownsample(0.5), WithLightingSyncAmbient(true))
+		sys.Initialize(w)
+		defer sys.Dispose()
+
+		// South of Tent A: Explorer A stands in front -> unshadowed (~1.0).
+		sys.lightFrameValid = false
+		if f := sys.PointLightShadowFactor(w, teishoku.Entity{}, 100, 155); f < 0.99 {
+			t.Fatalf("expected South of Tent A to be unshadowed (~1.0), got %.3f", f)
+		}
+
+		// Aiming North from same stance inside Tent A: North of Tent A is shadowed.
+		lightA.Direction = -math.Pi * 0.5
+		sys.lightFrameValid = false
+		if f := sys.PointLightShadowFactor(w, teishoku.Entity{}, 100, 50); f >= 0.35 {
+			t.Fatalf("expected North of Tent A to be shadowed (< 0.35), got %.3f", f)
+		}
+
+		// Non-YSorted light strictly inside Tent A skips self-shadow (unshadowed in all directions).
+		lightA.YSorted = false
+		sys.lightFrameValid = false
+		if f := sys.PointLightShadowFactor(w, teishoku.Entity{}, 100, 50); f < 0.99 {
+			t.Fatalf("expected non-YSorted interior light not to self-shadow North, got %.3f", f)
+		}
+
+		// Explorer B standing strictly OUTSIDE behind Tent B at (300,100), aiming South -> behind Tent B shadowed.
+		lightA.Enabled = false
+		expB := teishoku.NewBuilder[TransformComponent](w).NewEntityWith(
+			TransformComponent{Position: Point{X: 300, Y: 100}, Scale: Point{X: 1, Y: 1}},
+		)
+		lb.NewEntityWith(
+			TransformComponent{Position: Point{X: 300, Y: 100}, Scale: Point{X: 1, Y: 1}},
+			NewSpotLight2D(240, math.Pi, color.RGBA{R: 255, G: 245, B: 215, A: 255},
+				WithLightDirection(math.Pi*0.5),
+				WithLightYSorted(true),
+				WithLightCastShadows(true),
+				WithLightIgnoreEntity(expB),
+			),
+		)
+		sys.lightFrameValid = false
+		if f := sys.PointLightShadowFactor(w, teishoku.Entity{}, 300, 190); f >= 0.35 {
+			t.Fatalf("expected behind Tent B (light strictly outside) to be shadowed (< 0.35), got %.3f", f)
+		}
+
+		// 5. Verify 0 allocs/run for PointLightShadowFactor with interior fallback active.
+		lightA.Enabled = true
+		lightA.YSorted = true
+		lightA.Direction = math.Pi * 0.5
+		sys.lightFrameValid = false
+		_ = sys.PointLightShadowFactor(w, teishoku.Entity{}, 100, 155)
+		if allocs := testing.AllocsPerRun(50, func() {
+			_ = sys.PointLightShadowFactor(w, teishoku.Entity{}, 100, 155)
+		}); allocs != 0 {
+			t.Fatalf("expected 0 allocs in PointLightShadowFactor with interior fallback, got %.2f", allocs)
+		}
+	})
+
+	// 5. Verify 0 allocs/run for isPointInsidePolygonOccluder, appendPolygonShadows, and buildLightShadows.
+	ls.occludersBuf = ls.occludersBuf[:0]
+	ls.polyVertsBuf = ls.polyVertsBuf[:0]
+	ls.appendCollectedOccluder(teishoku.Entity{}, &tentATr, &tentBoxCW)
+	occ := &ls.occludersBuf[0]
+	verts := ls.polyVertsBuf[occ.polyStart : occ.polyStart+occ.polyCount]
+	southSpot := NewSpotLight2D(280, math.Pi*0.5, color.RGBA{R: 255, G: 245, B: 215, A: 255},
+		WithLightDirection(math.Pi*0.5),
+		WithLightYSorted(true),
+		WithLightDaylightVisible(0.8),
+		WithLightDaylightShadowStrength(0.6),
+	)
+	_ = isPointInsidePolygonOccluder(verts, occ.area2, V(100, 108))
+	ls.buildLightShadows(V(100, 108), 128, &southSpot, V(0, 1), math.Pi*0.25, &lm, true, 1.0)
+	if allocs := testing.AllocsPerRun(100, func() {
+		_ = isPointInsidePolygonOccluder(verts, occ.area2, V(100, 108))
+		_ = isPointInsidePolygonOccluder(verts, occ.area2, V(100, 128))
+		ls.shadowVerts = ls.shadowVerts[:0]
+		ls.shadowInds = ls.shadowInds[:0]
+		ls.appendPolygonShadows(&ls.shadowVerts, &ls.shadowInds, occ, V(100, 108), true, 128, 280, 400, &lm, true, V(0, 1), 0.707, 0.9, false, 0)
+		ls.appendPolygonShadows(&ls.shadowVerts, &ls.shadowInds, occ, V(100, 108), false, 128, 280, 400, &lm, false, V(1, 0), -1, 0, false, 0)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs in isPointInsidePolygonOccluder / appendPolygonShadows, got %.2f", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		ls.buildLightShadows(V(100, 108), 128, &southSpot, V(0, 1), math.Pi*0.25, &lm, true, 1.0)
+	}); allocs != 0 {
+		t.Fatalf("expected 0 allocs in buildLightShadows with interior polygon fallback, got %.2f", allocs)
 	}
 }

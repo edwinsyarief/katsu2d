@@ -337,6 +337,19 @@ func NewPolygonOccluder(vertices []Vector, opts ...OccluderOption) LightOccluder
 	return o
 }
 
+// NewPolygonOccluderFromShadowMesh extracts the scaled, optionally inset ground-plane convex
+// hull of mesh and constructs an OccluderPolygon LightOccluderComponent. If mesh is nil or
+// yields fewer than 3 hull vertices, it returns a disabled empty polygon occluder.
+func NewPolygonOccluderFromShadowMesh(mesh *ShadowMesh3D, scale Vector, inset float64, opts ...OccluderOption) LightOccluderComponent {
+	fp := mesh.GroundFootprintScaled(scale.X, scale.Y, inset)
+	if len(fp) < 3 {
+		o := NewPolygonOccluder(nil, opts...)
+		o.Enabled = false
+		return o
+	}
+	return NewPolygonOccluder(fp, opts...)
+}
+
 // NewChainOccluder constructs a continuous connected polyline shadow occluder
 // (ideal for snakes, ribbons, ropes, and curved bodies). By default points are
 // interpreted in world space (ChainWorldSpace = true); pass WithOccluderChainWorldSpace(false)

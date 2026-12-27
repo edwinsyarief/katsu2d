@@ -99,6 +99,16 @@ type CanopyMaskDrawer func(
 	viewBounds Rectangle,
 ) bool
 
+// EntityLuminousDrawer renders additive/emissive visuals anchored to a Y-sorted entity
+// directly onto the lit world target immediately after that entity is composited, so
+// foreground entities with a larger Y sort order naturally occlude the emissive effect.
+type EntityLuminousDrawer func(w *teishoku.World, rdr *BatchRenderer)
+
+type entityLuminousEntry struct {
+	entity teishoku.Entity
+	draw   EntityLuminousDrawer
+}
+
 // WithLightingAmbient sets the initial ambient light color (default full daylight white).
 func WithLightingAmbient(col color.RGBA) LightingOption {
 	return func(s *LightingSystem) {
@@ -362,6 +372,7 @@ type LightingSystem struct {
 	hasCanopyOccluders bool
 	hidingCanopies     []hidingCanopyEntry
 	canopyMaskDrawers    []CanopyMaskDrawer
+	entityLuminous       []entityLuminousEntry
 	frameShadowLights    []cachedShadowLight
 	exportedShadowLights []ShadowLightInfo
 	lightOccIndices      []int
@@ -557,6 +568,56 @@ func (s *LightingSystem) ClearCanopyMaskDrawers() {
 	s.canopyMaskDrawers = s.canopyMaskDrawers[:0]
 }
 
+// SetEntityLuminousDrawer registers or replaces an EntityLuminousDrawer callback for ent.
+// Passing fn == nil removes any existing callback for ent.
+func (s *LightingSystem) SetEntityLuminousDrawer(ent teishoku.Entity, fn EntityLuminousDrawer) {
+	if s == nil {
+		return
+	}
+	if fn == nil {
+		s.RemoveEntityLuminousDrawer(ent)
+		return
+	}
+	for i := range s.entityLuminous {
+		if s.entityLuminous[i].entity == ent {
+			s.entityLuminous[i].draw = fn
+			return
+		}
+	}
+	s.entityLuminous = append(s.entityLuminous, entityLuminousEntry{entity: ent, draw: fn})
+}
+
+// RemoveEntityLuminousDrawer removes the EntityLuminousDrawer registered for ent, if any.
+func (s *LightingSystem) RemoveEntityLuminousDrawer(ent teishoku.Entity) {
+	if s == nil {
+		return
+	}
+	for i := range s.entityLuminous {
+		if s.entityLuminous[i].entity == ent {
+			last := len(s.entityLuminous) - 1
+			s.entityLuminous[i] = s.entityLuminous[last]
+			s.entityLuminous[last] = entityLuminousEntry{}
+			s.entityLuminous = s.entityLuminous[:last]
+			return
+		}
+	}
+}
+
+// ClearEntityLuminousDrawers removes all registered EntityLuminousDrawer callbacks.
+func (s *LightingSystem) ClearEntityLuminousDrawers() {
+	if s == nil {
+		return
+	}
+	clear(s.entityLuminous)
+	s.entityLuminous = s.entityLuminous[:0]
+}
+
+// HasEntityLuminousDrawers reports whether split-layer rendering is active and at least
+// one entity luminous drawer is registered.
+func (s *LightingSystem) HasEntityLuminousDrawers() bool {
+	return s != nil && s.splitActive && len(s.entityLuminous) > 0
+}
+
 // SetAmbientColor overrides the base ambient light color.
 func (s *LightingSystem) SetAmbientColor(col color.RGBA) {
 	if s == nil {
@@ -745,6 +806,7 @@ func (s *LightingSystem) Dispose() {
 	s.exportedShadowLights = s.exportedShadowLights[:0]
 	s.lightOccIndices = s.lightOccIndices[:0]
 	s.chainBlocksBuf = s.chainBlocksBuf[:0]
+	s.ClearEntityLuminousDrawers()
 }
 
 // Initialize binds the system's ECS filters and world resource handles.
@@ -1256,8 +1318,8 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 }
 
 func circleShadowRootMetrics(r, soft, dist, pad, shadowLength float64, finiteShadow bool) (capBulge, rootFeather, sideFeather float64) {
-	capBulge = r * 0.42
-	rootFeather = r * Clamp(0.55+0.28*soft, 0.48, 1.30)
+	capBulge = r * 0.24
+	rootFeather = r * Clamp(0.28+0.14*soft, 0.24, 0.56)
 	if finiteShadow && rootFeather > shadowLength*0.45 {
 		rootFeather = shadowLength * 0.45
 	}
@@ -1326,6 +1388,7 @@ func isCircleShadowOutsideViewport(
 // s.dayShadowVerts/s.dayShadowInds for a single light with zero heap allocations.
 func (s *LightingSystem) buildLightShadows(
 	lightPos Vector,
+	lightAnchorY float64,
 	light *Light2DComponent,
 	spotDir Vector,
 	halfCone float64,
@@ -1426,7 +1489,7 @@ func (s *LightingSystem) buildLightShadows(
 			)
 
 		case OccluderPolygon:
-			s.appendPolygonShadows(dstVerts, dstInds, occ, lightPos, lightRadius, extrudeLen, lm, isSpot, spotDir, cosOuterCone, cosInnerCone, buildDaylight, dayBaseStrength)
+			s.appendPolygonShadows(dstVerts, dstInds, occ, lightPos, light.YSorted, lightAnchorY, lightRadius, extrudeLen, lm, isSpot, spotDir, cosOuterCone, cosInnerCone, buildDaylight, dayBaseStrength)
 
 		case OccluderChain:
 			s.appendChainShadows(dstVerts, dstInds, occ, lightPos, lightRadius, extrudeLen, lm, isSpot, spotDir, cosOuterCone, cosInnerCone, buildDaylight, dayBaseStrength)
@@ -1736,7 +1799,8 @@ func (s *LightingSystem) collectFrameShadowLights(cam *ActiveCamera) {
 				continue
 			}
 			intensity, falloff := resolveLightIntensityAndFalloff(l, s.elapsed)
-			s.appendCachedShadowLight(lightPos, math.Max(lightPos.Y, t.Position.Y), l, intensity, falloff)
+			lightAnchorY := math.Max(lightPos.Y, s.resolveEntitySortY(l.IgnoreEntity, t.Position.Y))
+			s.appendCachedShadowLight(lightPos, lightAnchorY, l, intensity, falloff)
 		}
 	}
 }
@@ -2230,11 +2294,26 @@ func (s *LightingSystem) evalGroundRayVisibility(
 				continue
 			}
 			verts := s.polyVertsBuf[occ.polyStart : occ.polyStart+n]
+			rayPos, ok := resolvePolygonLightOrigin(verts, occ.area2, V(lt.posX, lt.posY), lt.ySorted, lt.anchorY)
+			if !ok {
+				continue
+			}
+			rayUX, rayUY, rayDist := ux, uy, dist
+			if rayPos.Y != lt.posY {
+				adx := rx - rayPos.X
+				ady := ry - rayPos.Y
+				rayDist = math.Hypot(adx, ady)
+				if rayDist <= 1e-4 {
+					continue
+				}
+				rayUX = adx / rayDist
+				rayUY = ady / rayDist
+			}
 			for j := 0; j < n; j++ {
 				a := verts[j]
 				b := verts[(j+1)%n]
 				segVis := evalGroundRaySegmentVis(
-					lt.posX, lt.posY, ux, uy, dist,
+					rayPos.X, rayPos.Y, rayUX, rayUY, rayDist,
 					a.X, a.Y, b.X, b.Y, 0, 0,
 					occ.shadowLength, occ.opacity,
 				)
@@ -3126,6 +3205,8 @@ func (s *LightingSystem) appendPolygonShadows(
 	dstInds *[]uint16,
 	occ *collectedOccluder,
 	lightPos Vector,
+	lightYSorted bool,
+	lightAnchorY float64,
 	lightRadius, extrudeLen float64,
 	lm *lightmapTransform,
 	isSpot bool,
@@ -3139,6 +3220,10 @@ func (s *LightingSystem) appendPolygonShadows(
 		return
 	}
 	verts := s.polyVertsBuf[occ.polyStart : occ.polyStart+n]
+	var ok bool
+	if lightPos, ok = resolvePolygonLightOrigin(verts, occ.area2, lightPos, lightYSorted, lightAnchorY); !ok {
+		return
+	}
 	op := float32(occ.opacity)
 	b1Op := op * shadowBand1Alpha
 	b2Op := op * shadowBand2Alpha
@@ -3459,6 +3544,36 @@ func (s *LightingSystem) appendPolygonShadows(
 	}
 }
 
+func isPointInsidePolygonOccluder(verts []Vector, area2 float64, pos Vector) bool {
+	n := len(verts)
+	if n < 3 || area2 == 0 {
+		return false
+	}
+	for j := 0; j < n; j++ {
+		if !polygonEdgeBackFacing(verts[j], verts[(j+1)%n], area2, pos) {
+			return false
+		}
+	}
+	return true
+}
+
+// resolvePolygonLightOrigin checks whether lightPos sits strictly inside a closed convex
+// polygon occluder. When outside, it returns (lightPos, true) unchanged. When inside,
+// Y-sorted lights whose anchorY falls outside the polygon below lightPos fall back to
+// (lightPos.X, anchorY); otherwise it returns (_, false) so the occluder is skipped.
+func resolvePolygonLightOrigin(verts []Vector, area2 float64, lightPos Vector, ySorted bool, anchorY float64) (Vector, bool) {
+	if !isPointInsidePolygonOccluder(verts, area2, lightPos) {
+		return lightPos, true
+	}
+	if ySorted && anchorY > lightPos.Y {
+		anchorPos := V(lightPos.X, anchorY)
+		if !isPointInsidePolygonOccluder(verts, area2, anchorPos) {
+			return anchorPos, true
+		}
+	}
+	return lightPos, false
+}
+
 func polygonEdgeBackFacing(a, b Vector, area2 float64, lightPos Vector) bool {
 	if area2 == 0 {
 		return true
@@ -3712,10 +3827,11 @@ func (s *LightingSystem) renderLightmaps(
 				addWeight = 0
 			}
 
+			lightAnchorY := math.Max(lightPos.Y, s.resolveEntitySortY(l.IgnoreEntity, t.Position.Y))
 			hasGroundShadows := false
 			hasObjShadows := false
 			if l.CastShadows && !l.SkipAnalyticalShadows && len(s.occludersBuf) > 0 && lmRadius >= 4.0 {
-				s.buildLightShadows(lightPos, l, spotDir, halfCone, &lm, wantDaylightShadow, effDaylight)
+				s.buildLightShadows(lightPos, lightAnchorY, l, spotDir, halfCone, &lm, wantDaylightShadow, effDaylight)
 				hasGroundShadows = len(s.shadowInds) > 0
 				hasObjShadows = len(s.objShadowInds) > 0
 				if wantDaylightShadow && len(s.dayShadowInds) > 0 {
@@ -3735,7 +3851,6 @@ func (s *LightingSystem) renderLightmaps(
 				s.dayShadowInds = s.dayShadowInds[:0]
 			}
 			hasCarvedShadows := hasGroundShadows || hasObjShadows
-			lightAnchorY := math.Max(lightPos.Y, s.resolveEntitySortY(l.IgnoreEntity, t.Position.Y))
 			canopyCutoffPos := V(lightPos.X, lightAnchorY)
 			if l.CastShadows {
 				s.appendCachedShadowLight(lightPos, canopyCutoffPos.Y, l, intensity, falloff)
@@ -4330,6 +4445,48 @@ func (s *LightingSystem) FlushCasterSplit(rdr *BatchRenderer) {
 	s.objectBuf.Clear()
 	s.bindObjectTarget(rdr)
 	s.casterSplitDone = true
+}
+
+// FlushEntityLuminousSplit flushes all sprites drawn up to and including ent,
+// composites them onto the saved screen target using the active object or caster
+// lightmap, invokes ent's registered EntityLuminousDrawer directly on the lit
+// screen target, clears objectBuf, and rebinds rdr to objectBuf so foreground
+// entities naturally occlude the emissive visuals.
+// When ent is also the active spotlight caster, the caster split and luminous
+// split are combined into a single flush.
+func (s *LightingSystem) FlushEntityLuminousSplit(w *teishoku.World, ent teishoku.Entity, rdr *BatchRenderer) bool {
+	if s == nil || !s.splitActive || len(s.entityLuminous) == 0 || rdr == nil ||
+		s.savedScreen == nil || s.objectBuf == nil {
+		return false
+	}
+	var fn EntityLuminousDrawer
+	for i := range s.entityLuminous {
+		if s.entityLuminous[i].entity == ent {
+			fn = s.entityLuminous[i].draw
+			break
+		}
+	}
+	if fn == nil {
+		return false
+	}
+	lmBuf := s.objectLightmapBuf
+	if s.hasCasterSplit && !s.casterSplitDone && s.casterLightmapBuf != nil {
+		lmBuf = s.casterLightmapBuf
+		if ent == s.casterSplitEnt {
+			s.casterSplitDone = true
+		}
+	}
+	rdr.Flush()
+	s.compositeObjectBuf(s.savedScreen, lmBuf)
+	rdr.Begin(s.savedScreen)
+	if s.savedHasVM {
+		rdr.SetViewMatrix(s.savedVM)
+	}
+	fn(w, rdr)
+	rdr.Flush()
+	s.objectBuf.Clear()
+	s.bindObjectTarget(rdr)
+	return true
 }
 
 func (s *LightingSystem) compositeCustomObjectLight(

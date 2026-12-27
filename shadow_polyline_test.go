@@ -52,6 +52,24 @@ func TestContactCapsuleGeometryAndRotation(t *testing.T) {
 		t.Fatalf("unexpected rotated capsule span")
 	}
 
+	shPersp := NewContactCapsuleShadow(halfLen, radius, rot45, WithShadowPerspectiveY(0.58))
+	if !approxEqual(shPersp.PerspectiveY, 0.58, 1e-9) {
+		t.Fatalf("expected PerspectiveY=0.58, got %.4f", shPersp.PerspectiveY)
+	}
+	var vPersp [8]ebiten.Vertex
+	if !buildContactCapsuleVerticesPerspective(&vPersp, cx, cy, halfLen, radius, rot45, 0.58, 0, 0, 64, 64, col, 0.5) {
+		t.Fatal("expected buildContactCapsuleVerticesPerspective to succeed")
+	}
+	for i := range 8 {
+		if !approxEqual32(vPersp[i].DstX, v45[i].DstX, 1e-4) {
+			t.Fatalf("vert %d expected identical DstX %.3f, got %.3f", i, v45[i].DstX, vPersp[i].DstX)
+		}
+		wantY := float32(cy + (float64(v45[i].DstY)-cy)*0.58)
+		if !approxEqual32(vPersp[i].DstY, wantY, 1e-3) {
+			t.Fatalf("vert %d expected foreshortened DstY %.3f, got %.3f", i, wantY, vPersp[i].DstY)
+		}
+	}
+
 	verts, inds := AppendContactCapsuleVerts(nil, nil, nil, cx, cy, 0, radius, rot45, col, 0.45)
 	if len(verts) != 4 || len(inds) != 6 {
 		t.Fatalf("expected 4 verts / 6 inds for halfLen=0 fallback, got %d/%d", len(verts), len(inds))
@@ -308,4 +326,180 @@ func TestProjectedShadowFadeExponentConcaveAndZeroAllocs(t *testing.T) {
 	}); allocs != 0 {
 		t.Fatalf("expected 0.00 allocs/run for fade band expansion, got %.2f", allocs)
 	}
+}
+
+func TestContactShadowCoreRatioPlateauAndZeroAllocs(t *testing.T) {
+	if got := NewContactShadow(20, 10, WithShadowCoreRatio(-0.5)).CoreRatio; got != 0 {
+		t.Fatalf("expected negative CoreRatio clamped to 0, got %f", got)
+	}
+	if got := NewContactShadow(20, 10, WithShadowCoreRatio(0.6)).CoreRatio; !approxEqual(got, 0.6, 1e-9) {
+		t.Fatalf("expected CoreRatio=0.6, got %f", got)
+	}
+	if got := NewContactShadow(20, 10, WithShadowCoreRatio(1.2)).CoreRatio; !approxEqual(got, 0.95, 1e-9) {
+		t.Fatalf("expected CoreRatio clamped to 0.95, got %f", got)
+	}
+	if got := NewContactCapsuleShadow(18, 8, 0.2, WithShadowCoreRatio(0.75)).CoreRatio; !approxEqual(got, 0.75, 1e-9) {
+		t.Fatalf("expected capsule CoreRatio=0.75, got %f", got)
+	}
+
+	col := color.RGBA{R: 0, G: 0, B: 0, A: 255}
+	cx, cy := 100.0, 80.0
+	rx, ry, rot, core := 30.0, 18.0, math.Pi/6, 0.65
+
+	dv, di := appendContactDiscPlateauVerts(nil, nil, cx, cy, rx, ry, rot, core, 0, 0, contactShadowSize, contactShadowSize, col, 0.7)
+	if len(dv) != contactDiscPlateauVerts || len(di) != contactDiscPlateauInds {
+		t.Fatalf("disc plateau counts: got %d/%d want %d/%d", len(dv), len(di), contactDiscPlateauVerts, contactDiscPlateauInds)
+	}
+	if dv[0].SrcX != 32 || dv[0].SrcY != 32 || !approxEqual32(dv[0].DstX, float32(cx), 1e-4) || !approxEqual32(dv[0].DstY, float32(cy), 1e-4) {
+		t.Fatalf("disc plateau center mismatch: %+v", dv[0])
+	}
+	for i := range contactDiscPlateauSegs {
+		iv := dv[1+i]
+		ov := dv[1+contactDiscPlateauSegs+i]
+		if iv.SrcX != 32 || iv.SrcY != 32 {
+			t.Fatalf("disc inner[%d] UV expected (32,32), got (%f,%f)", i, iv.SrcX, iv.SrcY)
+		}
+		uvR := math.Hypot(float64(ov.SrcX-32), float64(ov.SrcY-32))
+		if !approxEqual(uvR, 32.0, 1e-3) {
+			t.Fatalf("disc outer[%d] UV radius expected 32, got %f", i, uvR)
+		}
+		wantIX := float32(cx + (float64(ov.DstX)-cx)*core)
+		wantIY := float32(cy + (float64(ov.DstY)-cy)*core)
+		if !approxEqual32(iv.DstX, wantIX, 1e-3) || !approxEqual32(iv.DstY, wantIY, 1e-3) {
+			t.Fatalf("disc inner[%d] pos mismatch: got (%.3f,%.3f) want (%.3f,%.3f)", i, iv.DstX, iv.DstY, wantIX, wantIY)
+		}
+	}
+
+	halfLen, radius, perspY := 24.0, 10.0, 0.58
+	cv, ci := appendContactCapsulePlateauVerts(nil, nil, cx, cy, halfLen, radius, rot, perspY, core, 0, 0, contactShadowSize, contactShadowSize, col, 0.6)
+	if len(cv) != contactCapsulePlateauVerts || len(ci) != contactCapsulePlateauInds {
+		t.Fatalf("capsule plateau counts: got %d/%d want %d/%d", len(cv), len(ci), contactCapsulePlateauVerts, contactCapsulePlateauInds)
+	}
+	if cv[0].SrcX != 32 || cv[0].SrcY != 32 || !approxEqual32(cv[0].DstX, float32(cx), 1e-4) || !approxEqual32(cv[0].DstY, float32(cy), 1e-4) {
+		t.Fatalf("capsule plateau center mismatch: %+v", cv[0])
+	}
+	var baseCap [8]ebiten.Vertex
+	if !buildContactCapsuleVerticesPerspective(&baseCap, cx, cy, halfLen, radius, rot, perspY, 0, 0, contactShadowSize, contactShadowSize, col, 0.6) {
+		t.Fatal("failed building reference capsule vertices")
+	}
+	var minDstX, maxDstX, minDstY, maxDstY float32
+	for i := range contactCapsulePlateauRing {
+		iv := cv[1+i]
+		ov := cv[1+contactCapsulePlateauRing+i]
+		if iv.SrcX != 32 || iv.SrcY != 32 {
+			t.Fatalf("capsule inner[%d] UV expected (32,32), got (%f,%f)", i, iv.SrcX, iv.SrcY)
+		}
+		uvR := math.Hypot(float64(ov.SrcX-32), float64(ov.SrcY-32))
+		if !approxEqual(uvR, 32.0, 1e-3) {
+			t.Fatalf("capsule outer[%d] UV radius expected 32, got %f", i, uvR)
+		}
+		if i == 0 || ov.DstX < minDstX {
+			minDstX = ov.DstX
+		}
+		if i == 0 || ov.DstX > maxDstX {
+			maxDstX = ov.DstX
+		}
+		if i == 0 || ov.DstY < minDstY {
+			minDstY = ov.DstY
+		}
+		if i == 0 || ov.DstY > maxDstY {
+			maxDstY = ov.DstY
+		}
+	}
+	// Right tip (i=capSegs/2) and left tip (i=capSegs+1+capSegs/2) must be symmetric about (cx, cy).
+	rightTip := cv[1+contactCapsulePlateauRing+contactCapsulePlateauSegs/2]
+	leftTip := cv[1+contactCapsulePlateauRing+contactCapsulePlateauSegs+1+contactCapsulePlateauSegs/2]
+	if !approxEqual32(rightTip.DstX+leftTip.DstX, float32(2*cx), 1e-3) ||
+		!approxEqual32(rightTip.DstY+leftTip.DstY, float32(2*cy), 1e-3) {
+		t.Fatalf("capsule tips not symmetric around center: R=(%.3f,%.3f) L=(%.3f,%.3f)", rightTip.DstX, rightTip.DstY, leftTip.DstX, leftTip.DstY)
+	}
+	// Un-rotated perspY check: outer tips lie at ±(halfLen+radius) in X and ±radius*perspY in Y.
+	cvAxis, _ := appendContactCapsulePlateauVerts(nil, nil, cx, cy, halfLen, radius, 0, perspY, core, 0, 0, contactShadowSize, contactShadowSize, col, 0.6)
+	rtAxis := cvAxis[1+contactCapsulePlateauRing+contactCapsulePlateauSegs/2]
+	botAxis := cvAxis[1+contactCapsulePlateauRing+contactCapsulePlateauSegs]
+	if !approxEqual32(rtAxis.DstX, float32(cx+halfLen+radius), 1e-3) || !approxEqual32(botAxis.DstY, float32(cy+radius*perspY), 1e-3) {
+		t.Fatalf("axis-aligned perspY mismatch: rtX=%.3f botY=%.3f", rtAxis.DstX, botAxis.DstY)
+	}
+	// Exact bounding parity with buildContactCapsuleVerticesPerspective on right/left spine extremes.
+	if !approxEqual32(cv[1+contactCapsulePlateauRing+0].DstX, float32(cx+halfLen*math.Cos(rot)+radius*math.Sin(rot)), 1e-3) ||
+		!approxEqual32(cv[1+contactCapsulePlateauRing+0].DstY, float32(cy+(halfLen*math.Sin(rot)-radius*math.Cos(rot))*perspY), 1e-3) {
+		t.Fatalf("capsule top-right shoulder does not match buildContactCapsuleVerticesPerspective")
+	}
+	if !(maxDstX > minDstX && maxDstY > minDstY) {
+		t.Fatal("degenerate capsule plateau bounds")
+	}
+
+	// Zero heap allocations for both plateau builders.
+	vBuf := make([]ebiten.Vertex, 0, 64)
+	iBuf := make([]uint16, 0, 256)
+	if allocs := testing.AllocsPerRun(200, func() {
+		vBuf, iBuf = appendContactDiscPlateauVerts(vBuf[:0], iBuf[:0], cx, cy, rx, ry, rot, core, 0, 0, contactShadowSize, contactShadowSize, col, 0.7)
+	}); allocs != 0 {
+		t.Fatalf("appendContactDiscPlateauVerts allocated %.2f allocs/run", allocs)
+	}
+	if allocs := testing.AllocsPerRun(200, func() {
+		vBuf, iBuf = appendContactCapsulePlateauVerts(vBuf[:0], iBuf[:0], cx, cy, halfLen, radius, rot, perspY, core, 0, 0, contactShadowSize, contactShadowSize, col, 0.6)
+	}); allocs != 0 {
+		t.Fatalf("appendContactCapsulePlateauVerts allocated %.2f allocs/run", allocs)
+	}
+
+	// End-to-end ShadowRenderSystem.Draw with CoreRatio == 0 vs > 0, mask & direct modes, and 0 extra allocs scaling.
+	makePlateauScene := func(count int, coreRatio float64, composited bool) (*teishoku.World, *ShadowRenderSystem, *ebiten.Image, *BatchRenderer) {
+		w := teishoku.NewWorld(128)
+		teishoku.AddResource(w.Resources(), NewTextureManager())
+		cam := ActiveCamera{HasCamera: true, Zoom: 1.0, ViewBounds: NewRectangle(-100, -100, 640, 480)}
+		teishoku.AddResource(w.Resources(), &cam)
+		teishoku.NewBuilder[ShadowLightComponent](w).NewEntityWith(NewShadowLightComponent(0.55, -0.68, 0.45))
+		b := teishoku.NewBuilder2[TransformComponent, ShadowComponent](w)
+		for i := range count {
+			pos := Point{X: float64(40 + (i%8)*50), Y: float64(60 + (i/8)*50)}
+			switch i % 3 {
+			case 0:
+				b.NewEntityWith(TransformComponent{Position: pos, Scale: Point{X: 1, Y: 1}}, NewContactShadow(20, 10, WithShadowCoreRatio(coreRatio), WithShadowRotation(0.3)))
+			case 1:
+				b.NewEntityWith(TransformComponent{Position: pos, Scale: Point{X: 1, Y: 1}}, NewContactCapsuleShadow(16, 8, 0.4, WithShadowPerspectiveY(0.58), WithShadowCoreRatio(coreRatio)))
+			default:
+				b.NewEntityWith(TransformComponent{Position: pos, Scale: Point{X: 1, Y: 1}}, NewContactCapsuleShadow(0, 10, 0, WithShadowPerspectiveY(0.58), WithShadowCoreRatio(coreRatio)))
+			}
+		}
+		sys := NewShadowRenderSystem(WithShadowComposited(composited), WithShadowGlobalOpacity(0.45))
+		sys.Initialize(w)
+		scr := ebiten.NewImage(320, 240)
+		br := NewBatchRenderer()
+		for range 3 {
+			br.Begin(scr)
+			sys.Draw(w, br)
+		}
+		return w, sys, scr, br
+	}
+
+	w1, sys1, scr1, rdr1 := makePlateauScene(3, 0.65, true)
+	defer sys1.Dispose()
+	defer scr1.Deallocate()
+	a1 := testing.AllocsPerRun(40, func() {
+		rdr1.Begin(scr1)
+		sys1.Draw(w1, rdr1)
+	})
+	w25, sys25, scr25, rdr25 := makePlateauScene(25, 0.65, true)
+	defer sys25.Dispose()
+	defer scr25.Deallocate()
+	a25 := testing.AllocsPerRun(40, func() {
+		rdr25.Begin(scr25)
+		sys25.Draw(w25, rdr25)
+	})
+	if a25 != a1 {
+		t.Fatalf("expected 0 extra allocs/draw scaling 3 -> 25 plateau casters (mask): a3=%.2f a25=%.2f", a1, a25)
+	}
+
+	wD, sysD, scrD, rdrD := makePlateauScene(6, 0.65, false)
+	defer sysD.Dispose()
+	defer scrD.Deallocate()
+	rdrD.Begin(scrD)
+	sysD.Draw(wD, rdrD)
+
+	wZ, sysZ, scrZ, rdrZ := makePlateauScene(3, 0, true)
+	defer sysZ.Dispose()
+	defer scrZ.Deallocate()
+	rdrZ.Begin(scrZ)
+	sysZ.Draw(wZ, rdrZ)
 }

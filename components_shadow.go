@@ -2,6 +2,7 @@ package katsu2d
 
 import (
 	"image/color"
+	"math"
 
 	"github.com/edwinsyarief/teishoku"
 )
@@ -22,6 +23,13 @@ const (
 	// ambient-occlusion contact shadow using the shared radial contact texture
 	// (RadiusX = spine half-length >= 0, RadiusY = capsule radius > 0, Rotation = radians).
 	ShadowTypeContactCapsule
+	// ShadowTypeMesh3D projects a registered 3D ShadowMesh3D silhouette onto the ground plane (z=0)
+	// using the active sun or radial light projection vector.
+	ShadowTypeMesh3D
+	// ShadowTypeContactFootprint renders a rounded-polygon (Minkowski-sum) ambient-occlusion
+	// contact shadow derived from a registered ShadowMesh3D's ground footprint (
+	// MeshID = 1-based mesh ID, RadiusX = outer feather width in ground px, PerspectiveY = vertical foreshortening).
+	ShadowTypeContactFootprint
 )
 
 // ShadowComponent configures a cast shadow, drop shadow, contact blob, or reflection for an entity.
@@ -39,8 +47,15 @@ type ShadowComponent struct {
 	RadiusY float64
 	// Rotation rotates ShadowTypeContact and ShadowTypeContactCapsule footprints
 	// around their anchor in radians (0 = axis-aligned).
-	Rotation   float64
-	Elevation  float64
+	Rotation float64
+	// PerspectiveY foreshortens rotated ShadowTypeContactCapsule Y coordinates after
+	// ground-plane rotation to match 2.5D/isometric perspective (<= 0 or 1.0 = isotropic).
+	PerspectiveY float64
+	// CoreRatio sets the flat full-opacity inner core fraction [0, 0.95] for ShadowTypeContact
+	// and ShadowTypeContactCapsule shadows before the smooth quadratic outer feather begins
+	// (<= 0 = standard full-radius falloff).
+	CoreRatio float64
+	Elevation float64
 	Color      color.RGBA
 	Opacity    float64
 	BottomTrim float64
@@ -58,6 +73,9 @@ type ShadowComponent struct {
 	PreserveColor  bool
 	UseGlobalLight bool
 	Enabled        bool
+	// MeshID references a 1-based ShadowMesh3D entry in ShadowMeshRegistry for
+	// ShadowTypeMesh3D and ShadowTypeContactFootprint.
+	MeshID int32
 }
 
 // ShadowComponentOption configures a ShadowComponent during construction.
@@ -104,6 +122,39 @@ func WithShadowSplitBottomTrim(rightTrimPx, startFrac, endFrac float64) ShadowCo
 func WithShadowRotation(radians float64) ShadowComponentOption {
 	return func(s *ShadowComponent) {
 		s.Rotation = radians
+	}
+}
+
+// WithShadowOffset sets the local world-space anchor offset applied to the shadow.
+func WithShadowOffset(offset Vector) ShadowComponentOption {
+	return func(s *ShadowComponent) {
+		s.Offset = offset
+	}
+}
+
+// WithShadowPerspectiveY sets the vertical perspective foreshortening factor applied
+// after ground-plane rotation on ShadowTypeContactCapsule shadows so elongated AO
+// footprints align cleanly to both isometric axes (values <= 0 default to 1.0).
+func WithShadowPerspectiveY(scale float64) ShadowComponentOption {
+	return func(s *ShadowComponent) {
+		if scale > 0 {
+			s.PerspectiveY = scale
+		} else {
+			s.PerspectiveY = 0
+		}
+	}
+}
+
+// WithShadowCoreRatio sets the flat full-opacity inner core fraction [0, 0.95] for
+// ShadowTypeContact and ShadowTypeContactCapsule shadows before the smooth quadratic
+// outer feather begins (values <= 0 reset to 0 for standard full-radius falloff).
+func WithShadowCoreRatio(ratio float64) ShadowComponentOption {
+	return func(s *ShadowComponent) {
+		if ratio <= 0 {
+			s.CoreRatio = 0
+			return
+		}
+		s.CoreRatio = Clamp(ratio, 0, 0.95)
 	}
 }
 
@@ -198,6 +249,56 @@ func NewContactCapsuleShadow(halfLength, radius, rotation float64, opts ...Shado
 		Color:    color.RGBA{R: 0, G: 0, B: 0, A: 255},
 		Opacity:  0.45,
 		Enabled:  true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&s)
+		}
+	}
+	return s
+}
+
+// NewMesh3DShadow creates a directional 3D-mesh projected cast shadow referencing a
+// 1-based mesh ID registered in ShadowMeshRegistry.
+func NewMesh3DShadow(meshID int32, opts ...ShadowComponentOption) ShadowComponent {
+	s := ShadowComponent{
+		Type:           ShadowTypeMesh3D,
+		MeshID:         meshID,
+		Angle:          0.55,
+		Length:         -0.68,
+		Scale:          Vector{X: 1, Y: 0.72},
+		Color:          color.RGBA{R: 0, G: 0, B: 0, A: 255},
+		Opacity:        0.78,
+		FadeOut:        true,
+		FadeAlpha:      0.16,
+		FadeExponent:   1.35,
+		UseGlobalLight: true,
+		Enabled:        true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&s)
+		}
+	}
+	return s
+}
+
+// NewContactFootprintShadow creates a rounded-polygon ground ambient-occlusion shadow
+// matching the ground footprint of a registered ShadowMesh3D with feather pixels of smooth
+// quadratic falloff evenly around every edge and corner.
+func NewContactFootprintShadow(meshID int32, feather, perspY float64, opts ...ShadowComponentOption) ShadowComponent {
+	if perspY <= 0 {
+		perspY = 0
+	}
+	s := ShadowComponent{
+		Type:         ShadowTypeContactFootprint,
+		MeshID:       meshID,
+		RadiusX:      math.Max(1.0, feather),
+		PerspectiveY: perspY,
+		Scale:        Vector{X: 1, Y: 1},
+		Color:        color.RGBA{R: 0, G: 0, B: 0, A: 255},
+		Opacity:      0.40,
+		Enabled:      true,
 	}
 	for _, opt := range opts {
 		if opt != nil {
