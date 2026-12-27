@@ -52,9 +52,15 @@ const (
 	lightSectorTan78_75             = 5.027339492125848         // math.Tan(7 * math.Pi / 16)
 	invLightSectorRad               = 32.0 / (2.0 * math.Pi)    // 16.0 / math.Pi
 	shadowViewportCullMargin        = 32.0
-	circlePenumbraRadians           = 2.0 * math.Pi / 180.0
-	polygonPenumbraRadians          = 2.4 * math.Pi / 180.0
-	chainPenumbraRadians            = 2.2 * math.Pi / 180.0
+	circlePenumbraRadians           = 3.2 * math.Pi / 180.0
+	polygonPenumbraRadians          = 3.4 * math.Pi / 180.0
+	chainPenumbraRadians            = 3.2 * math.Pi / 180.0
+	shadowBand1Frac                 = 0.34
+	shadowBand1Alpha                = 0.65
+	shadowBand2Frac                 = 0.68
+	shadowBand2Alpha                = 0.31
+	shadowMidPenFrac                = 0.48
+	shadowMidPenAlpha               = 0.42
 	circleShadowArcSteps            = 4
 	maxLightingShadowVerts          = 60000
 )
@@ -1249,6 +1255,27 @@ func (s *LightingSystem) appendCollectedOccluder(ent teishoku.Entity, t *Transfo
 	}
 }
 
+func circleShadowRootMetrics(r, soft, dist, pad, shadowLength float64, finiteShadow bool) (capBulge, rootFeather, sideFeather float64) {
+	capBulge = r * 0.42
+	rootFeather = r * Clamp(0.55+0.28*soft, 0.48, 1.30)
+	if finiteShadow && rootFeather > shadowLength*0.45 {
+		rootFeather = shadowLength * 0.45
+	}
+	maxForward := math.Max(0.0, dist*0.52-r*0.20)
+	if capBulge+rootFeather-pad > maxForward {
+		excess := (capBulge + rootFeather - pad) - maxForward
+		rootFeather = math.Max(1.0, rootFeather-excess*0.75)
+		capBulge = math.Max(0.5, capBulge-excess*0.25)
+	}
+	sideFeather = r * Clamp(0.18+0.08*soft, 0.16, 0.42)
+	return capBulge, rootFeather, sideFeather
+}
+
+func clampFiniteShadowReach(dist, r, shadowLength, lightRadius, extrudeLen float64) float64 {
+	maxLightReach := dist + math.Max(r*3.5, (lightRadius-dist)*0.84)
+	return math.Min(extrudeLen, math.Min(dist+shadowLength, maxLightReach))
+}
+
 func isCircleShadowOutsideViewport(
 	occ *collectedOccluder,
 	lightPos Vector,
@@ -1261,9 +1288,7 @@ func isCircleShadowOutsideViewport(
 	soft := resolveOccluderSoftness(occ.shadowSoftness)
 	pad := occ.selfShadowPadding * occ.radius
 	absPad := math.Abs(pad)
-	capBulge := occ.radius * 0.42
-	rootFeather := occ.radius * Clamp(0.55+0.28*soft, 0.48, 1.30)
-	sideFeather := occ.radius * Clamp(0.12+0.06*soft, 0.10, 0.28)
+	capBulge, rootFeather, sideFeather := circleShadowRootMetrics(occ.radius, soft, dist, pad, occ.shadowLength, occ.shadowLength > 0)
 	rootReach := occ.radius + sideFeather + absPad + capBulge + rootFeather
 	dRimMin := dist + pad - capBulge
 	if dRimMin <= occ.radius*1.5 {
@@ -1357,7 +1382,7 @@ func (s *LightingSystem) buildLightShadows(
 			dstVerts = &s.objShadowVerts
 			dstInds = &s.objShadowInds
 		}
-		if len(*dstVerts)+28 > maxLightingShadowVerts {
+		if len(*dstVerts)+44 > maxLightingShadowVerts {
 			continue
 		}
 		dx := occ.cx - lightPos.X
@@ -2352,13 +2377,223 @@ func evalGroundOccBlock(perp, occR, behindDist, shadowLength, opacity float64) f
 	lenFactor := 1.0
 	if shadowLength > 0 {
 		uLen := Clamp(behindDist/shadowLength, 0.0, 1.0)
-		if uLen <= 0.45 {
-			lenFactor = 1.0 - (uLen/0.45)*0.38
+		if uLen <= shadowBand1Frac {
+			lenFactor = 1.0 - (uLen/shadowBand1Frac)*(1.0-shadowBand1Alpha)
+		} else if uLen <= shadowBand2Frac {
+			t := (uLen - shadowBand1Frac) / (shadowBand2Frac - shadowBand1Frac)
+			lenFactor = shadowBand1Alpha + (shadowBand2Alpha-shadowBand1Alpha)*t
 		} else {
-			lenFactor = 0.62 * (1.0 - (uLen-0.45)/0.55)
+			lenFactor = shadowBand2Alpha * (1.0 - (uLen-shadowBand2Frac)/(1.0-shadowBand2Frac))
 		}
 	}
 	return 1.0 - Clamp(opacity*edgeFactor*lenFactor, 0.0, 1.0)
+}
+
+func appendCircleFiniteShadowMesh(
+	dstVerts *[]ebiten.Vertex,
+	dstInds *[]uint16,
+	fx, fy, umx, umy, rx, ry *[circleShadowArcSteps + 1]float64,
+	vfx, vfy, vux, vuy *[circleShadowArcSteps + 1]float32,
+	p1rx, p1ry, p2rx, p2ry float64,
+	lightPos Vector,
+	reachLen float64,
+	lm *lightmapTransform,
+	rgb, op float32,
+) {
+	const (
+		arcPts    = circleShadowArcSteps + 1
+		last      = arcPts - 1
+		halfSteps = circleShadowArcSteps / 2
+		fOff      = 0
+		uOff      = arcPts
+		b1Off     = arcPts * 2
+		b2Off     = arcPts * 3
+		eOff      = arcPts * 4
+	)
+
+	var b1wx, b1wy, b2wx, b2wy, ewx, ewy [arcPts]float64
+	var vb1x, vb1y, vb2x, vb2y, vex, vey [arcPts]float32
+	var rayLen0, rayLenLast float64
+	for k := 0; k < arcPts; k++ {
+		dRim := math.Hypot(umx[k]-lightPos.X, umy[k]-lightPos.Y)
+		effLen := reachLen
+		if effLen < dRim+1.0 {
+			effLen = dRim + 1.0
+		}
+		ex := lightPos.X + rx[k]*effLen
+		ey := lightPos.Y + ry[k]*effLen
+		ewx[k], ewy[k] = ex, ey
+		if k == 0 {
+			rayLen0 = math.Hypot(ex-umx[0], ey-umy[0])
+		} else if k == last {
+			rayLenLast = math.Hypot(ex-umx[last], ey-umy[last])
+		}
+		b1x := umx[k] + (ex-umx[k])*shadowBand1Frac
+		b1y := umy[k] + (ey-umy[k])*shadowBand1Frac
+		b2x := umx[k] + (ex-umx[k])*shadowBand2Frac
+		b2y := umy[k] + (ey-umy[k])*shadowBand2Frac
+		b1wx[k], b1wy[k] = b1x, b1y
+		b2wx[k], b2wy[k] = b2x, b2y
+		vb1x[k], vb1y[k] = lm.worldToLightmap(b1x, b1y)
+		vb2x[k], vb2y[k] = lm.worldToLightmap(b2x, b2y)
+		vex[k], vey[k] = lm.worldToLightmap(ex, ey)
+	}
+
+	b1Op := op * shadowBand1Alpha
+	b2Op := op * shadowBand2Alpha
+	m0Op := op * shadowMidPenAlpha
+	m1Op := b1Op * shadowMidPenAlpha
+	m2Op := b2Op * shadowMidPenAlpha
+
+	base := uint16(len(*dstVerts))
+	// Layout: [0..4]=F (0), [5..9]=U (op), [10..14]=B1 (b1Op), [15..19]=B2 (b2Op), [20..24]=E (0),
+	//         [25..31]=left wing (M0, M1, M2, ME, P1, P2, PE),
+	//         [32..38]=right wing (M0, M1, M2, ME, P1, P2, PE).
+	for k := 0; k < arcPts; k++ {
+		*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vfx[k], DstY: vfy[k], ColorR: rgb, ColorG: rgb, ColorB: rgb, ColorA: 0})
+	}
+	for k := 0; k < arcPts; k++ {
+		*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vux[k], DstY: vuy[k], ColorR: rgb, ColorG: rgb, ColorB: rgb, ColorA: op})
+	}
+	for k := 0; k < arcPts; k++ {
+		*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vb1x[k], DstY: vb1y[k], ColorR: rgb, ColorG: rgb, ColorB: rgb, ColorA: b1Op})
+	}
+	for k := 0; k < arcPts; k++ {
+		*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vb2x[k], DstY: vb2y[k], ColorR: rgb, ColorG: rgb, ColorB: rgb, ColorA: b2Op})
+	}
+	for k := 0; k < arcPts; k++ {
+		*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vex[k], DstY: vey[k], ColorR: rgb, ColorG: rgb, ColorB: rgb, ColorA: 0})
+	}
+
+	sideIdx := [2]int{0, last}
+	prx := [2]float64{p1rx, p2rx}
+	pry := [2]float64{p1ry, p2ry}
+	rLen := [2]float64{rayLen0, rayLenLast}
+	for s := 0; s < 2; s++ {
+		k := sideIdx[s]
+		// Extrude outer penumbra directly from F[k] along pr[s] so outer edges stay laser-straight.
+		px := fx[k] + prx[s]*rLen[s]
+		py := fy[k] + pry[s]*rLen[s]
+		p1x := fx[k] + (px-fx[k])*shadowBand1Frac
+		p1y := fy[k] + (py-fy[k])*shadowBand1Frac
+		p2x := fx[k] + (px-fx[k])*shadowBand2Frac
+		p2y := fy[k] + (py-fy[k])*shadowBand2Frac
+
+		m0x := umx[k] + (fx[k]-umx[k])*shadowMidPenFrac
+		m0y := umy[k] + (fy[k]-umy[k])*shadowMidPenFrac
+		m1x := b1wx[k] + (p1x-b1wx[k])*shadowMidPenFrac
+		m1y := b1wy[k] + (p1y-b1wy[k])*shadowMidPenFrac
+		m2x := b2wx[k] + (p2x-b2wx[k])*shadowMidPenFrac
+		m2y := b2wy[k] + (p2y-b2wy[k])*shadowMidPenFrac
+		mex := ewx[k] + (px-ewx[k])*shadowMidPenFrac
+		mey := ewy[k] + (py-ewy[k])*shadowMidPenFrac
+
+		vm0x, vm0y := lm.worldToLightmap(m0x, m0y)
+		vm1x, vm1y := lm.worldToLightmap(m1x, m1y)
+		vm2x, vm2y := lm.worldToLightmap(m2x, m2y)
+		vmex, vmey := lm.worldToLightmap(mex, mey)
+		vp1x, vp1y := lm.worldToLightmap(p1x, p1y)
+		vp2x, vp2y := lm.worldToLightmap(p2x, p2y)
+		vpex, vpey := lm.worldToLightmap(px, py)
+
+		*dstVerts = append(*dstVerts,
+			ebiten.Vertex{DstX: vm0x, DstY: vm0y, ColorR: rgb, ColorG: rgb, ColorB: rgb, ColorA: m0Op},
+			ebiten.Vertex{DstX: vm1x, DstY: vm1y, ColorR: rgb, ColorG: rgb, ColorB: rgb, ColorA: m1Op},
+			ebiten.Vertex{DstX: vm2x, DstY: vm2y, ColorR: rgb, ColorG: rgb, ColorB: rgb, ColorA: m2Op},
+			ebiten.Vertex{DstX: vmex, DstY: vmey, ColorR: rgb, ColorG: rgb, ColorB: rgb, ColorA: 0},
+			ebiten.Vertex{DstX: vp1x, DstY: vp1y, ColorR: rgb, ColorG: rgb, ColorB: rgb, ColorA: 0},
+			ebiten.Vertex{DstX: vp2x, DstY: vp2y, ColorR: rgb, ColorG: rgb, ColorB: rgb, ColorA: 0},
+			ebiten.Vertex{DstX: vpex, DstY: vpey, ColorR: rgb, ColorG: rgb, ColorB: rgb, ColorA: 0},
+		)
+	}
+
+	lBase := base + arcPts*5
+	rBase := lBase + 7
+
+	// Rounded root cap F->U split along F[0]->M0L->U[0] and F[last]->M0R->U[last] for zero T-junctions.
+	for k := 0; k < circleShadowArcSteps; k++ {
+		kk := uint16(k)
+		if k == 0 {
+			*dstInds = append(*dstInds,
+				base+fOff, base+fOff+1, base+uOff+1,
+				base+fOff, base+uOff+1, lBase,
+				lBase, base+uOff+1, base+uOff,
+			)
+		} else if k < halfSteps {
+			*dstInds = append(*dstInds,
+				base+fOff+kk, base+fOff+kk+1, base+uOff+kk+1,
+				base+fOff+kk, base+uOff+kk+1, base+uOff+kk,
+			)
+		} else if k == circleShadowArcSteps-1 {
+			*dstInds = append(*dstInds,
+				base+fOff+kk, base+fOff+kk+1, base+uOff+kk,
+				base+fOff+kk+1, rBase, base+uOff+kk,
+				rBase, base+uOff+kk+1, base+uOff+kk,
+			)
+		} else {
+			*dstInds = append(*dstInds,
+				base+fOff+kk, base+fOff+kk+1, base+uOff+kk,
+				base+fOff+kk+1, base+uOff+kk+1, base+uOff+kk,
+			)
+		}
+	}
+
+	// Longitudinal core strips U->B1, B1->B2, B2->E with mirrored diagonals across the centerline.
+	for k := 0; k < circleShadowArcSteps; k++ {
+		kk := uint16(k)
+		if k < halfSteps {
+			*dstInds = append(*dstInds,
+				base+uOff+kk, base+uOff+kk+1, base+b1Off+kk+1,
+				base+uOff+kk, base+b1Off+kk+1, base+b1Off+kk,
+				base+b1Off+kk, base+b1Off+kk+1, base+b2Off+kk+1,
+				base+b1Off+kk, base+b2Off+kk+1, base+b2Off+kk,
+				base+b2Off+kk, base+b2Off+kk+1, base+eOff+kk+1,
+				base+b2Off+kk, base+eOff+kk+1, base+eOff+kk,
+			)
+		} else {
+			*dstInds = append(*dstInds,
+				base+uOff+kk, base+uOff+kk+1, base+b1Off+kk,
+				base+uOff+kk+1, base+b1Off+kk+1, base+b1Off+kk,
+				base+b1Off+kk, base+b1Off+kk+1, base+b2Off+kk,
+				base+b1Off+kk+1, base+b2Off+kk+1, base+b2Off+kk,
+				base+b2Off+kk, base+b2Off+kk+1, base+eOff+kk,
+				base+b2Off+kk+1, base+eOff+kk+1, base+eOff+kk,
+			)
+		}
+	}
+
+	// Mirror-symmetric 2-band smoothstep penumbra wings along laser-straight diverging rails.
+	const lastU = uint16(last)
+	*dstInds = append(*dstInds,
+		// Left (+p) wing inner (U/B1/B2/E -> M0/M1/M2/ME):
+		base+uOff, lBase+0, lBase+1,
+		base+uOff, lBase+1, base+b1Off,
+		base+b1Off, lBase+1, lBase+2,
+		base+b1Off, lBase+2, base+b2Off,
+		base+b2Off, lBase+2, lBase+3,
+		base+b2Off, lBase+3, base+eOff,
+		// Left (+p) wing outer (M0/M1/M2/ME -> F/P1/P2/PE):
+		lBase+0, base+fOff, lBase+4,
+		lBase+0, lBase+4, lBase+1,
+		lBase+1, lBase+4, lBase+5,
+		lBase+1, lBase+5, lBase+2,
+		lBase+2, lBase+5, lBase+6,
+		lBase+2, lBase+6, lBase+3,
+		// Right (-p) wing inner (exact mirror):
+		base+uOff+lastU, rBase+1, rBase+0,
+		base+uOff+lastU, base+b1Off+lastU, rBase+1,
+		base+b1Off+lastU, rBase+2, rBase+1,
+		base+b1Off+lastU, base+b2Off+lastU, rBase+2,
+		base+b2Off+lastU, rBase+3, rBase+2,
+		base+b2Off+lastU, base+eOff+lastU, rBase+3,
+		// Right (-p) wing outer (exact mirror):
+		rBase+0, rBase+4, base+fOff+lastU,
+		rBase+0, rBase+1, rBase+4,
+		rBase+1, rBase+5, rBase+4,
+		rBase+1, rBase+2, rBase+5,
+		rBase+2, rBase+6, rBase+5,
+		rBase+2, rBase+3, rBase+6,
+	)
 }
 
 // appendCircleShadow emits a zero-allocation, non-overlapping rounded shadow volume for a circular
@@ -2391,10 +2626,12 @@ func (s *LightingSystem) appendCircleShadow(
 	}
 
 	const arcPts = circleShadowArcSteps + 1
+	const finiteVerts = arcPts*5 + 14
+	const infiniteVerts = arcPts*3 + 6
 	finiteShadow := shadowLength > 0
-	neededVerts := arcPts*3 + 2
+	neededVerts := infiniteVerts
 	if finiteShadow {
-		neededVerts = arcPts*4 + 4
+		neededVerts = finiteVerts
 	}
 	if len(*dstVerts)+neededVerts > maxLightingShadowVerts {
 		return
@@ -2411,18 +2648,7 @@ func (s *LightingSystem) appendCircleShadow(
 	// Convex half-circle root cap extending smoothly beneath the object base (toward light along -ux)
 	// so the shadow hugs the trunk/boulder naturally with zero bright concave cutout gap, surrounded
 	// by a generous blurred feather rim tapering smoothly to alpha 0.
-	capBulge := r * 0.42
-	rootFeather := r * Clamp(0.55+0.28*soft, 0.48, 1.30)
-	if finiteShadow && rootFeather > shadowLength*0.45 {
-		rootFeather = shadowLength * 0.45
-	}
-	maxForward := math.Max(0.0, dist*0.52-r*0.20)
-	if capBulge+rootFeather-pad > maxForward {
-		excess := (capBulge + rootFeather - pad) - maxForward
-		rootFeather = math.Max(1.0, rootFeather-excess*0.75)
-		capBulge = math.Max(0.5, capBulge-excess*0.25)
-	}
-	sideFeather := r * Clamp(0.12+0.06*soft, 0.10, 0.28)
+	capBulge, rootFeather, sideFeather := circleShadowRootMetrics(r, soft, dist, pad, shadowLength, finiteShadow)
 
 	var fx, fy [arcPts]float64
 	var umx, umy [arcPts]float64
@@ -2430,10 +2656,10 @@ func (s *LightingSystem) appendCircleShadow(
 	var vfx, vfy [arcPts]float32
 	var vux, vuy [arcPts]float32
 
+	rOuter := r + sideFeather
 	for k := 0; k < arcPts; k++ {
 		sA := circleArcSin[k]
 		cA := circleArcCos[k]
-		rOuter := r + sideFeather
 		umx[k] = cx + px*(r*sA) + ux*(pad-capBulge*cA)
 		umy[k] = cy + py*(r*sA) + uy*(pad-capBulge*cA)
 		fx[k] = cx + px*(rOuter*sA) + ux*(pad-(capBulge+rootFeather)*cA)
@@ -2454,125 +2680,22 @@ func (s *LightingSystem) appendCircleShadow(
 	op := float32(opacity)
 
 	if finiteShadow {
-		const midFrac = 0.58
-		var vex, vey [arcPts]float32
-		var vmx, vmy [arcPts]float32
-		var rayLen0, rayLenLast float64
-		for k := 0; k < arcPts; k++ {
-			dRim := math.Hypot(umx[k]-lightPos.X, umy[k]-lightPos.Y)
-			effLen := math.Min(extrudeLen, dist+shadowLength)
-			if effLen < dRim+1.0 {
-				effLen = dRim + 1.0
-			}
-			ex := lightPos.X + rx[k]*effLen
-			ey := lightPos.Y + ry[k]*effLen
-			if k == 0 {
-				rayLen0 = math.Hypot(ex-umx[0], ey-umy[0])
-			} else if k == arcPts-1 {
-				rayLenLast = math.Hypot(ex-umx[arcPts-1], ey-umy[arcPts-1])
-			}
-			mx := umx[k] + (ex-umx[k])*midFrac
-			my := umy[k] + (ey-umy[k])*midFrac
-			vmx[k], vmy[k] = lm.worldToLightmap(mx, my)
-			vex[k], vey[k] = lm.worldToLightmap(ex, ey)
-		}
-
-		// Extrude outer penumbra directly from F[0] / F[last] along p1r / p2r so both shadow
-		// edges stay laser-straight with a crisp uniform soft feather matching spotlight cones.
-		p1x := fx[0] + p1rx*rayLen0
-		p1y := fy[0] + p1ry*rayLen0
-		p2x := fx[arcPts-1] + p2rx*rayLenLast
-		p2y := fy[arcPts-1] + p2ry*rayLenLast
-		pm1x := fx[0] + (p1x-fx[0])*midFrac
-		pm1y := fy[0] + (p1y-fy[0])*midFrac
-		pm2x := fx[arcPts-1] + (p2x-fx[arcPts-1])*midFrac
-		pm2y := fy[arcPts-1] + (p2y-fy[arcPts-1])*midFrac
-
-		vpm1x, vpm1y := lm.worldToLightmap(pm1x, pm1y)
-		vp1x, vp1y := lm.worldToLightmap(p1x, p1y)
-		vpm2x, vpm2y := lm.worldToLightmap(pm2x, pm2y)
-		vp2x, vp2y := lm.worldToLightmap(p2x, p2y)
-
-		midOp := op * 0.78
-		base := uint16(len(*dstVerts))
-		// Layout: [0..4]=F (0), [5..9]=U (op), [10..14]=M (midOp), [15..19]=E (0), [20]=PM1, [21]=P1, [22]=PM2, [23]=P2.
-		for k := 0; k < arcPts; k++ {
-			*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vfx[k], DstY: vfy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0})
-		}
-		for k := 0; k < arcPts; k++ {
-			*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vux[k], DstY: vuy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op})
-		}
-		for k := 0; k < arcPts; k++ {
-			*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vmx[k], DstY: vmy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: midOp})
-		}
-		for k := 0; k < arcPts; k++ {
-			*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vex[k], DstY: vey[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0})
-		}
-		*dstVerts = append(*dstVerts,
-			ebiten.Vertex{DstX: vpm1x, DstY: vpm1y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
-			ebiten.Vertex{DstX: vp1x, DstY: vp1y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
-			ebiten.Vertex{DstX: vpm2x, DstY: vpm2y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
-			ebiten.Vertex{DstX: vp2x, DstY: vp2y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
-		)
-
-		const (
-			fOff = 0
-			uOff = arcPts
-			mOff = arcPts * 2
-			eOff = arcPts * 3
-		)
-		pm1Idx := base + arcPts*4
-		p1Idx := pm1Idx + 1
-		pm2Idx := pm1Idx + 2
-		p2Idx := pm1Idx + 3
-
-		const halfSteps = circleShadowArcSteps / 2
-		for k := 0; k < circleShadowArcSteps; k++ {
-			kk := uint16(k)
-			if k < halfSteps {
-				// Left (+p) half: diagonal runs outer(k) -> inner(k+1).
-				*dstInds = append(*dstInds,
-					base+fOff+kk, base+fOff+kk+1, base+uOff+kk+1,
-					base+fOff+kk, base+uOff+kk+1, base+uOff+kk,
-					base+uOff+kk, base+uOff+kk+1, base+mOff+kk+1,
-					base+uOff+kk, base+mOff+kk+1, base+mOff+kk,
-					base+mOff+kk, base+mOff+kk+1, base+eOff+kk+1,
-					base+mOff+kk, base+eOff+kk+1, base+eOff+kk,
-				)
-			} else {
-				// Right (-p) half: mirrored diagonal outer(k+1) -> inner(k) for exact bilateral symmetry.
-				*dstInds = append(*dstInds,
-					base+fOff+kk, base+fOff+kk+1, base+uOff+kk,
-					base+fOff+kk+1, base+uOff+kk+1, base+uOff+kk,
-					base+uOff+kk, base+uOff+kk+1, base+mOff+kk,
-					base+uOff+kk+1, base+mOff+kk+1, base+mOff+kk,
-					base+mOff+kk, base+mOff+kk+1, base+eOff+kk,
-					base+mOff+kk+1, base+eOff+kk+1, base+eOff+kk,
-				)
-			}
-		}
-		// Mirror-symmetric side penumbra wings starting from outer soft root F[0] / F[last]:
-		// inner quad splits along F -> M (smooth soft feather) and outer quad splits along M -> P
-		// on BOTH sides so neither wing drops a zero-alpha triangle.
-		const last = uint16(arcPts - 1)
-		*dstInds = append(*dstInds,
-			// Left (+p) wing:
-			base+fOff, base+uOff, base+mOff,
-			base+fOff, base+mOff, pm1Idx,
-			base+mOff, pm1Idx, p1Idx,
-			base+mOff, p1Idx, base+eOff,
-			// Right (-p) wing (exact mirror):
-			base+fOff+last, base+mOff+last, base+uOff+last,
-			base+fOff+last, pm2Idx, base+mOff+last,
-			base+mOff+last, p2Idx, pm2Idx,
-			base+mOff+last, base+eOff+last, p2Idx,
+		reachLen := clampFiniteShadowReach(dist, r, shadowLength, lightRadius, extrudeLen)
+		appendCircleFiniteShadowMesh(
+			dstVerts, dstInds,
+			&fx, &fy, &umx, &umy, &rx, &ry,
+			&vfx, &vfy, &vux, &vuy,
+			p1rx, p1ry, p2rx, p2ry,
+			lightPos, reachLen, lm, 1, op,
 		)
 	} else {
+		var ewx, ewy [arcPts]float64
 		var vex, vey [arcPts]float32
 		var rayLen0, rayLenLast float64
 		for k := 0; k < arcPts; k++ {
 			ex := lightPos.X + rx[k]*extrudeLen
 			ey := lightPos.Y + ry[k]*extrudeLen
+			ewx[k], ewy[k] = ex, ey
 			if k == 0 {
 				rayLen0 = math.Hypot(ex-umx[0], ey-umy[0])
 			} else if k == arcPts-1 {
@@ -2580,11 +2703,22 @@ func (s *LightingSystem) appendCircleShadow(
 			}
 			vex[k], vey[k] = lm.worldToLightmap(ex, ey)
 		}
-		vp1x, vp1y := lm.worldToLightmap(fx[0]+p1rx*rayLen0, fy[0]+p1ry*rayLen0)
-		vp2x, vp2y := lm.worldToLightmap(fx[arcPts-1]+p2rx*rayLenLast, fy[arcPts-1]+p2ry*rayLenLast)
+		p1x := fx[0] + p1rx*rayLen0
+		p1y := fy[0] + p1ry*rayLen0
+		p2x := fx[arcPts-1] + p2rx*rayLenLast
+		p2y := fy[arcPts-1] + p2ry*rayLenLast
+		vp1x, vp1y := lm.worldToLightmap(p1x, p1y)
+		vp2x, vp2y := lm.worldToLightmap(p2x, p2y)
+
+		vm0lx, vm0ly := lm.worldToLightmap(umx[0]+(fx[0]-umx[0])*shadowMidPenFrac, umy[0]+(fy[0]-umy[0])*shadowMidPenFrac)
+		vmelx, vmely := lm.worldToLightmap(ewx[0]+(p1x-ewx[0])*shadowMidPenFrac, ewy[0]+(p1y-ewy[0])*shadowMidPenFrac)
+		vm0rx, vm0ry := lm.worldToLightmap(umx[arcPts-1]+(fx[arcPts-1]-umx[arcPts-1])*shadowMidPenFrac, umy[arcPts-1]+(fy[arcPts-1]-umy[arcPts-1])*shadowMidPenFrac)
+		vmerx, vmery := lm.worldToLightmap(ewx[arcPts-1]+(p2x-ewx[arcPts-1])*shadowMidPenFrac, ewy[arcPts-1]+(p2y-ewy[arcPts-1])*shadowMidPenFrac)
+		midPenOp := op * shadowMidPenAlpha
 
 		base := uint16(len(*dstVerts))
-		// Layout: [0..4]=F (0), [5..9]=U (op), [10..14]=E (op), [15]=P1 (0), [16]=P2 (0).
+		// Layout: [0..4]=F (0), [5..9]=U (op), [10..14]=E (op), [15]=P1 (0), [16]=P2 (0),
+		//         [17]=M0L (midPenOp), [18]=MEL (midPenOp), [19]=M0R (midPenOp), [20]=MER (midPenOp).
 		for k := 0; k < arcPts; k++ {
 			*dstVerts = append(*dstVerts, ebiten.Vertex{DstX: vfx[k], DstY: vfy[k], ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0})
 		}
@@ -2597,26 +2731,50 @@ func (s *LightingSystem) appendCircleShadow(
 		*dstVerts = append(*dstVerts,
 			ebiten.Vertex{DstX: vp1x, DstY: vp1y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 			ebiten.Vertex{DstX: vp2x, DstY: vp2y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
+			ebiten.Vertex{DstX: vm0lx, DstY: vm0ly, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: midPenOp},
+			ebiten.Vertex{DstX: vmelx, DstY: vmely, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: midPenOp},
+			ebiten.Vertex{DstX: vm0rx, DstY: vm0ry, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: midPenOp},
+			ebiten.Vertex{DstX: vmerx, DstY: vmery, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: midPenOp},
 		)
 
 		const (
-			fOff = 0
-			uOff = arcPts
-			eOff = arcPts * 2
-			last = uint16(arcPts - 1)
+			fOff      = 0
+			uOff      = arcPts
+			eOff      = arcPts * 2
+			last      = uint16(arcPts - 1)
+			halfSteps = circleShadowArcSteps / 2
 		)
 		p1Idx := base + arcPts*3
 		p2Idx := p1Idx + 1
+		m0lIdx := p1Idx + 2
+		melIdx := p1Idx + 3
+		m0rIdx := p1Idx + 4
+		merIdx := p1Idx + 5
 
-		const halfSteps = circleShadowArcSteps / 2
 		for k := 0; k < circleShadowArcSteps; k++ {
 			kk := uint16(k)
-			if k < halfSteps {
+			if k == 0 {
+				*dstInds = append(*dstInds,
+					base+fOff, base+fOff+1, base+uOff+1,
+					base+fOff, base+uOff+1, m0lIdx,
+					m0lIdx, base+uOff+1, base+uOff,
+					base+uOff, base+uOff+1, base+eOff+1,
+					base+uOff, base+eOff+1, base+eOff,
+				)
+			} else if k < halfSteps {
 				*dstInds = append(*dstInds,
 					base+fOff+kk, base+fOff+kk+1, base+uOff+kk+1,
 					base+fOff+kk, base+uOff+kk+1, base+uOff+kk,
 					base+uOff+kk, base+uOff+kk+1, base+eOff+kk+1,
 					base+uOff+kk, base+eOff+kk+1, base+eOff+kk,
+				)
+			} else if k == circleShadowArcSteps-1 {
+				*dstInds = append(*dstInds,
+					base+fOff+kk, base+fOff+kk+1, base+uOff+kk,
+					base+fOff+kk+1, m0rIdx, base+uOff+kk,
+					m0rIdx, base+uOff+kk+1, base+uOff+kk,
+					base+uOff+kk, base+uOff+kk+1, base+eOff+kk,
+					base+uOff+kk+1, base+eOff+kk+1, base+eOff+kk,
 				)
 			} else {
 				*dstInds = append(*dstInds,
@@ -2628,10 +2786,16 @@ func (s *LightingSystem) appendCircleShadow(
 			}
 		}
 		*dstInds = append(*dstInds,
-			base+fOff, base+uOff, base+eOff,
-			base+fOff, base+eOff, p1Idx,
-			base+fOff+last, base+eOff+last, base+uOff+last,
-			base+fOff+last, p2Idx, base+eOff+last,
+			// Left (+p) 2-band smoothstep wing:
+			base+uOff, m0lIdx, melIdx,
+			base+uOff, melIdx, base+eOff,
+			m0lIdx, base+fOff, p1Idx,
+			m0lIdx, p1Idx, melIdx,
+			// Right (-p) 2-band smoothstep wing (exact mirror):
+			base+uOff+last, merIdx, m0rIdx,
+			base+uOff+last, base+eOff+last, merIdx,
+			m0rIdx, p2Idx, base+fOff+last,
+			m0rIdx, merIdx, p2Idx,
 		)
 	}
 
@@ -2644,107 +2808,20 @@ func (s *LightingSystem) appendCircleShadow(
 		u := Clamp(1.0-dist/lightRadius, 0.0, 1.0)
 		distW := u * (2.0 - u)
 		alpha := dayBaseStrength * opacity * coneW * distW
-		dayNeed := arcPts*4 + 4
-		if alpha > 0.004 && len(s.dayShadowVerts)+dayNeed <= maxLightingShadowVerts {
+		if alpha > 0.004 && len(s.dayShadowVerts)+finiteVerts <= maxLightingShadowVerts {
 			dayLen := math.Min(lightRadius, dist+r*4.5+lightRadius*0.35)
 			if finiteShadow {
-				dayLen = math.Min(dayLen, dist+shadowLength)
+				dayLen = clampFiniteShadowReach(dist, r, shadowLength, lightRadius, dayLen)
+			} else {
+				dayLen = clampFiniteShadowReach(dist, r, dayLen-dist, lightRadius, dayLen)
 			}
-			const dayMidFrac = 0.58
 			da := float32(Clamp(alpha, 0.0, 0.75))
-			midDa := da * 0.78
-
-			var dmx, dmy [arcPts]float32
-			var dex, dey [arcPts]float32
-			var dRay0, dRayLast float64
-			for k := 0; k < arcPts; k++ {
-				dRim := math.Hypot(umx[k]-lightPos.X, umy[k]-lightPos.Y)
-				dl := dayLen
-				if dl < dRim+1.0 {
-					dl = dRim + 1.0
-				}
-				ewx, ewy := lightPos.X+rx[k]*dl, lightPos.Y+ry[k]*dl
-				if k == 0 {
-					dRay0 = math.Hypot(ewx-umx[0], ewy-umy[0])
-				} else if k == arcPts-1 {
-					dRayLast = math.Hypot(ewx-umx[arcPts-1], ewy-umy[arcPts-1])
-				}
-				dmx[k], dmy[k] = lm.worldToLightmap(umx[k]+(ewx-umx[k])*dayMidFrac, umy[k]+(ewy-umy[k])*dayMidFrac)
-				dex[k], dey[k] = lm.worldToLightmap(ewx, ewy)
-			}
-
-			dp1x := fx[0] + p1rx*dRay0
-			dp1y := fy[0] + p1ry*dRay0
-			dp2x := fx[arcPts-1] + p2rx*dRayLast
-			dp2y := fy[arcPts-1] + p2ry*dRayLast
-			vdpm1x, vdpm1y := lm.worldToLightmap(fx[0]+(dp1x-fx[0])*dayMidFrac, fy[0]+(dp1y-fy[0])*dayMidFrac)
-			vdp1x, vdp1y := lm.worldToLightmap(dp1x, dp1y)
-			vdpm2x, vdpm2y := lm.worldToLightmap(fx[arcPts-1]+(dp2x-fx[arcPts-1])*dayMidFrac, fy[arcPts-1]+(dp2y-fy[arcPts-1])*dayMidFrac)
-			vdp2x, vdp2y := lm.worldToLightmap(dp2x, dp2y)
-
-			dbase := uint16(len(s.dayShadowVerts))
-			for k := 0; k < arcPts; k++ {
-				s.dayShadowVerts = append(s.dayShadowVerts, ebiten.Vertex{DstX: vfx[k], DstY: vfy[k], ColorR: 0, ColorG: 0, ColorB: 0, ColorA: 0})
-			}
-			for k := 0; k < arcPts; k++ {
-				s.dayShadowVerts = append(s.dayShadowVerts, ebiten.Vertex{DstX: vux[k], DstY: vuy[k], ColorR: 0, ColorG: 0, ColorB: 0, ColorA: da})
-			}
-			for k := 0; k < arcPts; k++ {
-				s.dayShadowVerts = append(s.dayShadowVerts, ebiten.Vertex{DstX: dmx[k], DstY: dmy[k], ColorR: 0, ColorG: 0, ColorB: 0, ColorA: midDa})
-			}
-			for k := 0; k < arcPts; k++ {
-				s.dayShadowVerts = append(s.dayShadowVerts, ebiten.Vertex{DstX: dex[k], DstY: dey[k], ColorR: 0, ColorG: 0, ColorB: 0, ColorA: 0})
-			}
-			s.dayShadowVerts = append(s.dayShadowVerts,
-				ebiten.Vertex{DstX: vdpm1x, DstY: vdpm1y, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: 0},
-				ebiten.Vertex{DstX: vdp1x, DstY: vdp1y, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: 0},
-				ebiten.Vertex{DstX: vdpm2x, DstY: vdpm2y, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: 0},
-				ebiten.Vertex{DstX: vdp2x, DstY: vdp2y, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: 0},
-			)
-
-			const (
-				fOff = 0
-				uOff = arcPts
-				mOff = arcPts * 2
-				eOff = arcPts * 3
-				last = uint16(arcPts - 1)
-			)
-			dpm1 := dbase + arcPts*4
-			dp1 := dpm1 + 1
-			dpm2 := dpm1 + 2
-			dp2 := dpm1 + 3
-			const halfSteps = circleShadowArcSteps / 2
-			for k := 0; k < circleShadowArcSteps; k++ {
-				kk := uint16(k)
-				if k < halfSteps {
-					s.dayShadowInds = append(s.dayShadowInds,
-						dbase+fOff+kk, dbase+fOff+kk+1, dbase+uOff+kk+1,
-						dbase+fOff+kk, dbase+uOff+kk+1, dbase+uOff+kk,
-						dbase+uOff+kk, dbase+uOff+kk+1, dbase+mOff+kk+1,
-						dbase+uOff+kk, dbase+mOff+kk+1, dbase+mOff+kk,
-						dbase+mOff+kk, dbase+mOff+kk+1, dbase+eOff+kk+1,
-						dbase+mOff+kk, dbase+eOff+kk+1, dbase+eOff+kk,
-					)
-				} else {
-					s.dayShadowInds = append(s.dayShadowInds,
-						dbase+fOff+kk, dbase+fOff+kk+1, dbase+uOff+kk,
-						dbase+fOff+kk+1, dbase+uOff+kk+1, dbase+uOff+kk,
-						dbase+uOff+kk, dbase+uOff+kk+1, dbase+mOff+kk,
-						dbase+uOff+kk+1, dbase+mOff+kk+1, dbase+mOff+kk,
-						dbase+mOff+kk, dbase+mOff+kk+1, dbase+eOff+kk,
-						dbase+mOff+kk+1, dbase+eOff+kk+1, dbase+eOff+kk,
-					)
-				}
-			}
-			s.dayShadowInds = append(s.dayShadowInds,
-				dbase+fOff, dbase+uOff, dbase+mOff,
-				dbase+fOff, dbase+mOff, dpm1,
-				dbase+mOff, dpm1, dp1,
-				dbase+mOff, dp1, dbase+eOff,
-				dbase+fOff+last, dbase+mOff+last, dbase+uOff+last,
-				dbase+fOff+last, dpm2, dbase+mOff+last,
-				dbase+mOff+last, dp2, dpm2,
-				dbase+mOff+last, dbase+eOff+last, dp2,
+			appendCircleFiniteShadowMesh(
+				&s.dayShadowVerts, &s.dayShadowInds,
+				&fx, &fy, &umx, &umy, &rx, &ry,
+				&vfx, &vfy, &vux, &vuy,
+				p1rx, p1ry, p2rx, p2ry,
+				lightPos, dayLen, lm, 0, da,
 			)
 		}
 	}
@@ -2770,17 +2847,18 @@ func (s *LightingSystem) appendChainShadows(
 	pts := s.chainVertsBuf[occ.chainStart : occ.chainStart+n]
 	radii := s.chainRadiiBuf[occ.chainStart : occ.chainStart+n]
 	op := float32(occ.opacity)
-	midOp := op * 0.62
+	b1Op := op * shadowBand1Alpha
+	b2Op := op * shadowBand2Alpha
 	finiteShadow := occ.shadowLength > 0
 	soft := resolveOccluderSoftness(occ.shadowSoftness)
 	featherRatio := Clamp(0.32+0.16*soft, 0.28, 0.85)
 
 	// 1. Emit continuous, gap-free feathered-root umbra quads for every consecutive spine segment (pts[k] -> pts[k+1]).
-	// Because each endpoint's soft start (pSoft), full-umbra rim (pUmbra), mid, and tip depend only on
+	// Because each endpoint's soft start (pSoft), full-umbra rim (pUmbra), mid bands, and tip depend only on
 	// (p, r, lightPos), consecutive quads share exact joint edges with zero gaps AND smooth feathered roots.
 	for k := 0; k < n-1; k++ {
 		if finiteShadow {
-			if len(*dstVerts)+8 > maxLightingShadowVerts {
+			if len(*dstVerts)+10 > maxLightingShadowVerts {
 				return
 			}
 		} else if len(*dstVerts)+6 > maxLightingShadowVerts {
@@ -2840,8 +2918,8 @@ func (s *LightingSystem) appendChainShadows(
 		vbx, vby := lm.worldToLightmap(bx, by)
 
 		if finiteShadow {
-			effLenA := math.Min(extrudeLen, distA+occ.shadowLength)
-			effLenB := math.Min(extrudeLen, distB+occ.shadowLength)
+			effLenA := clampFiniteShadowReach(distA, ra, occ.shadowLength, lightRadius, extrudeLen)
+			effLenB := clampFiniteShadowReach(distB, rb, occ.shadowLength, lightRadius, extrudeLen)
 			if effLenA < distA+padA+featherA+1.0 {
 				effLenA = distA + padA + featherA + 1.0
 			}
@@ -2853,13 +2931,19 @@ func (s *LightingSystem) appendChainShadows(
 			eBx := lightPos.X + rBx*effLenB
 			eBy := lightPos.Y + rBy*effLenB
 
-			mAx := ax + (eAx-ax)*0.45
-			mAy := ay + (eAy-ay)*0.45
-			mBx := bx + (eBx-bx)*0.45
-			mBy := by + (eBy-by)*0.45
+			b1Ax := ax + (eAx-ax)*shadowBand1Frac
+			b1Ay := ay + (eAy-ay)*shadowBand1Frac
+			b1Bx := bx + (eBx-bx)*shadowBand1Frac
+			b1By := by + (eBy-by)*shadowBand1Frac
+			b2Ax := ax + (eAx-ax)*shadowBand2Frac
+			b2Ay := ay + (eAy-ay)*shadowBand2Frac
+			b2Bx := bx + (eBx-bx)*shadowBand2Frac
+			b2By := by + (eBy-by)*shadowBand2Frac
 
-			vmbx, vmby := lm.worldToLightmap(mBx, mBy)
-			vmax, vmay := lm.worldToLightmap(mAx, mAy)
+			vb1bx, vb1by := lm.worldToLightmap(b1Bx, b1By)
+			vb1ax, vb1ay := lm.worldToLightmap(b1Ax, b1Ay)
+			vb2bx, vb2by := lm.worldToLightmap(b2Bx, b2By)
+			vb2ax, vb2ay := lm.worldToLightmap(b2Ax, b2Ay)
 			vebx, veby := lm.worldToLightmap(eBx, eBy)
 			veax, veay := lm.worldToLightmap(eAx, eAy)
 
@@ -2869,8 +2953,10 @@ func (s *LightingSystem) appendChainShadows(
 				ebiten.Vertex{DstX: vbsx, DstY: vbsy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: vbx, DstY: vby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},
 				ebiten.Vertex{DstX: vax, DstY: vay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},
-				ebiten.Vertex{DstX: vmbx, DstY: vmby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: midOp},
-				ebiten.Vertex{DstX: vmax, DstY: vmay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: midOp},
+				ebiten.Vertex{DstX: vb1bx, DstY: vb1by, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: b1Op},
+				ebiten.Vertex{DstX: vb1ax, DstY: vb1ay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: b1Op},
+				ebiten.Vertex{DstX: vb2bx, DstY: vb2by, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: b2Op},
+				ebiten.Vertex{DstX: vb2ax, DstY: vb2ay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: b2Op},
 				ebiten.Vertex{DstX: vebx, DstY: veby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: veax, DstY: veay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 			)
@@ -2881,6 +2967,8 @@ func (s *LightingSystem) appendChainShadows(
 				base+3, base+4, base+5,
 				base+5, base+4, base+6,
 				base+5, base+6, base+7,
+				base+7, base+6, base+8,
+				base+7, base+8, base+9,
 			)
 		} else {
 			eAx := lightPos.X + rAx*extrudeLen
@@ -2908,7 +2996,7 @@ func (s *LightingSystem) appendChainShadows(
 			)
 		}
 
-		if buildDaylight && dayBaseStrength > 0.002 && len(s.dayShadowVerts)+8 <= maxLightingShadowVerts {
+		if buildDaylight && dayBaseStrength > 0.002 && len(s.dayShadowVerts)+10 <= maxLightingShadowVerts {
 			midX := (a.X + b.X) * 0.5
 			midY := (a.Y + b.Y) * 0.5
 			mdx := midX - lightPos.X
@@ -2930,8 +3018,8 @@ func (s *LightingSystem) appendChainShadows(
 					dayLenA := dayLen
 					dayLenB := dayLen
 					if finiteShadow {
-						dayLenA = math.Min(dayLen, distA+occ.shadowLength)
-						dayLenB = math.Min(dayLen, distB+occ.shadowLength)
+						dayLenA = clampFiniteShadowReach(distA, ra, occ.shadowLength, lightRadius, dayLen)
+						dayLenB = clampFiniteShadowReach(distB, rb, occ.shadowLength, lightRadius, dayLen)
 					}
 					if dayLenA < distA+padA+featherA+1.0 {
 						dayLenA = distA + padA + featherA + 1.0
@@ -2941,19 +3029,24 @@ func (s *LightingSystem) appendChainShadows(
 					}
 					deAwx, deAwy := lightPos.X+rAx*dayLenA, lightPos.Y+rAy*dayLenA
 					deBwx, deBwy := lightPos.X+rBx*dayLenB, lightPos.Y+rBy*dayLenB
-					dmAx, dmAy := lm.worldToLightmap(ax+(deAwx-ax)*0.45, ay+(deAwy-ay)*0.45)
-					dmBx, dmBy := lm.worldToLightmap(bx+(deBwx-bx)*0.45, by+(deBwy-by)*0.45)
+					db1Ax, db1Ay := lm.worldToLightmap(ax+(deAwx-ax)*shadowBand1Frac, ay+(deAwy-ay)*shadowBand1Frac)
+					db1Bx, db1By := lm.worldToLightmap(bx+(deBwx-bx)*shadowBand1Frac, by+(deBwy-by)*shadowBand1Frac)
+					db2Ax, db2Ay := lm.worldToLightmap(ax+(deAwx-ax)*shadowBand2Frac, ay+(deAwy-ay)*shadowBand2Frac)
+					db2Bx, db2By := lm.worldToLightmap(bx+(deBwx-bx)*shadowBand2Frac, by+(deBwy-by)*shadowBand2Frac)
 					deAx, deAy := lm.worldToLightmap(deAwx, deAwy)
 					deBx, deBy := lm.worldToLightmap(deBwx, deBwy)
-					midDa := da * 0.62
+					b1Da := da * shadowBand1Alpha
+					b2Da := da * shadowBand2Alpha
 					dbase := uint16(len(s.dayShadowVerts))
 					s.dayShadowVerts = append(s.dayShadowVerts,
 						ebiten.Vertex{DstX: vasx, DstY: vasy, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: 0},
 						ebiten.Vertex{DstX: vbsx, DstY: vbsy, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: 0},
 						ebiten.Vertex{DstX: vbx, DstY: vby, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: da},
 						ebiten.Vertex{DstX: vax, DstY: vay, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: da},
-						ebiten.Vertex{DstX: dmBx, DstY: dmBy, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: midDa},
-						ebiten.Vertex{DstX: dmAx, DstY: dmAy, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: midDa},
+						ebiten.Vertex{DstX: db1Bx, DstY: db1By, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: b1Da},
+						ebiten.Vertex{DstX: db1Ax, DstY: db1Ay, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: b1Da},
+						ebiten.Vertex{DstX: db2Bx, DstY: db2By, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: b2Da},
+						ebiten.Vertex{DstX: db2Ax, DstY: db2Ay, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: b2Da},
 						ebiten.Vertex{DstX: deBx, DstY: deBy, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: 0},
 						ebiten.Vertex{DstX: deAx, DstY: deAy, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: 0},
 					)
@@ -2964,6 +3057,8 @@ func (s *LightingSystem) appendChainShadows(
 						dbase+3, dbase+4, dbase+5,
 						dbase+5, dbase+4, dbase+6,
 						dbase+5, dbase+6, dbase+7,
+						dbase+7, dbase+6, dbase+8,
+						dbase+7, dbase+8, dbase+9,
 					)
 				}
 			}
@@ -3045,7 +3140,8 @@ func (s *LightingSystem) appendPolygonShadows(
 	}
 	verts := s.polyVertsBuf[occ.polyStart : occ.polyStart+n]
 	op := float32(occ.opacity)
-	midOp := op * 0.62
+	b1Op := op * shadowBand1Alpha
+	b2Op := op * shadowBand2Alpha
 	finiteShadow := occ.shadowLength > 0
 	soft := resolveOccluderSoftness(occ.shadowSoftness)
 	penAng := polygonPenumbraRadians * soft
@@ -3086,8 +3182,8 @@ func (s *LightingSystem) appendPolygonShadows(
 		vbx, vby := lm.worldToLightmap(bInX, bInY)
 
 		if finiteShadow {
-			effLenA := math.Min(extrudeLen, distA+occ.shadowLength)
-			effLenB := math.Min(extrudeLen, distB+occ.shadowLength)
+			effLenA := clampFiniteShadowReach(distA, 0, occ.shadowLength, lightRadius, extrudeLen)
+			effLenB := clampFiniteShadowReach(distB, 0, occ.shadowLength, lightRadius, extrudeLen)
 			if effLenA < distA+polyFeather+1.0 {
 				effLenA = distA + polyFeather + 1.0
 			}
@@ -3099,13 +3195,19 @@ func (s *LightingSystem) appendPolygonShadows(
 			eBx := lightPos.X + rBx*effLenB
 			eBy := lightPos.Y + rBy*effLenB
 
-			mAx := aInX + (eAx-aInX)*0.45
-			mAy := aInY + (eAy-aInY)*0.45
-			mBx := bInX + (eBx-bInX)*0.45
-			mBy := bInY + (eBy-bInY)*0.45
+			b1Ax := aInX + (eAx-aInX)*shadowBand1Frac
+			b1Ay := aInY + (eAy-aInY)*shadowBand1Frac
+			b1Bx := bInX + (eBx-bInX)*shadowBand1Frac
+			b1By := bInY + (eBy-bInY)*shadowBand1Frac
+			b2Ax := aInX + (eAx-aInX)*shadowBand2Frac
+			b2Ay := aInY + (eAy-aInY)*shadowBand2Frac
+			b2Bx := bInX + (eBx-bInX)*shadowBand2Frac
+			b2By := bInY + (eBy-bInY)*shadowBand2Frac
 
-			vmbx, vmby := lm.worldToLightmap(mBx, mBy)
-			vmax, vmay := lm.worldToLightmap(mAx, mAy)
+			vb1bx, vb1by := lm.worldToLightmap(b1Bx, b1By)
+			vb1ax, vb1ay := lm.worldToLightmap(b1Ax, b1Ay)
+			vb2bx, vb2by := lm.worldToLightmap(b2Bx, b2By)
+			vb2ax, vb2ay := lm.worldToLightmap(b2Ax, b2Ay)
 			vebx, veby := lm.worldToLightmap(eBx, eBy)
 			veax, veay := lm.worldToLightmap(eAx, eAy)
 
@@ -3115,8 +3217,10 @@ func (s *LightingSystem) appendPolygonShadows(
 				ebiten.Vertex{DstX: vbsx, DstY: vbsy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: vbx, DstY: vby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},
 				ebiten.Vertex{DstX: vax, DstY: vay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: op},
-				ebiten.Vertex{DstX: vmbx, DstY: vmby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: midOp},
-				ebiten.Vertex{DstX: vmax, DstY: vmay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: midOp},
+				ebiten.Vertex{DstX: vb1bx, DstY: vb1by, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: b1Op},
+				ebiten.Vertex{DstX: vb1ax, DstY: vb1ay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: b1Op},
+				ebiten.Vertex{DstX: vb2bx, DstY: vb2by, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: b2Op},
+				ebiten.Vertex{DstX: vb2ax, DstY: vb2ay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: b2Op},
 				ebiten.Vertex{DstX: vebx, DstY: veby, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 				ebiten.Vertex{DstX: veax, DstY: veay, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 			)
@@ -3127,9 +3231,11 @@ func (s *LightingSystem) appendPolygonShadows(
 				base+3, base+4, base+5,
 				base+5, base+4, base+6,
 				base+5, base+6, base+7,
+				base+7, base+6, base+8,
+				base+7, base+8, base+9,
 			)
 
-			// Emit 2-band soft penumbra wings at silhouette vertices where a back-facing edge meets a front-facing edge.
+			// Emit 3-band soft penumbra wings at silhouette vertices where a back-facing edge meets a front-facing edge.
 			if n >= 3 && occ.area2 != 0 {
 				prev := verts[(j+n-1)%n]
 				if !polygonEdgeBackFacing(prev, a, occ.area2, lightPos) {
@@ -3144,13 +3250,17 @@ func (s *LightingSystem) appendPolygonShadows(
 					}
 					pAx := lightPos.X + prx*effLenA
 					pAy := lightPos.Y + pry*effLenA
-					pmAx := a.X + (pAx-a.X)*0.45
-					pmAy := a.Y + (pAy-a.Y)*0.45
-					vpmx, vpmy := lm.worldToLightmap(pmAx, pmAy)
+					p1Ax := a.X + (pAx-a.X)*shadowBand1Frac
+					p1Ay := a.Y + (pAy-a.Y)*shadowBand1Frac
+					p2Ax := a.X + (pAx-a.X)*shadowBand2Frac
+					p2Ay := a.Y + (pAy-a.Y)*shadowBand2Frac
+					vp1x, vp1y := lm.worldToLightmap(p1Ax, p1Ay)
+					vp2x, vp2y := lm.worldToLightmap(p2Ax, p2Ay)
 					vpx, vpy := lm.worldToLightmap(pAx, pAy)
 					pbase := uint16(len(*dstVerts))
 					*dstVerts = append(*dstVerts,
-						ebiten.Vertex{DstX: vpmx, DstY: vpmy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
+						ebiten.Vertex{DstX: vp1x, DstY: vp1y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
+						ebiten.Vertex{DstX: vp2x, DstY: vp2y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 						ebiten.Vertex{DstX: vpx, DstY: vpy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 					)
 					*dstInds = append(*dstInds,
@@ -3158,6 +3268,8 @@ func (s *LightingSystem) appendPolygonShadows(
 						base, base+5, pbase,
 						base+5, base+7, pbase+1,
 						base+5, pbase+1, pbase,
+						base+7, base+9, pbase+2,
+						base+7, pbase+2, pbase+1,
 					)
 				}
 
@@ -3174,13 +3286,17 @@ func (s *LightingSystem) appendPolygonShadows(
 					}
 					pBx := lightPos.X + prx*effLenB
 					pBy := lightPos.Y + pry*effLenB
-					pmBx := b.X + (pBx-b.X)*0.45
-					pmBy := b.Y + (pBy-b.Y)*0.45
-					vpmx, vpmy := lm.worldToLightmap(pmBx, pmBy)
+					p1Bx := b.X + (pBx-b.X)*shadowBand1Frac
+					p1By := b.Y + (pBy-b.Y)*shadowBand1Frac
+					p2Bx := b.X + (pBx-b.X)*shadowBand2Frac
+					p2By := b.Y + (pBy-b.Y)*shadowBand2Frac
+					vp1x, vp1y := lm.worldToLightmap(p1Bx, p1By)
+					vp2x, vp2y := lm.worldToLightmap(p2Bx, p2By)
 					vpx, vpy := lm.worldToLightmap(pBx, pBy)
 					pbase := uint16(len(*dstVerts))
 					*dstVerts = append(*dstVerts,
-						ebiten.Vertex{DstX: vpmx, DstY: vpmy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
+						ebiten.Vertex{DstX: vp1x, DstY: vp1y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
+						ebiten.Vertex{DstX: vp2x, DstY: vp2y, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 						ebiten.Vertex{DstX: vpx, DstY: vpy, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 0},
 					)
 					*dstInds = append(*dstInds,
@@ -3188,6 +3304,8 @@ func (s *LightingSystem) appendPolygonShadows(
 						base+2, pbase, base+4,
 						base+4, pbase, pbase+1,
 						base+4, pbase+1, base+6,
+						base+6, pbase+1, pbase+2,
+						base+6, pbase+2, base+8,
 					)
 				}
 			}
@@ -3264,7 +3382,7 @@ func (s *LightingSystem) appendPolygonShadows(
 			}
 		}
 
-		if buildDaylight && dayBaseStrength > 0.002 && len(s.dayShadowVerts)+6 <= maxLightingShadowVerts {
+		if buildDaylight && dayBaseStrength > 0.002 && len(s.dayShadowVerts)+8 <= maxLightingShadowVerts {
 			midX := (a.X + b.X) * 0.5
 			midY := (a.Y + b.Y) * 0.5
 			mdx := midX - lightPos.X
@@ -3283,21 +3401,32 @@ func (s *LightingSystem) appendPolygonShadows(
 					dayLen := math.Min(lightRadius, mdist+occ.radius*3.2+lightRadius*0.32)
 					da := float32(Clamp(alpha, 0.0, 0.75))
 					if finiteShadow {
-						dayLenA := math.Min(dayLen, distA+occ.shadowLength)
-						dayLenB := math.Min(dayLen, distB+occ.shadowLength)
+						dayLenA := clampFiniteShadowReach(distA, 0, occ.shadowLength, lightRadius, dayLen)
+						dayLenB := clampFiniteShadowReach(distB, 0, occ.shadowLength, lightRadius, dayLen)
+						if dayLenA < distA+polyFeather+1.0 {
+							dayLenA = distA + polyFeather + 1.0
+						}
+						if dayLenB < distB+polyFeather+1.0 {
+							dayLenB = distB + polyFeather + 1.0
+						}
 						deAwx, deAwy := lightPos.X+rAx*dayLenA, lightPos.Y+rAy*dayLenA
 						deBwx, deBwy := lightPos.X+rBx*dayLenB, lightPos.Y+rBy*dayLenB
-						dmAx, dmAy := lm.worldToLightmap(a.X+(deAwx-a.X)*0.45, a.Y+(deAwy-a.Y)*0.45)
-						dmBx, dmBy := lm.worldToLightmap(b.X+(deBwx-b.X)*0.45, b.Y+(deBwy-b.Y)*0.45)
+						db1Ax, db1Ay := lm.worldToLightmap(aInX+(deAwx-aInX)*shadowBand1Frac, aInY+(deAwy-aInY)*shadowBand1Frac)
+						db1Bx, db1By := lm.worldToLightmap(bInX+(deBwx-bInX)*shadowBand1Frac, bInY+(deBwy-bInY)*shadowBand1Frac)
+						db2Ax, db2Ay := lm.worldToLightmap(aInX+(deAwx-aInX)*shadowBand2Frac, aInY+(deAwy-aInY)*shadowBand2Frac)
+						db2Bx, db2By := lm.worldToLightmap(bInX+(deBwx-bInX)*shadowBand2Frac, bInY+(deBwy-bInY)*shadowBand2Frac)
 						deAx, deAy := lm.worldToLightmap(deAwx, deAwy)
 						deBx, deBy := lm.worldToLightmap(deBwx, deBwy)
-						midDa := da * 0.62
+						b1Da := da * shadowBand1Alpha
+						b2Da := da * shadowBand2Alpha
 						dbase := uint16(len(s.dayShadowVerts))
 						s.dayShadowVerts = append(s.dayShadowVerts,
 							ebiten.Vertex{DstX: vax, DstY: vay, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: da},
 							ebiten.Vertex{DstX: vbx, DstY: vby, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: da},
-							ebiten.Vertex{DstX: dmBx, DstY: dmBy, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: midDa},
-							ebiten.Vertex{DstX: dmAx, DstY: dmAy, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: midDa},
+							ebiten.Vertex{DstX: db1Bx, DstY: db1By, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: b1Da},
+							ebiten.Vertex{DstX: db1Ax, DstY: db1Ay, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: b1Da},
+							ebiten.Vertex{DstX: db2Bx, DstY: db2By, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: b2Da},
+							ebiten.Vertex{DstX: db2Ax, DstY: db2Ay, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: b2Da},
 							ebiten.Vertex{DstX: deBx, DstY: deBy, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: 0},
 							ebiten.Vertex{DstX: deAx, DstY: deAy, ColorR: 0, ColorG: 0, ColorB: 0, ColorA: 0},
 						)
@@ -3306,6 +3435,8 @@ func (s *LightingSystem) appendPolygonShadows(
 							dbase, dbase+2, dbase+3,
 							dbase+3, dbase+2, dbase+4,
 							dbase+3, dbase+4, dbase+5,
+							dbase+5, dbase+4, dbase+6,
+							dbase+5, dbase+6, dbase+7,
 						)
 					} else {
 						deAx, deAy := lm.worldToLightmap(lightPos.X+rAx*dayLen, lightPos.Y+rAy*dayLen)
@@ -4004,8 +4135,9 @@ func (s *LightingSystem) resolveTextureManager(w *teishoku.World) *TextureManage
 // for a directional spotlight with an IgnoreEntity so its own silhouette is carved out of
 // objectLightmapBuf without darkening the ground ahead of it:
 //   - N / NW / NE (spotDir.Y < -0.15): carveAlpha = 1.0 (100% opaque back/head/pack in front of the ground beam)
-//   - S / SE / SW / E / W (spotDir.Y >= -0.15): carveAlpha = 0.88 (eliminates horizontal self-lighting seam
-//     across the caster's lower body while leaving a soft 12% bounce)
+//   - E / W / shallow (-0.15 <= spotDir.Y <= 0.25): carveAlpha = 0.88 (preserves zero horizontal self-lighting seam)
+//   - S / SE / SW (spotDir.Y > 0.25): smoothstep from 0.88 down to 0.35 at straight South so the caster's front
+//     lower body receives warm bounce light from its own flashlight instead of a dark cutout
 func (s *LightingSystem) resolveCarvableIgnoreSprite(
 	w *teishoku.World,
 	l *Light2DComponent,
@@ -4032,6 +4164,10 @@ func (s *LightingSystem) resolveCarvableIgnoreSprite(
 	carveAlpha := float32(0.88)
 	if spotDir.Y < -0.15 {
 		carveAlpha = 1.0
+	} else if spotDir.Y > 0.25 {
+		t := Clamp((spotDir.Y-0.25)/0.55, 0.0, 1.0)
+		s := t * t * (3.0 - 2.0*t)
+		carveAlpha = float32(Lerp(0.88, 0.35, s))
 	}
 	return t, sp, img, carveAlpha, true
 }

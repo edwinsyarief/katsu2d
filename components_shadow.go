@@ -18,12 +18,16 @@ const (
 	// ShadowTypeContact renders a soft anti-aliased elliptical contact blob under the caster
 	// using a shared radial gradient texture.
 	ShadowTypeContact
+	// ShadowTypeContactCapsule renders an analytical rotatable rounded-pill (capsule)
+	// ambient-occlusion contact shadow using the shared radial contact texture
+	// (RadiusX = spine half-length >= 0, RadiusY = capsule radius > 0, Rotation = radians).
+	ShadowTypeContactCapsule
 )
 
 // ShadowComponent configures a cast shadow, drop shadow, contact blob, or reflection for an entity.
 // It is a pure POD struct containing zero pointers and zero GPU image references.
 //
-// Offset shifts the shadow anchor in world pixels consistently across Projected, Drop, and Contact shadows
+// Offset shifts the shadow anchor in world pixels consistently across Projected, Drop, Contact, and ContactCapsule shadows
 // (in addition to any global ShadowRenderSystem offset and ShadowLightComponent.Offset when UseGlobalLight is true).
 type ShadowComponent struct {
 	Type    ShadowType
@@ -33,7 +37,8 @@ type ShadowComponent struct {
 	Scale   Vector
 	RadiusX float64
 	RadiusY float64
-	// Rotation rotates ShadowTypeContact elliptical blobs around their anchor in radians (0 = axis-aligned).
+	// Rotation rotates ShadowTypeContact and ShadowTypeContactCapsule footprints
+	// around their anchor in radians (0 = axis-aligned).
 	Rotation   float64
 	Elevation  float64
 	Color      color.RGBA
@@ -46,9 +51,13 @@ type ShadowComponent struct {
 	SplitEndFrac    float64
 	FadeOut         bool
 	FadeAlpha       float64
-	PreserveColor   bool
-	UseGlobalLight  bool
-	Enabled         bool
+	// FadeExponent > 1.0 splits projected fade-out shadows into 2 vertical bands at 45% height
+	// for concave falloff (midAlpha = tip + (base - tip) * (1 - 0.45)^FadeExponent).
+	// Values <= 1.0 preserve the default linear 4-vert / 8-vert quad path.
+	FadeExponent   float64
+	PreserveColor  bool
+	UseGlobalLight bool
+	Enabled        bool
 }
 
 // ShadowComponentOption configures a ShadowComponent during construction.
@@ -90,10 +99,23 @@ func WithShadowSplitBottomTrim(rightTrimPx, startFrac, endFrac float64) ShadowCo
 	}
 }
 
-// WithShadowRotation sets the rotation angle in radians for ShadowTypeContact ovals.
+// WithShadowRotation sets the rotation angle in radians for ShadowTypeContact and
+// ShadowTypeContactCapsule shadows.
 func WithShadowRotation(radians float64) ShadowComponentOption {
 	return func(s *ShadowComponent) {
 		s.Rotation = radians
+	}
+}
+
+// WithShadowFadeExponent configures a concave vertical fade-out exponent (> 1.0)
+// for projected shadows with FadeOut enabled. Values <= 1.0 reset to 0 (linear fade).
+func WithShadowFadeExponent(exp float64) ShadowComponentOption {
+	return func(s *ShadowComponent) {
+		if exp > 1.0 {
+			s.FadeExponent = exp
+		} else {
+			s.FadeExponent = 0
+		}
 	}
 }
 
@@ -157,6 +179,34 @@ func NewContactShadow(radiusX, radiusY float64, opts ...ShadowComponentOption) S
 	return s
 }
 
+// NewContactCapsuleShadow creates a rotatable rounded-pill contact AO shadow with black tint
+// and opacity 0.45. halfLength is the spine half-length (>= 0), radius is the capsule radius (> 0),
+// and rotation is in radians.
+func NewContactCapsuleShadow(halfLength, radius, rotation float64, opts ...ShadowComponentOption) ShadowComponent {
+	if halfLength < 0 {
+		halfLength = 0
+	}
+	if radius < 0 {
+		radius = 0
+	}
+	s := ShadowComponent{
+		Type:     ShadowTypeContactCapsule,
+		Scale:    Vector{X: 1, Y: 1},
+		RadiusX:  halfLength,
+		RadiusY:  radius,
+		Rotation: rotation,
+		Color:    color.RGBA{R: 0, G: 0, B: 0, A: 255},
+		Opacity:  0.45,
+		Enabled:  true,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&s)
+		}
+	}
+	return s
+}
+
 // NewReflectionShadow creates a color-preserving vertical reflection anchored at the caster base.
 func NewReflectionShadow(length float64, opts ...ShadowComponentOption) ShadowComponent {
 	s := ShadowComponent{
@@ -182,12 +232,13 @@ func NewReflectionShadow(length float64, opts ...ShadowComponentOption) ShadowCo
 // ShadowLightComponent defines an optional global directional light source
 // inherited by ShadowComponents with UseGlobalLight enabled.
 type ShadowLightComponent struct {
-	Angle   float64
-	Length  float64
-	Offset  Vector
-	Color   color.RGBA
-	Opacity float64
-	Enabled bool
+	Angle    float64
+	Length   float64
+	Offset   Vector
+	Color    color.RGBA
+	Opacity  float64
+	Softness float64 // Global weather/overcast penumbra softness [0..1] (default 0).
+	Enabled  bool
 }
 
 // ShadowLightOption configures a ShadowLightComponent during construction.
@@ -198,6 +249,14 @@ type ShadowLightOption func(*ShadowLightComponent)
 func WithShadowLightOffset(offset Vector) ShadowLightOption {
 	return func(l *ShadowLightComponent) {
 		l.Offset = offset
+	}
+}
+
+// WithShadowLightSoftness sets the global weather/overcast penumbra softness [0..1]
+// used to scale ShadowRenderSystem Gaussian blur.
+func WithShadowLightSoftness(softness float64) ShadowLightOption {
+	return func(l *ShadowLightComponent) {
+		l.Softness = Clamp(softness, 0.0, 1.0)
 	}
 }
 

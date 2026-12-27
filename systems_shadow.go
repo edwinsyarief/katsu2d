@@ -127,6 +127,12 @@ func getShadowBlurShader() *ebiten.Shader {
 	return shadowBlurShader
 }
 
+// ContactShadowTexture returns the shared 64x64 soft radial contact-shadow texture
+// with premultiplied-white (a, a, a, a) quadratic falloff.
+func ContactShadowTexture() *ebiten.Image {
+	return contactShadowTexture()
+}
+
 // contactShadowTexture lazily generates and returns a shared 64x64 soft radial
 // contact-shadow texture with premultiplied white (a, a, a, a) quadratic falloff.
 func contactShadowTexture() *ebiten.Image {
@@ -275,8 +281,13 @@ type ShadowRenderSystem struct {
 
 	quadVerts          [4]ebiten.Vertex
 	quadIndices        [6]uint16
+	fadeVerts          [6]ebiten.Vertex
+	fadeInds           [12]uint16
 	splitVerts         [8]ebiten.Vertex
 	splitIndices       [18]uint16
+	splitFadeVerts     [12]ebiten.Vertex
+	splitFadeInds      [36]uint16
+	capsuleVerts       [8]ebiten.Vertex
 	screenVerts        [4]ebiten.Vertex
 	contactMaskVerts   []ebiten.Vertex
 	contactMaskInds    []uint16
@@ -301,6 +312,7 @@ type ShadowRenderSystem struct {
 
 	lightingSys       *LightingSystem
 	maskDrawers       []ShadowMaskDrawer
+	contactAODrawers  []ShadowMaskDrawer
 	radialMaskDrawers []RadialShadowMaskDrawer
 	radialLightsBuf   []RadialShadowLight
 	radialCastersBuf  []radialProjectedCaster
@@ -330,6 +342,23 @@ func (s *ShadowRenderSystem) ClearMaskDrawers() {
 	if s != nil {
 		clear(s.maskDrawers)
 		s.maskDrawers = s.maskDrawers[:0]
+	}
+}
+
+// AddContactAODrawer registers a custom ground ambient-occlusion drawer invoked during
+// ShadowRenderSystem's Contact AO stage with contactMinOpacity respected so procedural
+// systems stay visibly grounded even at night or under overcast lighting.
+func (s *ShadowRenderSystem) AddContactAODrawer(fn ShadowMaskDrawer) {
+	if s != nil && fn != nil {
+		s.contactAODrawers = append(s.contactAODrawers, fn)
+	}
+}
+
+// ClearContactAODrawers removes all registered ground Contact AO drawers.
+func (s *ShadowRenderSystem) ClearContactAODrawers() {
+	if s != nil {
+		clear(s.contactAODrawers)
+		s.contactAODrawers = s.contactAODrawers[:0]
 	}
 }
 
@@ -366,7 +395,12 @@ func NewShadowRenderSystem(opts ...ShadowOption) *ShadowRenderSystem {
 		globalColor:        color.RGBA{R: 255, G: 255, B: 255, A: 255},
 		frustumMargin:      defaultShadowCullMargin,
 		quadIndices:        [6]uint16{0, 1, 2, 0, 2, 3},
+		fadeInds:           [12]uint16{0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4},
 		splitIndices:       [18]uint16{0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6},
+		splitFadeInds: [36]uint16{
+			0, 1, 5, 0, 5, 4, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6,
+			4, 5, 9, 4, 9, 8, 5, 6, 10, 5, 10, 9, 6, 7, 11, 6, 11, 10,
+		},
 		contactMaskVerts:   make([]ebiten.Vertex, 0, 512),
 		contactMaskInds:    make([]uint16, 0, 768),
 		contactDirectVerts: make([]ebiten.Vertex, 0, 512),
@@ -604,6 +638,33 @@ func appendContactQuad(verts []ebiten.Vertex, inds []uint16, quad *[4]ebiten.Ver
 	return verts, inds
 }
 
+func appendIndexedVerts(dstVerts []ebiten.Vertex, dstInds []uint16, srcVerts []ebiten.Vertex, srcInds []uint16) ([]ebiten.Vertex, []uint16) {
+	base := uint16(len(dstVerts))
+	dstVerts = append(dstVerts, srcVerts...)
+	for i := range srcInds {
+		dstInds = append(dstInds, base+srcInds[i])
+	}
+	return dstVerts, dstInds
+}
+
+func applyGeoMToVerts(verts []ebiten.Vertex, camGeoM *ebiten.GeoM) {
+	if camGeoM == nil || len(verts) == 0 {
+		return
+	}
+	a := camGeoM.Element(0, 0)
+	b := camGeoM.Element(0, 1)
+	tx := camGeoM.Element(0, 2)
+	c := camGeoM.Element(1, 0)
+	d := camGeoM.Element(1, 1)
+	ty := camGeoM.Element(1, 2)
+	for i := range verts {
+		x := float64(verts[i].DstX)
+		y := float64(verts[i].DstY)
+		verts[i].DstX = float32(a*x + b*y + tx)
+		verts[i].DstY = float32(c*x + d*y + ty)
+	}
+}
+
 func (s *ShadowRenderSystem) collectRadialShadowLights(w *teishoku.World, cam *ActiveCamera) float64 {
 	s.radialLightsBuf = s.radialLightsBuf[:0]
 	if s.lightingSys == nil || !s.lightingSys.IsEnabled() {
@@ -792,12 +853,17 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 		}
 	}
 
-	useBlur := (useComposited || hasRadialLights) && s.blurRadius > 0
+	effectiveBlur := s.blurRadius
+	if hasLight && light.Softness > 0 && s.blurRadius > 0 {
+		effectiveBlur = s.blurRadius * (1.0 + Clamp(light.Softness, 0.0, 1.0)*1.45)
+	}
+	useBlur := (useComposited || hasRadialLights) && effectiveBlur > 0
 	if useBlur && !s.lodDisabled && cam != nil && cam.HasCamera && cam.Zoom > 0 && cam.Zoom < 0.58 {
 		useBlur = false
 	}
+	contactAOInMainMask := useComposited && len(s.contactAODrawers) > 0 && s.globalOpacity >= s.contactMinOpacity && sunMaskScale > 0.001
 	maskBegun := false
-	needDeferredSunRescale := useComposited && len(s.maskDrawers) > 0 && sunMaskScale > 0.001 && sunMaskScale < 0.999
+	needDeferredSunRescale := useComposited && (len(s.maskDrawers) > 0 || contactAOInMainMask) && sunMaskScale > 0.001 && sunMaskScale < 0.999
 
 	s.contactMaskVerts = s.contactMaskVerts[:0]
 	s.contactMaskInds = s.contactMaskInds[:0]
@@ -869,16 +935,32 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 			}
 
 			if useCull {
-				if !s.lodDisabled && sh.Type == ShadowTypeContact && cam.Zoom > 0 && cam.Zoom < 0.60 {
+				isContactLike := sh.Type == ShadowTypeContact || sh.Type == ShadowTypeContactCapsule
+				if !s.lodDisabled && isContactLike && cam.Zoom > 0 && cam.Zoom < 0.60 {
 					maxR := math.Max(sh.RadiusX, sh.RadiusY)
+					if sh.Type == ShadowTypeContactCapsule {
+						maxR = math.Max(math.Max(0, sh.RadiusX)+math.Max(0, sh.RadiusY), math.Max(0, sh.RadiusY))
+					}
 					if maxR > 0 && maxR*2.0*cam.Zoom < 4.0 {
 						continue
 					}
 				}
 				scaleMax := math.Max(1.0, math.Max(math.Abs(t.Scale.X), math.Abs(t.Scale.Y)))
 				ext := math.Max(110.0, math.Max(math.Abs(length), math.Abs(angle))*140.0) * scaleMax
-				if sh.Type == ShadowTypeContact {
+				switch sh.Type {
+				case ShadowTypeContact:
 					rMax := math.Max(sh.RadiusX, sh.RadiusY) * math.Max(1.0, math.Max(math.Abs(sh.Scale.X), math.Abs(sh.Scale.Y)))
+					ext = math.Max(ext, rMax*1.42)
+				case ShadowTypeContactCapsule:
+					sx := math.Abs(sh.Scale.X)
+					if sx == 0 {
+						sx = 1
+					}
+					sy := math.Abs(sh.Scale.Y)
+					if sy == 0 {
+						sy = 1
+					}
+					rMax := math.Max(0, sh.RadiusX)*sx + math.Max(0, sh.RadiusY)*sy
 					ext = math.Max(ext, rMax*1.42)
 				}
 				coarseMargin := s.frustumMargin + ext +
@@ -890,11 +972,12 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 			}
 
 			toMask := useComposited && !sh.PreserveColor
+			isContactAO := sh.Type == ShadowTypeContact || sh.Type == ShadowTypeContactCapsule
 			// Keep grounded ambient-occlusion contact shadows visibly dark even when nighttime sun
 			// shadow opacity drops low (e.g. rocks & pebbles illuminated by a flashlight beam),
 			// without inflating softer contact shadows above their authored opacity.
 			drawOpacity := opacity
-			if sh.Type == ShadowTypeContact {
+			if isContactAO {
 				drawOpacity, toMask = resolveContactShadowMode(
 					opacity, s.globalOpacity, s.contactMinOpacity, sunMaskScale,
 					toMask, needDeferredSunRescale,
@@ -906,10 +989,10 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 
 			drawCol := col
 			if toMask {
-				if sh.Type != ShadowTypeContact {
+				if !isContactAO {
 					drawOpacity = 1.0
 					if !needDeferredSunRescale {
-						drawOpacity = sunMaskScale
+						drawOpacity *= sunMaskScale
 					}
 				}
 				if s.hasGlobalColor {
@@ -918,6 +1001,8 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 			}
 
 			useSplit := false
+			useFade := false
+			useCapsuleAO := false
 			switch sh.Type {
 			case ShadowTypeContact:
 				tex = contactShadowTexture()
@@ -928,6 +1013,33 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 					drawCol, drawOpacity,
 				) {
 					continue
+				}
+			case ShadowTypeContactCapsule:
+				tex = contactShadowTexture()
+				shScaleX, shScaleY := resolveShadowScale(sh)
+				halfLen := math.Max(0, sh.RadiusX) * shScaleX
+				radius := sh.RadiusY * shScaleY
+				if radius <= 0 {
+					continue
+				}
+				elevScale, elevAlpha := resolveContactElevation(sh.Elevation)
+				halfLen *= elevScale
+				radius *= elevScale
+				effOpacity := Clamp(drawOpacity, 0.0, 1.0) * elevAlpha
+				cx, cy := resolveContactShadowAnchor(t, sp, sh, extraOffset)
+				if halfLen <= 0.01 {
+					if !buildContactDiscVertices(&s.quadVerts, cx, cy, radius, 0, 0, contactShadowSize, contactShadowSize, drawCol, effOpacity) {
+						continue
+					}
+				} else {
+					if !buildContactCapsuleVerticesOffset(
+						&s.capsuleVerts, cx, cy, halfLen, radius, sh.Rotation,
+						0, 0, contactShadowSize, contactShadowSize,
+						drawCol, effOpacity,
+					) {
+						continue
+					}
+					useCapsuleAO = true
 				}
 			case ShadowTypeProjected:
 				if sp == nil || sp.Width <= 0 || sp.Height <= 0 {
@@ -941,13 +1053,20 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 					srcMinX, srcMinY, srcMaxX, srcMaxY = resolveSpriteSourceBounds(sp, tex)
 				}
 				useSplit = hasSplitBottomTrim(sh, float64(sp.Height))
+				useFade = sh.FadeOut && sh.FadeExponent > 1.0
 				if useSplit {
 					buildSplitProjectedShadowVerticesOffset(
 						&s.splitVerts, t, sp, sh, extraOffset, angle, length,
 						srcMinX, srcMinY, srcMaxX, srcMaxY,
 						drawCol, drawOpacity, toMask, false,
 					)
-					if toMask && drawOpacity < 0.999 {
+					if useFade {
+						mr, mg, mb, ma := projectedFadeMidRGBA(drawCol, drawOpacity, sh.FadeAlpha, sh.FadeExponent, toMask, sh.PreserveColor)
+						expandSplitProjectedFadeBands(&s.splitFadeVerts, &s.splitVerts, mr, mg, mb, ma)
+						if toMask && drawOpacity < 0.999 {
+							scaleSliceVertexColor(s.splitFadeVerts[:], float32(drawOpacity))
+						}
+					} else if toMask && drawOpacity < 0.999 {
 						scaleSliceVertexColor(s.splitVerts[:], float32(drawOpacity))
 					}
 				} else {
@@ -956,7 +1075,13 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 						srcMinX, srcMinY, srcMaxX, srcMaxY,
 						drawCol, drawOpacity, toMask,
 					)
-					if toMask && drawOpacity < 0.999 {
+					if useFade {
+						mr, mg, mb, ma := projectedFadeMidRGBA(drawCol, drawOpacity, sh.FadeAlpha, sh.FadeExponent, toMask, sh.PreserveColor)
+						expandProjectedQuadFadeBands(&s.fadeVerts, &s.quadVerts, mr, mg, mb, ma)
+						if toMask && drawOpacity < 0.999 {
+							scaleSliceVertexColor(s.fadeVerts[:], float32(drawOpacity))
+						}
+					} else if toMask && drawOpacity < 0.999 {
 						scaleQuadVertexColor(&s.quadVerts, float32(drawOpacity))
 					}
 				}
@@ -981,7 +1106,18 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 			verts := s.quadVerts[:]
 			inds := s.quadIndices[:]
 			if useSplit {
-				verts = s.splitVerts[:]
+				if useFade {
+					verts = s.splitFadeVerts[:]
+					inds = s.splitFadeInds[:]
+				} else {
+					verts = s.splitVerts[:]
+					inds = s.splitIndices[:]
+				}
+			} else if useFade {
+				verts = s.fadeVerts[:]
+				inds = s.fadeInds[:]
+			} else if useCapsuleAO {
+				verts = s.capsuleVerts[:]
 				inds = s.splitIndices[:]
 			}
 
@@ -992,9 +1128,9 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				}
 			}
 
-			if sh.Type == ShadowTypeContact {
+			if isContactAO {
 				if toMask {
-					if len(s.contactMaskVerts)+4 > maxContactBatchVerts {
+					if len(s.contactMaskVerts)+len(verts) > maxContactBatchVerts {
 						if !maskBegun {
 							maskBegun = s.beginMask(rdr, screenW, screenH, useBlur)
 						}
@@ -1004,14 +1140,14 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 						s.contactMaskVerts = s.contactMaskVerts[:0]
 						s.contactMaskInds = s.contactMaskInds[:0]
 					}
-					s.contactMaskVerts, s.contactMaskInds = appendContactQuad(s.contactMaskVerts, s.contactMaskInds, &s.quadVerts)
+					s.contactMaskVerts, s.contactMaskInds = appendIndexedVerts(s.contactMaskVerts, s.contactMaskInds, verts, inds)
 				} else {
-					if len(s.contactDirectVerts)+4 > maxContactBatchVerts {
+					if len(s.contactDirectVerts)+len(verts) > maxContactBatchVerts {
 						rdr.AddCustomMeshes(s.contactDirectVerts, s.contactDirectInds, tex)
 						s.contactDirectVerts = s.contactDirectVerts[:0]
 						s.contactDirectInds = s.contactDirectInds[:0]
 					}
-					s.contactDirectVerts, s.contactDirectInds = appendContactQuad(s.contactDirectVerts, s.contactDirectInds, &s.quadVerts)
+					s.contactDirectVerts, s.contactDirectInds = appendIndexedVerts(s.contactDirectVerts, s.contactDirectInds, verts, inds)
 				}
 				continue
 			}
@@ -1052,6 +1188,18 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 		}
 		if maskBegun {
 			for _, drawer := range s.maskDrawers {
+				if drawer != nil {
+					drawer(w, s.shadowBatch, tm, cam, light, hasLight)
+				}
+			}
+		}
+	}
+	if contactAOInMainMask {
+		if !maskBegun {
+			maskBegun = s.beginMask(rdr, screenW, screenH, useBlur)
+		}
+		if maskBegun {
+			for _, drawer := range s.contactAODrawers {
 				if drawer != nil {
 					drawer(w, s.shadowBatch, tm, cam, light, hasLight)
 				}
@@ -1108,6 +1256,7 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 				if maskAlpha <= 0.002 {
 					continue
 				}
+				useFade := c.sh.FadeOut && c.sh.FadeExponent > 1.0
 				verts := s.quadVerts[:]
 				inds := s.quadIndices[:]
 				if useSplit {
@@ -1116,14 +1265,27 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 						angle, length, c.srcMinX, c.srcMinY, c.srcMaxX, c.srcMaxY,
 						c.col, maskAlpha, false, true,
 					)
-					verts = s.splitVerts[:]
-					inds = s.splitIndices[:]
+					if useFade {
+						mr, mg, mb, ma := projectedFadeMidRGBA(c.col, maskAlpha, c.sh.FadeAlpha, c.sh.FadeExponent, false, false)
+						expandSplitProjectedFadeBands(&s.splitFadeVerts, &s.splitVerts, mr, mg, mb, ma)
+						verts = s.splitFadeVerts[:]
+						inds = s.splitFadeInds[:]
+					} else {
+						verts = s.splitVerts[:]
+						inds = s.splitIndices[:]
+					}
 				} else {
 					buildRadialProjectedShadowVerticesOffset(
 						&s.quadVerts, &c.t, &c.sp, &c.sh, s.globalOffset,
 						angle, length, c.srcMinX, c.srcMinY, c.srcMaxX, c.srcMaxY,
 						c.col, maskAlpha,
 					)
+					if useFade {
+						mr, mg, mb, ma := projectedFadeMidRGBA(c.col, maskAlpha, c.sh.FadeAlpha, c.sh.FadeExponent, false, false)
+						expandProjectedQuadFadeBands(&s.fadeVerts, &s.quadVerts, mr, mg, mb, ma)
+						verts = s.fadeVerts[:]
+						inds = s.fadeInds[:]
+					}
 				}
 				if useCull {
 					bounds := sliceVertexBounds(verts, s.frustumMargin)
@@ -1178,11 +1340,29 @@ func (s *ShadowRenderSystem) Draw(w *teishoku.World, rdr *BatchRenderer) {
 	if maskBegun {
 		s.shadowBatch.Flush()
 		rdr.Flush()
-		s.compositeMask(screen, screenW, screenH, useBlur, effGlobalOpacity)
+		s.compositeMask(screen, screenW, screenH, useBlur, effGlobalOpacity, effectiveBlur)
+	}
+
+	if len(s.contactAODrawers) > 0 && !contactAOInMainMask {
+		aoOpacity := math.Max(s.globalOpacity, s.contactMinOpacity)
+		if aoOpacity > 0.001 {
+			if !maskBegun {
+				rdr.Flush()
+			}
+			if s.beginMask(rdr, screenW, screenH, useBlur) {
+				for _, drawer := range s.contactAODrawers {
+					if drawer != nil {
+						drawer(w, s.shadowBatch, tm, cam, light, hasLight)
+					}
+				}
+				s.shadowBatch.Flush()
+				s.compositeMask(screen, screenW, screenH, useBlur, aoOpacity, effectiveBlur)
+			}
+		}
 	}
 }
 
-func (s *ShadowRenderSystem) compositeMask(screen *ebiten.Image, screenW, screenH int, useBlur bool, opacity float64) {
+func (s *ShadowRenderSystem) compositeMask(screen *ebiten.Image, screenW, screenH int, useBlur bool, opacity, blurRadius float64) {
 	a := float32(Clamp(opacity, 0.0, 1.0))
 	var tr, tg, tb, ta float32
 	if s.hasGlobalColor {
@@ -1218,7 +1398,7 @@ func (s *ShadowRenderSystem) compositeMask(screen *ebiten.Image, screenW, screen
 			s.screenVerts[2] = ebiten.Vertex{DstX: bw, DstY: bh, SrcX: bw, SrcY: bh, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1}
 			s.screenVerts[3] = ebiten.Vertex{DstX: 0, DstY: bh, SrcX: 0, SrcY: bh, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1}
 
-			radius32 := float32(s.blurRadius * scale)
+			radius32 := float32(blurRadius * scale)
 			if radius32 != s.cachedRadius || s.cachedRadiusAny == nil {
 				s.cachedRadius = radius32
 				s.cachedRadiusAny = radius32
@@ -1259,7 +1439,7 @@ func (s *ShadowRenderSystem) compositeMask(screen *ebiten.Image, screenW, screen
 		s.screenVerts[2] = ebiten.Vertex{DstX: fw, DstY: fh, SrcX: fw, SrcY: fh, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1}
 		s.screenVerts[3] = ebiten.Vertex{DstX: 0, DstY: fh, SrcX: 0, SrcY: fh, ColorR: 1, ColorG: 1, ColorB: 1, ColorA: 1}
 
-		radius32 := float32(s.blurRadius)
+		radius32 := float32(blurRadius)
 		if radius32 != s.cachedRadius || s.cachedRadiusAny == nil {
 			s.cachedRadius = radius32
 			s.cachedRadiusAny = radius32
@@ -1301,6 +1481,52 @@ func (s *ShadowRenderSystem) compositeMask(screen *ebiten.Image, screenW, screen
 	s.compositeOpts.ColorScale.Scale(tr, tg, tb, ta)
 	s.compositeOpts.Filter = ebiten.FilterNearest
 	screen.DrawImage(s.shadowTarget, &s.compositeOpts)
+}
+
+const projectedShadowFadeMidFrac = 0.45
+
+func projectedFadeMidRGBA(col color.RGBA, opacity, fadeAlpha, fadeExp float64, isMask, preserveColor bool) (float32, float32, float32, float32) {
+	baseAlpha := Clamp(opacity, 0.0, 1.0)
+	if isMask {
+		baseAlpha = 1.0
+	}
+	tipAlpha := baseAlpha * Clamp(fadeAlpha, 0.0, 1.0)
+	midAlpha := tipAlpha + (baseAlpha-tipAlpha)*math.Pow(1.0-projectedShadowFadeMidFrac, fadeExp)
+	return premultipliedShadowRGBA(col, midAlpha, preserveColor && !isMask)
+}
+
+func expandProjectedQuadFadeBands(dst *[6]ebiten.Vertex, quad *[4]ebiten.Vertex, mr, mg, mb, ma float32) {
+	const f = float32(projectedShadowFadeMidFrac)
+	bl, br, tr, tl := quad[0], quad[1], quad[2], quad[3]
+	dst[0] = bl
+	dst[1] = br
+	dst[2] = ebiten.Vertex{
+		DstX: bl.DstX + (tl.DstX-bl.DstX)*f, DstY: bl.DstY + (tl.DstY-bl.DstY)*f,
+		SrcX: bl.SrcX + (tl.SrcX-bl.SrcX)*f, SrcY: bl.SrcY + (tl.SrcY-bl.SrcY)*f,
+		ColorR: mr, ColorG: mg, ColorB: mb, ColorA: ma,
+	}
+	dst[3] = ebiten.Vertex{
+		DstX: br.DstX + (tr.DstX-br.DstX)*f, DstY: br.DstY + (tr.DstY-br.DstY)*f,
+		SrcX: br.SrcX + (tr.SrcX-br.SrcX)*f, SrcY: br.SrcY + (tr.SrcY-br.SrcY)*f,
+		ColorR: mr, ColorG: mg, ColorB: mb, ColorA: ma,
+	}
+	dst[4] = tl
+	dst[5] = tr
+}
+
+func expandSplitProjectedFadeBands(dst *[12]ebiten.Vertex, split *[8]ebiten.Vertex, mr, mg, mb, ma float32) {
+	const f = float32(projectedShadowFadeMidFrac)
+	for c := range 4 {
+		b := split[c]
+		t := split[4+c]
+		dst[c] = b
+		dst[4+c] = ebiten.Vertex{
+			DstX: b.DstX + (t.DstX-b.DstX)*f, DstY: b.DstY + (t.DstY-b.DstY)*f,
+			SrcX: b.SrcX + (t.SrcX-b.SrcX)*f, SrcY: b.SrcY + (t.SrcY-b.SrcY)*f,
+			ColorR: mr, ColorG: mg, ColorB: mb, ColorA: ma,
+		}
+		dst[8+c] = t
+	}
 }
 
 func premultipliedShadowRGBA(col color.RGBA, alpha float64, preserveColor bool) (float32, float32, float32, float32) {
@@ -1774,6 +2000,247 @@ func resolveContactShadowMode(
 	return maskAlpha, true
 }
 
+func resolveShadowScale(sh *ShadowComponent) (scaleX, scaleY float64) {
+	scaleX = sh.Scale.X
+	if scaleX == 0 {
+		scaleX = 1
+	}
+	scaleY = sh.Scale.Y
+	if scaleY == 0 {
+		scaleY = 1
+	}
+	return scaleX, scaleY
+}
+
+func resolveContactElevation(elev float64) (scale, alpha float64) {
+	if elev < 0 {
+		elev = 0
+	}
+	return 1.0 / (1.0 + elev*0.015), 1.0 / (1.0 + elev*0.02)
+}
+
+func resolveContactShadowAnchor(t *TransformComponent, sp *SpriteComponent, sh *ShadowComponent, extraOffset Vector) (cx, cy float64) {
+	var lx, ly float64
+	if sp != nil {
+		lx = (float64(sp.Width)*0.5 - t.Offset.X) * t.Scale.X
+		ly = (float64(sp.Height) - t.Offset.Y) * t.Scale.Y
+	} else {
+		lx = -t.Offset.X * t.Scale.X
+		ly = -t.Offset.Y * t.Scale.Y
+	}
+	if t.Rotation != 0 {
+		sin, cos := math.Sincos(t.Rotation)
+		lx, ly = lx*cos-ly*sin, lx*sin+ly*cos
+	}
+	return lx + (t.Position.X - t.Origin.X) + sh.Offset.X + extraOffset.X,
+		ly + (t.Position.Y - t.Origin.Y) + sh.Offset.Y + extraOffset.Y
+}
+
+func buildContactDiscVertices(
+	dst *[4]ebiten.Vertex,
+	cx, cy, radius float64,
+	srcMinX, srcMinY, srcMaxX, srcMaxY float32,
+	col color.RGBA,
+	opacity float64,
+) bool {
+	if radius <= 0 || opacity <= 0.001 {
+		return false
+	}
+	cr, cg, cb, ca := premultipliedShadowRGBA(col, opacity, false)
+	x0 := float32(cx - radius)
+	y0 := float32(cy - radius)
+	x1 := float32(cx + radius)
+	y1 := float32(cy + radius)
+	dst[0] = ebiten.Vertex{DstX: x0, DstY: y0, SrcX: srcMinX, SrcY: srcMinY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
+	dst[1] = ebiten.Vertex{DstX: x1, DstY: y0, SrcX: srcMaxX, SrcY: srcMinY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
+	dst[2] = ebiten.Vertex{DstX: x1, DstY: y1, SrcX: srcMaxX, SrcY: srcMaxY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
+	dst[3] = ebiten.Vertex{DstX: x0, DstY: y1, SrcX: srcMinX, SrcY: srcMaxY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca}
+	return true
+}
+
+// buildContactCapsuleVerticesOffset populates dst with 8 vertices forming a 3-segment
+// analytical rounded-pill (capsule) ambient-occlusion shadow rotated around (cx, cy).
+// When used with index pattern {0,1,5, 0,5,4, 1,2,6, 1,6,5, 2,3,7, 2,7,6} and
+// contactShadowTexture(), overlapping caps and spine join seamlessly with zero double-darkening.
+func buildContactCapsuleVerticesOffset(
+	dst *[8]ebiten.Vertex,
+	cx, cy, halfLen, radius, rotation float64,
+	srcMinX, srcMinY, srcMaxX, srcMaxY float32,
+	col color.RGBA,
+	opacity float64,
+) bool {
+	if radius <= 0 || opacity <= 0.001 {
+		return false
+	}
+	if halfLen < 0 {
+		halfLen = 0
+	}
+	srcMidX := (srcMinX + srcMaxX) * 0.5
+	cr, cg, cb, ca := premultipliedShadowRGBA(col, opacity, false)
+
+	xs := [4]float64{-halfLen - radius, -halfLen, halfLen, halfLen + radius}
+	us := [4]float32{srcMinX, srcMidX, srcMidX, srcMaxX}
+
+	sin, cos := 0.0, 1.0
+	if rotation != 0 {
+		sin, cos = math.Sincos(rotation)
+	}
+	rSin, rCos := radius*sin, radius*cos
+	for i := range 4 {
+		x := xs[i]
+		xCos, xSin := x*cos, x*sin
+		dst[i] = ebiten.Vertex{
+			DstX: float32(cx + xCos + rSin), DstY: float32(cy + xSin - rCos),
+			SrcX: us[i], SrcY: srcMinY,
+			ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca,
+		}
+		dst[4+i] = ebiten.Vertex{
+			DstX: float32(cx + xCos - rSin), DstY: float32(cy + xSin + rCos),
+			SrcX: us[i], SrcY: srcMaxY,
+			ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca,
+		}
+	}
+	return true
+}
+
+// AppendContactCapsuleVerts appends an analytical rotatable rounded-pill contact AO
+// mesh sampling ContactShadowTexture() into verts and inds with zero heap allocations
+// when caller slices have sufficient capacity. When halfLen <= 0.01 it emits an exact
+// 4-vertex circular disc.
+func AppendContactCapsuleVerts(
+	verts []ebiten.Vertex,
+	inds []uint16,
+	camGeoM *ebiten.GeoM,
+	cx, cy, halfLen, radius, rotation float64,
+	col color.RGBA,
+	opacity float64,
+) ([]ebiten.Vertex, []uint16) {
+	if halfLen <= 0.01 {
+		if len(verts)+4 > maxVertices {
+			return verts, inds
+		}
+		var quad [4]ebiten.Vertex
+		if !buildContactDiscVertices(&quad, cx, cy, radius, 0, 0, contactShadowSize, contactShadowSize, col, opacity) {
+			return verts, inds
+		}
+		if camGeoM != nil {
+			applyGeoMToVerts(quad[:], camGeoM)
+		}
+		return appendContactQuad(verts, inds, &quad)
+	}
+	if len(verts)+8 > maxVertices {
+		return verts, inds
+	}
+	var capVerts [8]ebiten.Vertex
+	if !buildContactCapsuleVerticesOffset(&capVerts, cx, cy, halfLen, radius, rotation, 0, 0, contactShadowSize, contactShadowSize, col, opacity) {
+		return verts, inds
+	}
+	if camGeoM != nil {
+		applyGeoMToVerts(capVerts[:], camGeoM)
+	}
+	base := uint16(len(verts))
+	verts = append(verts, capVerts[0], capVerts[1], capVerts[2], capVerts[3], capVerts[4], capVerts[5], capVerts[6], capVerts[7])
+	inds = append(inds,
+		base, base+1, base+5, base, base+5, base+4,
+		base+1, base+2, base+6, base+1, base+6, base+5,
+		base+2, base+3, base+7, base+2, base+7, base+6,
+	)
+	return verts, inds
+}
+
+// AppendPolylineShadowVerts appends soft Gaussian-feathered segment quads and rounded
+// joint/endpoint caps sampling ContactShadowTexture() along pts with per-point halfWidths,
+// offset by (offX, offY) and scaled by widthScale. Draw with ShadowMaskBlend() so
+// overlapping joints and curved spines merge cleanly without double-darkening.
+func AppendPolylineShadowVerts(
+	verts []ebiten.Vertex,
+	inds []uint16,
+	camGeoM *ebiten.GeoM,
+	pts []Vector,
+	halfWidths []float64,
+	offX, offY, widthScale float64,
+	col color.RGBA,
+	opacity float64,
+) ([]ebiten.Vertex, []uint16) {
+	if len(pts) == 0 || len(halfWidths) == 0 || widthScale <= 0 || opacity <= 0.001 {
+		return verts, inds
+	}
+	const srcMinX float32 = 0
+	const srcMinY float32 = 0
+	const srcMaxX float32 = contactShadowSize
+	const srcMaxY float32 = contactShadowSize
+	const srcMidX float32 = contactShadowSize * 0.5
+	cr, cg, cb, ca := premultipliedShadowRGBA(col, opacity, false)
+
+	lastHW := len(halfWidths) - 1
+	startV := len(verts)
+
+	for i := 0; i < len(pts)-1; i++ {
+		if len(verts)+4 > maxVertices {
+			break
+		}
+		p0 := pts[i]
+		p1 := pts[i+1]
+		dx := p1.X - p0.X
+		dy := p1.Y - p0.Y
+		segLen := math.Hypot(dx, dy)
+		if segLen <= 1e-4 {
+			continue
+		}
+		r0 := halfWidths[min(i, lastHW)] * widthScale
+		r1 := halfWidths[min(i+1, lastHW)] * widthScale
+		if r0 <= 0 && r1 <= 0 {
+			continue
+		}
+		if r0 < 0 {
+			r0 = 0
+		}
+		if r1 < 0 {
+			r1 = 0
+		}
+		invLen := 1.0 / segLen
+		nx := -dy * invLen
+		ny := dx * invLen
+		x0 := p0.X + offX
+		y0 := p0.Y + offY
+		x1 := p1.X + offX
+		y1 := p1.Y + offY
+		base := uint16(len(verts))
+		verts = append(verts,
+			ebiten.Vertex{DstX: float32(x0 - nx*r0), DstY: float32(y0 - ny*r0), SrcX: srcMidX, SrcY: srcMinY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
+			ebiten.Vertex{DstX: float32(x1 - nx*r1), DstY: float32(y1 - ny*r1), SrcX: srcMidX, SrcY: srcMinY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
+			ebiten.Vertex{DstX: float32(x1 + nx*r1), DstY: float32(y1 + ny*r1), SrcX: srcMidX, SrcY: srcMaxY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
+			ebiten.Vertex{DstX: float32(x0 + nx*r0), DstY: float32(y0 + ny*r0), SrcX: srcMidX, SrcY: srcMaxY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
+		)
+		inds = append(inds, base, base+1, base+2, base, base+2, base+3)
+	}
+
+	for i := range pts {
+		if len(verts)+4 > maxVertices {
+			break
+		}
+		r := halfWidths[min(i, lastHW)] * widthScale
+		if r <= 0 {
+			continue
+		}
+		cx := pts[i].X + offX
+		cy := pts[i].Y + offY
+		base := uint16(len(verts))
+		verts = append(verts,
+			ebiten.Vertex{DstX: float32(cx - r), DstY: float32(cy - r), SrcX: srcMinX, SrcY: srcMinY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
+			ebiten.Vertex{DstX: float32(cx + r), DstY: float32(cy - r), SrcX: srcMaxX, SrcY: srcMinY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
+			ebiten.Vertex{DstX: float32(cx + r), DstY: float32(cy + r), SrcX: srcMaxX, SrcY: srcMaxY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
+			ebiten.Vertex{DstX: float32(cx - r), DstY: float32(cy + r), SrcX: srcMinX, SrcY: srcMaxY, ColorR: cr, ColorG: cg, ColorB: cb, ColorA: ca},
+		)
+		inds = append(inds, base, base+1, base+2, base, base+2, base+3)
+	}
+
+	if camGeoM != nil && len(verts) > startV {
+		applyGeoMToVerts(verts[startV:], camGeoM)
+	}
+	return verts, inds
+}
+
 func buildContactShadowVerticesOffset(
 	dst *[4]ebiten.Vertex,
 	t *TransformComponent,
@@ -1784,14 +2251,7 @@ func buildContactShadowVerticesOffset(
 	col color.RGBA,
 	opacity float64,
 ) bool {
-	shScaleX := sh.Scale.X
-	if shScaleX == 0 {
-		shScaleX = 1
-	}
-	shScaleY := sh.Scale.Y
-	if shScaleY == 0 {
-		shScaleY = 1
-	}
+	shScaleX, shScaleY := resolveShadowScale(sh)
 
 	rx := sh.RadiusX * shScaleX
 	ry := sh.RadiusY * shScaleY
@@ -1805,28 +2265,12 @@ func buildContactShadowVerticesOffset(
 		return false
 	}
 
-	elev := math.Max(0.0, sh.Elevation)
-	elevScale := 1.0 / (1.0 + elev*0.015)
-	elevAlpha := 1.0 / (1.0 + elev*0.02)
+	elevScale, elevAlpha := resolveContactElevation(sh.Elevation)
 	rx *= elevScale
 	ry *= elevScale
 	effOpacity := Clamp(opacity, 0.0, 1.0) * elevAlpha
 
-	var lx, ly float64
-	if sp != nil {
-		lx = (float64(sp.Width)*0.5 - t.Offset.X) * t.Scale.X
-		ly = (float64(sp.Height) - t.Offset.Y) * t.Scale.Y
-	} else {
-		lx = -t.Offset.X * t.Scale.X
-		ly = -t.Offset.Y * t.Scale.Y
-	}
-	if t.Rotation != 0 {
-		sin, cos := math.Sincos(t.Rotation)
-		lx, ly = lx*cos-ly*sin, lx*sin+ly*cos
-	}
-
-	cx := lx + (t.Position.X - t.Origin.X) + sh.Offset.X + extraOffset.X
-	cy := ly + (t.Position.Y - t.Origin.Y) + sh.Offset.Y + extraOffset.Y
+	cx, cy := resolveContactShadowAnchor(t, sp, sh, extraOffset)
 
 	cr, cg, cb, ca := premultipliedShadowRGBA(col, effOpacity, false)
 	if sh.Rotation == 0 {

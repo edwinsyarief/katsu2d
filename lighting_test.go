@@ -150,9 +150,10 @@ func TestLightingOccluderTangentAndPolygonShadows(t *testing.T) {
 	ls.buildLightShadows(V(100, 100), &pointLight, V(1, 0), math.Pi, &lm, true, 1.0)
 
 	// Infinite circle shadow: 5 soft root verts F[0..4] (A=0), 5 curved umbra verts U[5..9] (A=op),
-	// 5 extruded tip verts E[10..14] (A=op), 2 outer penumbra tips P1/P2 [15..16] (A=0) = 17 verts, 60 inds.
-	if len(ls.shadowVerts) != 17 || len(ls.shadowInds) != 60 {
-		t.Fatalf("expected 17 verts & 60 indices for 1 rounded circle occluder, got %d verts / %d inds",
+	// 5 extruded tip verts E[10..14] (A=op), 2 outer penumbra tips P1/P2 [15..16] (A=0),
+	// and 4 mid-penumbra rail verts M0L/MEL/M0R/MER [17..20] = 21 verts, 78 inds.
+	if len(ls.shadowVerts) != 21 || len(ls.shadowInds) != 78 {
+		t.Fatalf("expected 21 verts & 78 indices for 1 rounded circle occluder, got %d verts / %d inds",
 			len(ls.shadowVerts), len(ls.shadowInds))
 	}
 	// Soft outer root arc F[0..4] must fade smoothly from alpha 0 and curve CONVEXLY around the base
@@ -186,13 +187,13 @@ func TestLightingOccluderTangentAndPolygonShadows(t *testing.T) {
 			ls.shadowVerts[15].ColorA, ls.shadowVerts[16].ColorA)
 	}
 	// Rounded daylight shadow should also be emitted with soft root (A=0) -> umbra (A>0) -> tip (A=0).
-	if len(ls.dayShadowVerts) != 24 || len(ls.dayShadowInds) != 96 {
-		t.Fatalf("expected 24 rounded daylight shadow verts & 96 indices, got %d / %d",
+	if len(ls.dayShadowVerts) != 39 || len(ls.dayShadowInds) != 174 {
+		t.Fatalf("expected 39 rounded daylight shadow verts & 174 indices, got %d / %d",
 			len(ls.dayShadowVerts), len(ls.dayShadowInds))
 	}
-	if ls.dayShadowVerts[0].ColorA != 0 || ls.dayShadowVerts[5].ColorA <= 0 || ls.dayShadowVerts[15].ColorA != 0 {
+	if ls.dayShadowVerts[0].ColorA != 0 || ls.dayShadowVerts[5].ColorA <= 0 || ls.dayShadowVerts[20].ColorA != 0 {
 		t.Fatalf("expected daylight shadow to ramp 0 -> >0 -> 0, got root=%v umbra=%v tip=%v",
-			ls.dayShadowVerts[0].ColorA, ls.dayShadowVerts[5].ColorA, ls.dayShadowVerts[15].ColorA)
+			ls.dayShadowVerts[0].ColorA, ls.dayShadowVerts[5].ColorA, ls.dayShadowVerts[20].ColorA)
 	}
 
 	// 2. Spotlight cone culling: aim spotlight to the LEFT (-X), occluder is to the RIGHT (+X) -> 0 shadows!
@@ -283,8 +284,8 @@ func TestLightingIgnoreEntity(t *testing.T) {
 	}
 
 	ls.buildLightShadows(V(100, 100), &flashlight, V(1, 0), math.Pi/6, &lm, true, 1.0)
-	if len(ls.shadowVerts) != 17 || len(ls.dayShadowVerts) != 24 {
-		t.Fatalf("expected only treeEnt to cast shadows (17 shadow / 24 day verts), got %d / %d",
+	if len(ls.shadowVerts) != 21 || len(ls.dayShadowVerts) != 39 {
+		t.Fatalf("expected only treeEnt to cast shadows (21 shadow / 39 day verts), got %d / %d",
 			len(ls.shadowVerts), len(ls.dayShadowVerts))
 	}
 	// Verify all emitted shadow rim verts come from treeEnt (X > 220), NOT playerEnt (X ~ 125).
@@ -308,8 +309,8 @@ func TestLightingIgnoreEntity(t *testing.T) {
 	// 3. Regular campfire light WITHOUT IgnoreEntity still receives shadows from playerEnt!
 	campfire := NewPointLight2D(260, color.RGBA{R: 255, G: 180, B: 90, A: 255})
 	ls.buildLightShadows(V(60, 100), &campfire, V(1, 0), math.Pi, &lm, false, 0.0)
-	if len(ls.shadowVerts) != 17 || len(ls.shadowInds) != 60 {
-		t.Fatalf("expected campfire to receive shadows from playerEnt (17 verts / 60 inds), got %d / %d",
+	if len(ls.shadowVerts) != 21 || len(ls.shadowInds) != 78 {
+		t.Fatalf("expected campfire to receive shadows from playerEnt (21 verts / 78 inds), got %d / %d",
 			len(ls.shadowVerts), len(ls.shadowInds))
 	}
 
@@ -389,8 +390,8 @@ func TestLightingOccluderChainContinuousShadows(t *testing.T) {
 	numSegs := len(snakePts) - 1
 	const segVerts = 6 // 2 soft root + 2 umbra + 2 extruded tip verts per infinite spine segment
 	minSegVerts := numSegs * segVerts
-	if len(ls.shadowVerts) < minSegVerts+34 { // spine quads + at least head & tail rounded caps (17 verts each)
-		t.Fatalf("expected at least %d chain shadow verts (spine + rounded caps), got %d", minSegVerts+34, len(ls.shadowVerts))
+	if len(ls.shadowVerts) < minSegVerts+42 { // spine quads + at least head & tail rounded caps (21 verts each)
+		t.Fatalf("expected at least %d chain shadow verts (spine + rounded caps), got %d", minSegVerts+42, len(ls.shadowVerts))
 	}
 
 	// Verify ZERO-GAP continuity between every consecutive spine segment quad:
@@ -433,13 +434,13 @@ func TestLightingOccluderChainContinuousShadows(t *testing.T) {
 	}
 
 	// Verify daylight directional shadow strip was emitted with soft root (0 -> >0 -> 0).
-	if len(ls.dayShadowVerts) < numSegs*8 || len(ls.dayShadowInds) < numSegs*18 {
+	if len(ls.dayShadowVerts) < numSegs*10 || len(ls.dayShadowInds) < numSegs*24 {
 		t.Fatalf("expected continuous feathered daylight shadow strip (>=%d verts), got %d verts / %d inds",
-			numSegs*8, len(ls.dayShadowVerts), len(ls.dayShadowInds))
+			numSegs*10, len(ls.dayShadowVerts), len(ls.dayShadowInds))
 	}
-	if ls.dayShadowVerts[0].ColorA != 0 || ls.dayShadowVerts[3].ColorA <= 0 || ls.dayShadowVerts[6].ColorA != 0 {
+	if ls.dayShadowVerts[0].ColorA != 0 || ls.dayShadowVerts[3].ColorA <= 0 || ls.dayShadowVerts[8].ColorA != 0 {
 		t.Fatalf("expected daylight chain shadow ramp 0 -> >0 -> 0, got root=%v umbra=%v end=%v",
-			ls.dayShadowVerts[0].ColorA, ls.dayShadowVerts[3].ColorA, ls.dayShadowVerts[6].ColorA)
+			ls.dayShadowVerts[0].ColorA, ls.dayShadowVerts[3].ColorA, ls.dayShadowVerts[8].ColorA)
 	}
 
 	// 2. Verify local-space OccluderChain (ChainWorldSpace=false) applies TransformComponent.Position + Offset.
@@ -1338,7 +1339,11 @@ func TestLightingNorthSpotlightCarvesIgnoreEntitySprite(t *testing.T) {
 
 	// 2. Verify directional carveAlpha & gating for resolveCarvableIgnoreSprite:
 	//    N / NE / NW (spotDir.Y < -0.15) -> (1.0, true);
-	//    S / SE / SW / E / W / shallow-N (spotDir.Y >= -0.15) -> (0.88, true).
+	//    E / W / shallow-N (-0.15 <= spotDir.Y <= 0.25) -> (0.88, true);
+	//    S / SE / SW (spotDir.Y > 0.25) -> smoothstep(0.88 -> 0.35).
+	diagT := Clamp((math.Sin(math.Pi*0.25)-0.25)/0.55, 0.0, 1.0)
+	diagS := diagT * diagT * (3.0 - 2.0*diagT)
+	diagAlpha := float32(Lerp(0.88, 0.35, diagS))
 	dirCases := []struct {
 		name      string
 		rad       float64
@@ -1350,16 +1355,16 @@ func TestLightingNorthSpotlightCarvesIgnoreEntitySprite(t *testing.T) {
 		{name: "NW", rad: -math.Pi * 0.75, wantAlpha: 1.0, wantOK: true},
 		{name: "ShallowE", rad: -0.10, wantAlpha: 0.88, wantOK: true},
 		{name: "E", rad: 0.0, wantAlpha: 0.88, wantOK: true},
-		{name: "SE", rad: math.Pi * 0.25, wantAlpha: 0.88, wantOK: true},
-		{name: "S", rad: math.Pi * 0.5, wantAlpha: 0.88, wantOK: true},
-		{name: "SW", rad: math.Pi * 0.75, wantAlpha: 0.88, wantOK: true},
+		{name: "SE", rad: math.Pi * 0.25, wantAlpha: diagAlpha, wantOK: true},
+		{name: "S", rad: math.Pi * 0.5, wantAlpha: 0.35, wantOK: true},
+		{name: "SW", rad: math.Pi * 0.75, wantAlpha: diagAlpha, wantOK: true},
 		{name: "W", rad: math.Pi, wantAlpha: 0.88, wantOK: true},
 	}
 	for _, tc := range dirCases {
 		sinD, cosD := math.Sincos(tc.rad)
 		_, _, _, gotAlpha, gotOK := ls.resolveCarvableIgnoreSprite(w, &spotComp, V(cosD, sinD))
-		if gotOK != tc.wantOK || gotAlpha != tc.wantAlpha {
-			t.Fatalf("resolveCarvableIgnoreSprite(%s): got (alpha=%.2f, ok=%v), want (alpha=%.2f, ok=%v)",
+		if gotOK != tc.wantOK || math.Abs(float64(gotAlpha-tc.wantAlpha)) > 1e-6 {
+			t.Fatalf("resolveCarvableIgnoreSprite(%s): got (alpha=%.4f, ok=%v), want (alpha=%.4f, ok=%v)",
 				tc.name, gotAlpha, gotOK, tc.wantAlpha, tc.wantOK)
 		}
 	}
@@ -1425,10 +1430,10 @@ func TestLightingNorthSpotlightCarvesIgnoreEntitySprite(t *testing.T) {
 		t.Fatalf("expected ahead object lightmap Y<=52 to remain outside caster carve quad")
 	}
 
-	// Verify South resolve + buildSpriteCarveQuad with negative Scale.X carries alpha=0.88 and exact non-degenerate bounds.
+	// Verify South resolve + buildSpriteCarveQuad with negative Scale.X carries alpha=0.35 and exact non-degenerate bounds.
 	ctS, cspS, cimgS, alphaS, okS := ls.resolveCarvableIgnoreSprite(w, &spotComp, V(0, 1))
-	if !okS || alphaS != float32(0.88) {
-		t.Fatalf("expected valid carvable sprite (alpha=0.88) for South spotlight, got (alpha=%.2f, ok=%v)", alphaS, okS)
+	if !okS || alphaS != float32(0.35) {
+		t.Fatalf("expected valid carvable sprite (alpha=0.35) for South spotlight, got (alpha=%.2f, ok=%v)", alphaS, okS)
 	}
 	assertCarveQuad("South negative Scale.X", ctS, cspS, cimgS, alphaS, 112, 128, 68, 92)
 
@@ -1480,9 +1485,9 @@ func TestLightingNorthSpotlightCarvesIgnoreEntitySprite(t *testing.T) {
 		t.Fatal("expected BatchRenderer restored to screen after ObjectPass.Draw")
 	}
 
-	// 4d. Rotating spotlight South also carves caster silhouette (at 0.88 alpha) on both unshadowed
-	//     and shadowed object passes to prevent a horizontal self-lighting stripe across the front
-	//     lower body, while single-pass skips it.
+	// 4d. Rotating spotlight South also carves caster silhouette (at 0.35 alpha) on both unshadowed
+	//     and shadowed object passes so the front lower body retains warm bounce light instead of
+	//     a dark cutout, while single-pass skips it.
 	if _, fl := lightBuilder.Get(spotEnt); fl != nil {
 		fl.Direction = math.Pi * 0.5
 	}
@@ -1504,7 +1509,7 @@ func TestLightingNorthSpotlightCarvesIgnoreEntitySprite(t *testing.T) {
 	}
 
 	// 5. Verify 0 Go heap allocations in resolveCarvableIgnoreSprite + buildSpriteCarveQuad
-	//    across both North (1.0) and South (0.88) even as sprite animation frame Bound varies every call.
+	//    across both North (1.0) and South (0.35) even as sprite animation frame Bound varies every call.
 	if _, fl := lightBuilder.Get(spotEnt); fl != nil {
 		fl.Direction = -math.Pi * 0.5
 	}
@@ -1515,7 +1520,7 @@ func TestLightingNorthSpotlightCarvesIgnoreEntitySprite(t *testing.T) {
 		{Min: Point{X: 32, Y: 48}, Max: Point{X: 64, Y: 96}},
 	}
 	dirs := [2]Vector{V(0, -1), V(0, 1)}
-	wantAlphas := [2]float32{1.0, 0.88}
+	wantAlphas := [2]float32{1.0, 0.35}
 	if _, spMut := ls.tsBuilder.Get(casterEnt); spMut != nil {
 		allocsResolveBuild := testing.AllocsPerRun(50, func() {
 			idx := frameIdx & 1
@@ -1654,9 +1659,9 @@ func TestLightingElevationAwareOcclusion(t *testing.T) {
 	for _, elev := range []float64{20.0, 22.0} {
 		valleyLight.Elevation = elev
 		ls.buildLightShadows(V(100, 150), valleyLight, V(1, 0), math.Pi, &lm, false, 0.0)
-		// Only the single hilltop tree (17 circle shadow verts) should emit shadow geometry.
-		if len(ls.shadowVerts) != 17 || len(ls.shadowInds) != 60 {
-			t.Fatalf("elev=%.1f: expected ONLY hilltop tree shadows (17 verts / 60 inds), got %d / %d",
+		// Only the single hilltop tree (21 circle shadow verts) should emit shadow geometry.
+		if len(ls.shadowVerts) != 21 || len(ls.shadowInds) != 78 {
+			t.Fatalf("elev=%.1f: expected ONLY hilltop tree shadows (21 verts / 78 inds), got %d / %d",
 				elev, len(ls.shadowVerts), len(ls.shadowInds))
 		}
 		if a := sampleMeshAlphaAt(ls.shadowVerts, ls.shadowInds, 210, 105); a != 0 {
@@ -1750,8 +1755,8 @@ func TestLightingSolidWallBlocksObjectLight(t *testing.T) {
 
 	// 1. buildLightShadows separates solid wall shadows (objShadowVerts) from ground-only tree shadows (shadowVerts).
 	ls.buildLightShadows(V(120, 135), ptLight, V(1, 0), math.Pi, &lm, false, 0.0)
-	if len(ls.objShadowInds) == 0 || len(ls.shadowInds) != 60 {
-		t.Fatalf("expected non-empty objShadowInds for wall and 60 shadowInds for tree, got obj=%d ground=%d",
+	if len(ls.objShadowInds) == 0 || len(ls.shadowInds) != 78 {
+		t.Fatalf("expected non-empty objShadowInds for wall and 78 shadowInds for tree, got obj=%d ground=%d",
 			len(ls.objShadowInds), len(ls.shadowInds))
 	}
 	// Lightmap-scaled point behind wall: world (260, 135) -> lm (130, 67.5).
@@ -3038,8 +3043,8 @@ func TestSpotlightCasterSplitNoForegroundXRayBleed(t *testing.T) {
 			}
 			casterVis := pxAt(pixBuf, sw, 230, 118)
 			bgVis := pxAt(pixBuf, sw, 250, 118)
-			if int(casterVis.R)+80 >= int(bgVis.R) {
-				t.Fatalf("expected visible upper caster carved under South spotlight: caster=%+v bg=%+v", casterVis, bgVis)
+			if int(casterVis.R)+45 >= int(bgVis.R) || casterVis.R < 100 {
+				t.Fatalf("expected visible upper caster carved (~0.35 alpha) with warm bounce under South spotlight: caster=%+v bg=%+v", casterVis, bgVis)
 			}
 
 			// 2. North-aiming spotlight with foreground boulder overlapping caster's lower body.
@@ -4056,5 +4061,200 @@ func TestCollectHidingCanopiesOrderableIndexAndTieBreakParity(t *testing.T) {
 		_ = ls.collectHidingCanopiesInRadiusWithIgnore(V(200, 200), V(200, 200), 200, playerEnt)
 	}); allocs != 0 {
 		t.Fatalf("expected 0 allocs in collectHidingCanopiesInRadiusWithIgnore, got %.1f", allocs)
+	}
+}
+
+func TestLightingCircleShadowStraightEdgesAndSmoothFalloff(t *testing.T) {
+	lm := lightmapTransform{
+		va: 1, vd: 1,
+		scaleX: 1, scaleY: 1,
+		radiusScale: 1,
+		lw:          800,
+		lh:          600,
+	}
+	pointDistToLine := func(px, py, x0, y0, x1, y1 float64) float64 {
+		dx, dy := x1-x0, y1-y0
+		length := math.Hypot(dx, dy)
+		if length <= 1e-9 {
+			return math.Hypot(px-x0, py-y0)
+		}
+		return math.Abs((px-x0)*dy-(py-y0)*dx) / length
+	}
+
+	light := NewPointLight2D(360, color.RGBA{R: 255, G: 220, B: 160, A: 255},
+		WithLightDaylightVisible(0.7),
+		WithLightDaylightShadowStrength(0.5),
+	)
+	lightPos := V(100, 180)
+	occPos := Point{X: 200, Y: 180}
+
+	ls := NewLightingSystem()
+	defer ls.Dispose()
+
+	occ := NewCircleOccluder(14.0,
+		WithOccluderOpacity(0.92),
+		WithOccluderSelfShadowPadding(0.14),
+		WithOccluderShadowLength(160.0),
+		WithOccluderShadowSoftness(1.6),
+	)
+	tr := TransformComponent{Position: occPos, Scale: Point{X: 1, Y: 1}}
+	ls.occludersBuf = ls.occludersBuf[:0]
+	ls.appendCollectedOccluder(teishoku.Entity{}, &tr, &occ)
+	ls.buildLightShadows(lightPos, &light, V(1, 0), math.Pi, &lm, true, 0.8)
+
+	if len(ls.shadowVerts) != 39 || len(ls.shadowInds) != 174 {
+		t.Fatalf("expected 39 verts / 174 inds for finite circle shadow, got %d / %d", len(ls.shadowVerts), len(ls.shadowInds))
+	}
+	if len(ls.dayShadowVerts) != 39 || len(ls.dayShadowInds) != 174 {
+		t.Fatalf("expected 39 verts / 174 inds for finite daylight shadow, got %d / %d", len(ls.dayShadowVerts), len(ls.dayShadowInds))
+	}
+
+	// 1. Straight-edge collinearity across inner umbra (U->B1->B2->E), mid-penumbra (M0->M1->M2->ME),
+	//    and outer penumbra (F->P1->P2->PE) rails on both left (+p, k=0) and right (-p, k=4) sides.
+	v := ls.shadowVerts
+	checkCollinear := func(name string, i0, i1, i2, i3 int) {
+		t.Helper()
+		x0, y0 := float64(v[i0].DstX), float64(v[i0].DstY)
+		x3, y3 := float64(v[i3].DstX), float64(v[i3].DstY)
+		if d := pointDistToLine(float64(v[i1].DstX), float64(v[i1].DstY), x0, y0, x3, y3); d > 1e-4 {
+			t.Fatalf("%s band1 deviates from straight line by %.6f px", name, d)
+		}
+		if d := pointDistToLine(float64(v[i2].DstX), float64(v[i2].DstY), x0, y0, x3, y3); d > 1e-4 {
+			t.Fatalf("%s band2 deviates from straight line by %.6f px", name, d)
+		}
+	}
+	checkCollinear("left umbra rail", 5, 10, 15, 20)
+	checkCollinear("right umbra rail", 9, 14, 19, 24)
+	checkCollinear("left mid-penumbra rail", 25, 26, 27, 28)
+	checkCollinear("right mid-penumbra rail", 32, 33, 34, 35)
+	checkCollinear("left outer penumbra rail", 0, 29, 30, 31)
+	checkCollinear("right outer penumbra rail", 4, 36, 37, 38)
+
+	// 2. Monotonic lateral penumbra blur falloff with smoothstep convexity (midPen < 0.50 * core) at multiple x slices.
+	uCenterX := float64(v[7].DstX)
+	eCenterX := float64(v[22].DstX)
+	for _, frac := range []float64{0.15, 0.45, 0.72} {
+		x := uCenterX + (eCenterX-uCenterX)*frac
+		core := sampleMeshAlphaAt(v, ls.shadowInds, x, 180)
+		// Interpolate exact left umbra rail, mid-penumbra rail, and outer rail y-coordinates at x.
+		interpY := func(iStart, iEnd int) float64 {
+			x0, y0 := float64(v[iStart].DstX), float64(v[iStart].DstY)
+			x1, y1 := float64(v[iEnd].DstX), float64(v[iEnd].DstY)
+			tRay := (x - x0) / (x1 - x0)
+			return y0 + (y1-y0)*tRay
+		}
+		yUmbra := interpY(5, 20)
+		yMid := interpY(25, 28)
+		yOuter := interpY(0, 31)
+		aUmbra := sampleMeshAlphaAt(v, ls.shadowInds, x, yUmbra)
+		aMid := sampleMeshAlphaAt(v, ls.shadowInds, x, yMid)
+		aOuter := sampleMeshAlphaAt(v, ls.shadowInds, x, yOuter)
+		if !(core > 0.05 && aUmbra > aMid && aMid > aOuter && aOuter <= 1e-4) {
+			t.Fatalf("frac=%.2f (x=%.1f): expected core/umbra > mid > outer ~= 0, got core=%.4f umbra=%.4f mid=%.4f outer=%.4f",
+				frac, x, core, aUmbra, aMid, aOuter)
+		}
+		if aMid >= 0.50*aUmbra {
+			t.Fatalf("frac=%.2f (x=%.1f): expected smoothstep convexity midPen (%.4f) < 0.50*umbra (%.4f)",
+				frac, x, aMid, 0.50*aUmbra)
+		}
+		// Mirror symmetry check at mid-penumbra.
+		dyMid := yMid - 180
+		aMidNeg := sampleMeshAlphaAt(v, ls.shadowInds, x, 180-dyMid)
+		if math.Abs(aMid-aMidNeg) > 1e-4 {
+			t.Fatalf("frac=%.2f: asymmetric mid-penumbra +dy=%.5f vs -dy=%.5f", frac, aMid, aMidNeg)
+		}
+	}
+
+	// 3. Monotonic longitudinal gradient falloff along centerline with smooth concave ease-out.
+	ts := []float64{0.05, 0.25, 0.34, 0.55, 0.68, 0.85, 0.95}
+	prevA := 2.0
+	var a0, a1, a2, aTip float64
+	for idx, f := range ts {
+		x := uCenterX + (eCenterX-uCenterX)*f
+		a := sampleMeshAlphaAt(v, ls.shadowInds, x, 180)
+		if a >= prevA {
+			t.Fatalf("centerline alpha not strictly decreasing at t=%.2f: %.5f >= %.5f", f, a, prevA)
+		}
+		prevA = a
+		switch idx {
+		case 0:
+			a0 = a
+		case 2:
+			a1 = a
+		case 4:
+			a2 = a
+		case 6:
+			aTip = a
+		}
+	}
+	slope1 := (a0 - a1) / (0.34 - 0.05)
+	slope2 := (a1 - a2) / (0.68 - 0.34)
+	slope3 := (a2 - aTip) / (0.95 - 0.68)
+	if !(slope1 > slope2 && slope2 > slope3 && aTip > 0 && aTip < 0.08) {
+		t.Fatalf("expected smooth concave ease-out longitudinal falloff slopes %.3f > %.3f > %.3f and tip %.4f near 0",
+			slope1, slope2, slope3, aTip)
+	}
+
+	// 4. Light-radius margin clamping: when dist + shadowLength > lightRadius, finite tip stops strictly inside lightRadius.
+	longOcc := NewCircleOccluder(12.0,
+		WithOccluderOpacity(0.92),
+		WithOccluderShadowLength(500.0),
+		WithOccluderShadowSoftness(1.2),
+	)
+	ls.occludersBuf = ls.occludersBuf[:0]
+	ls.appendCollectedOccluder(teishoku.Entity{}, &tr, &longOcc)
+	ls.buildLightShadows(lightPos, &light, V(1, 0), math.Pi, &lm, true, 0.8)
+	maxTipDist := 0.0
+	for k := 20; k <= 24; k++ {
+		if d := math.Hypot(float64(ls.shadowVerts[k].DstX)-lightPos.X, float64(ls.shadowVerts[k].DstY)-lightPos.Y); d > maxTipDist {
+			maxTipDist = d
+		}
+	}
+	if maxTipDist >= light.Radius {
+		t.Fatalf("expected clamped finite shadow tip strictly inside lightRadius (%.1f), got %.2f", light.Radius, maxTipDist)
+	}
+	maxDayTipDist := 0.0
+	for k := 20; k <= 24; k++ {
+		if d := math.Hypot(float64(ls.dayShadowVerts[k].DstX)-lightPos.X, float64(ls.dayShadowVerts[k].DstY)-lightPos.Y); d > maxDayTipDist {
+			maxDayTipDist = d
+		}
+	}
+	if maxDayTipDist >= light.Radius {
+		t.Fatalf("expected clamped daylight shadow tip strictly inside lightRadius (%.1f), got %.2f", light.Radius, maxDayTipDist)
+	}
+
+	// 5. Verify 0.00 allocs/run on buildLightShadows across finite circle, infinite circle, chain, and polygon occluders.
+	ls.occludersBuf = ls.occludersBuf[:0]
+	ls.polyVertsBuf = ls.polyVertsBuf[:0]
+	ls.chainVertsBuf = ls.chainVertsBuf[:0]
+	ls.chainRadiiBuf = ls.chainRadiiBuf[:0]
+	ls.chainBlocksBuf = ls.chainBlocksBuf[:0]
+
+	finCircle := NewCircleOccluder(14, WithOccluderShadowLength(140), WithOccluderShadowSoftness(1.5))
+	infCircle := NewCircleOccluder(12, WithOccluderShadowLength(0), WithOccluderShadowSoftness(1.5))
+	polyOcc := NewBoxOccluder(26, 26, WithOccluderShadowLength(150), WithOccluderShadowSoftness(1.4))
+	chainOcc := NewChainOccluder(
+		[]Vector{{X: 210, Y: 120}, {X: 235, Y: 150}, {X: 255, Y: 185}},
+		8.0,
+		WithOccluderChainRadii([]float64{8, 7, 5}),
+		WithOccluderShadowLength(130),
+		WithOccluderShadowSoftness(1.3),
+	)
+	trFin := TransformComponent{Position: Point{X: 190, Y: 180}, Scale: Point{X: 1, Y: 1}}
+	trInf := TransformComponent{Position: Point{X: 190, Y: 250}, Scale: Point{X: 1, Y: 1}}
+	trPoly := TransformComponent{Position: Point{X: 185, Y: 110}, Scale: Point{X: 1, Y: 1}}
+	trChain := TransformComponent{Position: Point{X: 0, Y: 0}, Scale: Point{X: 1, Y: 1}}
+	ls.appendCollectedOccluder(teishoku.Entity{}, &trFin, &finCircle)
+	ls.appendCollectedOccluder(teishoku.Entity{}, &trInf, &infCircle)
+	ls.appendCollectedOccluder(teishoku.Entity{}, &trPoly, &polyOcc)
+	ls.appendCollectedOccluder(teishoku.Entity{}, &trChain, &chainOcc)
+
+	// Warm up slice capacities once.
+	ls.buildLightShadows(lightPos, &light, V(1, 0), math.Pi, &lm, true, 0.8)
+	allocs := testing.AllocsPerRun(50, func() {
+		ls.buildLightShadows(lightPos, &light, V(1, 0), math.Pi, &lm, true, 0.8)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0.00 allocs/run in buildLightShadows (mixed finite/infinite/chain/polygon), got %.2f", allocs)
 	}
 }
