@@ -439,6 +439,144 @@ func TestParticleSystem(t *testing.T) {
 	})
 }
 
+func TestParticleWindAdvection(t *testing.T) {
+	w := teishoku.NewWorld(64)
+	windSys := NewWindSystem()
+	emSys := NewParticleEmitterSystem()
+	upSys := NewParticleUpdateSystem()
+	windSys.Initialize(w)
+	emSys.Initialize(w)
+	upSys.Initialize(w)
+
+	wc := NewWindControllerComponent(
+		WithWindDirection(1, 0),
+		WithWindStrength(1.0),
+		WithWindTurbulence(0.0),
+		WithWindAutoSync(false),
+		WithWindLocalBoost(func(x, _ float64) float64 {
+			if x >= 500 {
+				return 2.0
+			}
+			return 0.0
+		}),
+	)
+	wc.AddGust(StrongWindGust{
+		StartPos: V(250, 100),
+		EndPos:   V(350, 100),
+		Width:    80,
+		Length:   80,
+		Strength: 5.0,
+		Duration: 1.0,
+	})
+	windEnt := teishoku.NewBuilder[WindControllerComponent](w).NewEntityWith(wc)
+	// Advance gust halfway so it centers directly over (300, 100).
+	windSys.Update(w, 0.5)
+
+	pb := teishoku.NewBuilder3[TransformComponent, SpriteComponent, ParticleComponent](w)
+	spawn := func(pos Point, windInfluence float64) teishoku.Entity {
+		tr := NewTransformComponent()
+		tr.Position = pos
+		return pb.NewEntityWith(tr, NewSpriteComponent(0, 4, 4), ParticleComponent{
+			Lifetime:      10.0,
+			TotalLifetime: 10.0,
+			InitialColor:  color.RGBA{255, 255, 255, 255},
+			TargetColor:   color.RGBA{255, 255, 255, 255},
+			InitialScale:  1.0,
+			TargetScale:   1.0,
+			WindInfluence: windInfluence,
+		})
+	}
+
+	unaffected := spawn(Point{X: 100, Y: 100}, 0)
+	calm := spawn(Point{X: 100, Y: 100}, 10.0)
+	boosted := spawn(Point{X: 600, Y: 100}, 10.0)
+	gusted := spawn(Point{X: 300, Y: 100}, 10.0)
+
+	const dt = 0.1
+	upSys.Update(w, dt)
+
+	pUnaffected := teishoku.GetComponent[ParticleComponent](w, unaffected)
+	tUnaffected := teishoku.GetComponent[TransformComponent](w, unaffected)
+	if pUnaffected.Velocity.X != 0 || pUnaffected.Velocity.Y != 0 || tUnaffected.Position.X != 100 || tUnaffected.Position.Y != 100 {
+		t.Fatalf("expected WindInfluence=0 particle unaffected, got vel=%+v pos=%+v", pUnaffected.Velocity, tUnaffected.Position)
+	}
+
+	pCalm := teishoku.GetComponent[ParticleComponent](w, calm)
+	tCalm := teishoku.GetComponent[TransformComponent](w, calm)
+	if math.Abs(pCalm.Velocity.X-1.0) > 1e-6 || math.Abs(tCalm.Position.X-100.1) > 1e-6 {
+		t.Fatalf("expected calm global wind vel.X=1.0 pos.X=100.1, got vel=%+v pos=%+v", pCalm.Velocity, tCalm.Position)
+	}
+
+	pBoosted := teishoku.GetComponent[ParticleComponent](w, boosted)
+	tBoosted := teishoku.GetComponent[TransformComponent](w, boosted)
+	if math.Abs(pBoosted.Velocity.X-3.0) > 1e-6 || math.Abs(tBoosted.Position.X-600.3) > 1e-6 {
+		t.Fatalf("expected LocalWindBoost vel.X=3.0 pos.X=600.3, got vel=%+v pos=%+v", pBoosted.Velocity, tBoosted.Position)
+	}
+
+	pGusted := teishoku.GetComponent[ParticleComponent](w, gusted)
+	tGusted := teishoku.GetComponent[TransformComponent](w, gusted)
+	if math.Abs(pGusted.Velocity.X-6.0) > 1e-6 || math.Abs(tGusted.Position.X-300.6) > 1e-6 {
+		t.Fatalf("expected StrongWindGust vel.X=6.0 pos.X=300.6, got vel=%+v pos=%+v", pGusted.Velocity, tGusted.Position)
+	}
+
+	// Explicit SetWindController override takes precedence over the world component, and nil reverts.
+	override := NewWindControllerComponent(
+		WithWindDirection(0, 1),
+		WithWindStrength(2.0),
+		WithWindTurbulence(0.0),
+	)
+	upSys.SetWindController(&override)
+	upSys.Update(w, dt)
+	pCalm = teishoku.GetComponent[ParticleComponent](w, calm)
+	if math.Abs(pCalm.Velocity.Y-2.0) > 1e-6 || math.Abs(pCalm.Velocity.X-1.0) > 1e-6 {
+		t.Fatalf("expected SetWindController override to add vel.Y=2.0, got vel=%+v", pCalm.Velocity)
+	}
+	upSys.SetWindController(nil)
+	upSys.Update(w, dt)
+	pCalm = teishoku.GetComponent[ParticleComponent](w, calm)
+	if math.Abs(pCalm.Velocity.X-2.0) > 1e-6 || math.Abs(pCalm.Velocity.Y-2.0) > 1e-6 {
+		t.Fatalf("expected SetWindController(nil) to restore world wind lookup, got vel=%+v", pCalm.Velocity)
+	}
+
+	// Emitter propagates WindInfluence to newly spawned particles.
+	em := NewParticleEmitterComponent([]int{0})
+	em.BurstCount = 2
+	em.MaxParticles = 16
+	em.ParticleLifetime = 10.0
+	em.WindInfluence = 12.5
+	teishoku.NewBuilder2[TransformComponent, ParticleEmitterComponent](w).NewEntityWith(NewTransformComponent(), *em)
+	emSys.Update(w, 0.016)
+	pFilter := teishoku.NewFilter[ParticleComponent](w)
+	propagated := 0
+	pFilter.EachChunk(func(ps []ParticleComponent) {
+		for i := range ps {
+			if ps[i].WindInfluence == 12.5 {
+				propagated++
+			}
+		}
+	})
+	if propagated != 2 {
+		t.Fatalf("expected emitter to propagate WindInfluence=12.5 to 2 spawned particles, got %d", propagated)
+	}
+
+	// Verify 0 allocs/op on ParticleUpdateSystem.Update with active wind, LocalWindBoost, and traveling gust.
+	wcPtr := teishoku.GetComponent[WindControllerComponent](w, windEnt)
+	wcPtr.Gusts[0].ElapsedTime = 0.5
+	pFilter.EachChunk(func(ps []ParticleComponent) {
+		for i := range ps {
+			ps[i].Lifetime = 1e9
+			ps[i].TotalLifetime = 1e9
+		}
+	})
+	upSys.Update(w, 1.0/60.0) // warm reusable buffers
+	allocs := testing.AllocsPerRun(50, func() {
+		upSys.Update(w, 1.0/60.0)
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op in ParticleUpdateSystem.Update with wind advection, got %.2f", allocs)
+	}
+}
+
 func BenchmarkGrassUpdate1K(b *testing.B) {
 	w := teishoku.NewWorld(1200)
 	ctrlInit := NewGrassControllerComponent(

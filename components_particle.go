@@ -49,18 +49,21 @@ const (
 // ParticleComponent stores self-contained POD state for an individual particle entity.
 // It holds no pointers so archetypes stay cache-friendly and particles survive emitter removal or preset changes.
 type ParticleComponent struct {
-	Gravity, Velocity                               Vector
-	Lifetime, TotalLifetime                         float64
-	InitialColor, TargetColor                       color.RGBA
-	InitialScale, TargetScale                       float64
-	InitialRotation, TargetRotation, RotationSpeed  float64
-	NoiseOffsetX, NoiseOffsetY                      float64
-	ZigZagFrequency, ZigZagMagnitude, NoiseFactor   float64
-	BlendMode                                       ebiten.Blend
-	FadeMode                                        ParticleFadeMode
-	ScaleMode                                       ParticleScaleMode
-	DirectionMode                                   ParticleDirectionMode
-	UseRotationSpeed                                bool
+	Gravity, Velocity                              Vector
+	Lifetime, TotalLifetime                        float64
+	InitialColor, TargetColor                      color.RGBA
+	InitialScale, TargetScale                      float64
+	InitialRotation, TargetRotation, RotationSpeed float64
+	NoiseOffsetX, NoiseOffsetY                     float64
+	ZigZagFrequency, ZigZagMagnitude, NoiseFactor  float64
+	BlendMode                                      ebiten.Blend
+	FadeMode                                       ParticleFadeMode
+	ScaleMode                                      ParticleScaleMode
+	DirectionMode                                  ParticleDirectionMode
+	UseRotationSpeed                               bool
+	// WindInfluence scales velocity acceleration (px/s² per unit wind strength)
+	// from WindControllerComponent.EffectiveWindAt; 0 disables wind advection.
+	WindInfluence float64
 }
 
 // ParticleEmitterComponent configures how an emitter spawns and initializes particles.
@@ -96,6 +99,9 @@ type ParticleEmitterComponent struct {
 	ZigZagFrequency float64
 	ZigZagMagnitude float64
 	NoiseFactor     float64
+	// WindInfluence is propagated to spawned ParticleComponent.WindInfluence
+	// (px/s² per unit wind strength; 0 disables wind advection).
+	WindInfluence float64
 
 	SpawnCounter float64
 }

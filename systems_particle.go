@@ -166,6 +166,7 @@ func (s *ParticleEmitterSystem) spawnParticle(emitterEnt teishoku.Entity, emitte
 		ZigZagFrequency:  em.ZigZagFrequency,
 		ZigZagMagnitude:  em.ZigZagMagnitude,
 		NoiseFactor:      em.NoiseFactor,
+		WindInfluence:    em.WindInfluence,
 		BlendMode:        blendMode,
 		FadeMode:         em.FadeMode,
 		ScaleMode:        em.ScaleMode,
@@ -186,6 +187,8 @@ func (s *ParticleEmitterSystem) spawnParticle(emitterEnt teishoku.Entity, emitte
 type ParticleUpdateSystem struct {
 	noise       opensimplex.Noise
 	filter      *teishoku.Filter3[TransformComponent, SpriteComponent, ParticleComponent]
+	windCtrl    *WindControllerComponent
+	windFilter  *teishoku.Filter[WindControllerComponent]
 	toRemove    []teishoku.Entity
 	time        float64
 	initialized bool
@@ -198,12 +201,19 @@ func NewParticleUpdateSystem() *ParticleUpdateSystem {
 	}
 }
 
-// Initialize caches the particle query filter.
+// SetWindController sets an explicit WindControllerComponent override for particle wind advection.
+// Passing nil restores automatic lookup of the first WindControllerComponent in the world.
+func (s *ParticleUpdateSystem) SetWindController(wc *WindControllerComponent) {
+	s.windCtrl = wc
+}
+
+// Initialize caches the particle and wind controller query filters.
 func (s *ParticleUpdateSystem) Initialize(w *teishoku.World) {
 	if s.initialized {
 		return
 	}
 	s.filter = teishoku.NewFilter3[TransformComponent, SpriteComponent, ParticleComponent](w)
+	s.windFilter = teishoku.NewFilter[WindControllerComponent](w)
 	s.initialized = true
 }
 
@@ -216,14 +226,32 @@ func (s *ParticleUpdateSystem) Update(w *teishoku.World, dt float64) {
 	s.time += dt
 	s.toRemove = s.toRemove[:0]
 
+	wc := s.windCtrl
+	if wc == nil && s.windFilter != nil {
+		wcChunks := s.windFilter.Chunks()
+		for wcChunks.Next() {
+			ctrls := wcChunks.Get()
+			if len(ctrls) > 0 {
+				wc = &ctrls[0]
+				break
+			}
+		}
+	}
+
 	c := s.filter.Chunks()
 	for c.Next() {
 		ents := c.Entities()
 		transforms, sprites, particles := c.Get()
 		for i := range particles {
+			t := &transforms[i]
 			p := &particles[i]
 			p.Velocity.X += p.Gravity.X * dt
 			p.Velocity.Y += p.Gravity.Y * dt
+			if wc != nil && p.WindInfluence != 0 {
+				wind := wc.EffectiveWindAt(V(t.Position.X, t.Position.Y))
+				p.Velocity.X += wind.X * p.WindInfluence * dt
+				p.Velocity.Y += wind.Y * p.WindInfluence * dt
+			}
 
 			switch p.DirectionMode {
 			case ParticleDirectionModeZigZag:
@@ -237,7 +265,6 @@ func (s *ParticleUpdateSystem) Update(w *teishoku.World, dt float64) {
 				p.Velocity.Y += s.noise.Eval2(p.NoiseOffsetY, noiseTime)
 			}
 
-			t := &transforms[i]
 			t.Position.X += p.Velocity.X * dt
 			t.Position.Y += p.Velocity.Y * dt
 
